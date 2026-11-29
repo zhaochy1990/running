@@ -21,6 +21,7 @@ import (
 
 // Config is what the service needs beyond its dependencies.
 type Config struct {
+	RequiredEnv map[string][]string
 	// MinimumAgentVersion is an exclusive CalVer threshold for new tasks.
 	MinimumAgentVersion string
 	// MaxReplicas bounds the worker replicas one task may ask for.
@@ -414,6 +415,9 @@ func (s *Service) createTask(ctx context.Context, submitter, idempotencyKey stri
 	if !newerCalVer(req.AgentVersion, s.cfg.MinimumAgentVersion) {
 		return nil, false, fail(422, "invalid_request", "Agent 版本必须严格高于 "+s.cfg.MinimumAgentVersion)
 	}
+	if e := s.validateRequiredEnv(ctx, req.AgentVersion, env); e != nil {
+		return nil, false, e
+	}
 	var executions []*storage.PlanEvalExecution
 	var frozenRules []*storage.PlanEvalFrozenRule
 	snapshots := make(map[string]*storage.PlanEvalRunnerSnapshot)
@@ -445,6 +449,20 @@ func (s *Service) createTask(ctx context.Context, submitter, idempotencyKey stri
 	create.Task.ID = uuid.NewString()
 	create.Task.ScenariosJSON = string(mustJSON(scenarios))
 	create.LaunchConfig, create.EnvCipher = launch, cipher
+	create.ValidateLaunchEnv = func(active *storage.PlanEvalLaunchConfig) error {
+		values := env
+		if active != nil {
+			var err error
+			values, err = s.secrets.Open(active.EnvCipher)
+			if err != nil {
+				return s.internal(err)
+			}
+		}
+		if e := s.checkRequiredValues(req.AgentVersion, values, active != nil); e != nil {
+			return e
+		}
+		return nil
+	}
 	create.Executions, create.FrozenRules = executions, frozenRules
 	created, replayed, derr := s.store.CreatePlanEvalTask(ctx, create)
 	if derr != nil {
@@ -483,6 +501,9 @@ func (s *Service) RetryLaunch(ctx context.Context, id string) (*TaskDetailView, 
 func (s *Service) launchAndRecord(ctx context.Context, task *storage.PlanEvalTask) *Error {
 	if task.LaunchedAt != nil || task.CompletedAt != nil {
 		return nil
+	}
+	if e := s.validateRequiredEnv(ctx, task.AgentVersion, nil); e != nil {
+		return e
 	}
 	// Once frozen, finish the launch attempt even if the browser disconnects.
 	// Any unconfirmed publish can be retried with the original task key.

@@ -498,7 +498,8 @@ type PlanEval struct {
 	// version is one of its tags.
 	WorkerImageRepository string `mapstructure:"worker-image-repository" validate:"required"`
 	// MinimumAgentVersion is an exclusive CalVer threshold for new tasks.
-	MinimumAgentVersion string `mapstructure:"minimum-agent-version" validate:"required"`
+	MinimumAgentVersion  string `mapstructure:"minimum-agent-version" validate:"required"`
+	RequiredEnvContracts string `mapstructure:"required-env-contracts" validate:"required"`
 	// Deployer selects how eval workers are started: "kubernetes" (in-cluster
 	// Deployments per agent version) or "none" (messages are published, workers
 	// are started by hand — local runs without a cluster).

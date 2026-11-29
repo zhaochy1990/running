@@ -321,6 +321,79 @@ func TestHTTP_RejectsInvalidAgentVersionsBeforeCreatingTasks(t *testing.T) {
 	}
 }
 
+func TestHTTP_RequiresNonBlankModelCredential(t *testing.T) {
+	h := openHarness(t)
+	h.svc.cfg.RequiredEnv = map[string][]string{h.version: {"DEEPSEEK_API_KEY"}}
+	missing := h.admin(http.MethodPost, "/api/admin/plan-eval/tasks", h.createBody(), map[string]string{"Idempotency-Key": uuid.NewString()})
+	if missing.status != http.StatusUnprocessableEntity || !bytes.Contains(missing.body, []byte("DEEPSEEK_API_KEY")) {
+		t.Fatalf("missing credential accepted: %d %s", missing.status, missing.body)
+	}
+	for _, value := range []string{"", "   "} {
+		res := h.admin(http.MethodPost, "/api/admin/plan-eval/tasks", h.createBody([2]string{"DEEPSEEK_API_KEY", value}), map[string]string{"Idempotency-Key": uuid.NewString()})
+		if res.status != http.StatusUnprocessableEntity || !bytes.Contains(res.body, []byte("DEEPSEEK_API_KEY")) {
+			t.Fatalf("blank credential accepted: %d %s", res.status, res.body)
+		}
+	}
+}
+
+func TestHTTP_ReportsAndInheritsValidCredentials(t *testing.T) {
+	h := openHarness(t)
+	h.svc.cfg.RequiredEnv = map[string][]string{h.version: {"DEEPSEEK_API_KEY"}}
+	path := "/api/admin/plan-eval/agent-versions/" + h.version + "/requirements"
+	before := h.admin(http.MethodGet, path, nil, nil)
+	if before.status != http.StatusOK || !bytes.Contains(before.body, []byte("DEEPSEEK_API_KEY")) {
+		t.Fatalf("requirements: %d %s", before.status, before.body)
+	}
+	secret := "test-private-credential"
+	created := h.admin(http.MethodPost, "/api/admin/plan-eval/tasks", h.createBody([2]string{"DEEPSEEK_API_KEY", secret}), map[string]string{"Idempotency-Key": uuid.NewString()})
+	if created.status != http.StatusCreated {
+		t.Fatalf("create: %d %s", created.status, created.body)
+	}
+	if len(h.deployer.ensured) != 1 || h.deployer.ensured[0].Env["DEEPSEEK_API_KEY"] != secret {
+		t.Fatal("worker did not receive the credential")
+	}
+	status := h.admin(http.MethodGet, path, nil, nil)
+	if status.status != http.StatusOK || bytes.Contains(status.body, []byte(secret)) || !bytes.Contains(status.body, []byte(`"configured_env":["DEEPSEEK_API_KEY"]`)) {
+		t.Fatalf("status: %d %s", status.status, status.body)
+	}
+	inherited := h.admin(http.MethodPost, "/api/admin/plan-eval/tasks", h.createBody(), map[string]string{"Idempotency-Key": uuid.NewString()})
+	if inherited.status != http.StatusCreated {
+		t.Fatalf("inherit: %d %s", inherited.status, inherited.body)
+	}
+}
+
+func TestHTTP_RejectsInvalidInheritedCredential(t *testing.T) {
+	for _, vars := range [][][2]string{nil, {{"DEEPSEEK_API_KEY", "  "}}} {
+		h := openHarness(t)
+		created := h.admin(http.MethodPost, "/api/admin/plan-eval/tasks", h.createBody(vars...), map[string]string{"Idempotency-Key": uuid.NewString()})
+		if created.status != http.StatusCreated {
+			t.Fatalf("legacy create: %d %s", created.status, created.body)
+		}
+		h.svc.cfg.RequiredEnv = map[string][]string{h.version: {"DEEPSEEK_API_KEY"}}
+		res := h.admin(http.MethodPost, "/api/admin/plan-eval/tasks", h.createBody(), map[string]string{"Idempotency-Key": uuid.NewString()})
+		if res.status != http.StatusUnprocessableEntity || !bytes.Contains(res.body, []byte("Deployment")) {
+			t.Fatalf("invalid inherited config: %d %s", res.status, res.body)
+		}
+	}
+}
+
+func TestHTTP_RejectsRetryOfLegacyInvalidLaunch(t *testing.T) {
+	h := openHarness(t)
+	h.broker.publish = func(string) error { return errors.New("test broker failure") }
+	key := map[string]string{"Idempotency-Key": uuid.NewString()}
+	body := h.createBody()
+	first := h.admin(http.MethodPost, "/api/admin/plan-eval/tasks", body, key)
+	if first.status != http.StatusBadGateway {
+		t.Fatalf("first launch: %d %s", first.status, first.body)
+	}
+	h.broker.publish = nil
+	h.svc.cfg.RequiredEnv = map[string][]string{h.version: {"DEEPSEEK_API_KEY"}}
+	replay := h.admin(http.MethodPost, "/api/admin/plan-eval/tasks", body, key)
+	if replay.status != http.StatusUnprocessableEntity || !bytes.Contains(replay.body, []byte("DEEPSEEK_API_KEY")) {
+		t.Fatalf("replay: %d %s", replay.status, replay.body)
+	}
+}
+
 func TestHTTP_AcceptsNumericallyNewerAgentVersions(t *testing.T) {
 	h := openHarness(t)
 	for _, tc := range []struct{ minimum, version string }{

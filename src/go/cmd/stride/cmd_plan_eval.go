@@ -8,6 +8,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -43,6 +44,15 @@ func newPlanEvalCmd() *cobra.Command {
 func runPlanEval() error {
 	cfg := config.MustLoadPlanEval()
 	eval := cfg.PlanEval
+	var requiredEnv map[string][]string
+	if err := json.Unmarshal([]byte(eval.RequiredEnvContracts), &requiredEnv); err != nil || requiredEnv == nil {
+		return fmt.Errorf("plan-eval: invalid required-env-contracts")
+	}
+	for version, names := range requiredEnv {
+		if !planeval.ValidCalVer(version) || names == nil {
+			return fmt.Errorf("plan-eval: invalid required-env-contracts")
+		}
+	}
 	if !planeval.ValidCalVer(eval.MinimumAgentVersion) {
 		return fmt.Errorf("plan-eval: invalid minimum-agent-version %q", eval.MinimumAgentVersion)
 	}
@@ -90,6 +100,7 @@ func runPlanEval() error {
 
 	svc := planeval.NewService(store, broker, deployer, secrets, planeval.Config{
 		MinimumAgentVersion: eval.MinimumAgentVersion,
+		RequiredEnv:         requiredEnv,
 		LeaseTTL:            eval.LeaseTTL,
 		RuleTimeout:         eval.RuleTimeout,
 		RuleMemoryLimit:     planeval.DefaultRuleMemoryLimit,
