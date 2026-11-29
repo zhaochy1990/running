@@ -43,6 +43,14 @@ func (s *Service) Router(adminAuth gin.HandlerFunc, adminID func(*gin.Context) s
 		c.Next()
 	})
 	admin.GET("/agent-versions", s.handleAgentVersions)
+	admin.GET("/agent-versions/:version/requirements", func(c *gin.Context) {
+		view, err := s.requirements(c.Request.Context(), c.Param("version"))
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, view)
+	})
 	admin.GET("/scenarios", func(c *gin.Context) {
 		rows, err := s.store.ListPlanEvalScenarios(c.Request.Context())
 		if err != nil {

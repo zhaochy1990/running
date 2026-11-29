@@ -176,6 +176,7 @@ func (s *Store) GetPlanEvalRule(ctx context.Context, id string, version int) (*P
 // has already resolved and frozen the inputs; EnvCipher is the encrypted
 // environment used only when the version has no launch configuration yet.
 type PlanEvalTaskCreate struct {
+	ValidateLaunchEnv            func(*PlanEvalLaunchConfig) error
 	CompatibleParamsFingerprints []string
 	Task                         *PlanEvalTask
 	LaunchConfig                 *PlanEvalLaunchConfig
@@ -215,7 +216,17 @@ func (s *Store) CreatePlanEvalTask(ctx context.Context, in *PlanEvalTaskCreate) 
 
 		now := time.Now().UTC()
 		var current PlanEvalLaunchConfig
-		switch err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("agent_version = ?", in.Task.AgentVersion).First(&current).Error; {
+		lookupErr := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("agent_version = ?", in.Task.AgentVersion).First(&current).Error
+		if in.ValidateLaunchEnv != nil && (errors.Is(lookupErr, gorm.ErrRecordNotFound) || (lookupErr == nil && !current.CleanupPending)) {
+			var active *PlanEvalLaunchConfig
+			if lookupErr == nil && current.Replicas > 0 {
+				active = &current
+			}
+			if err := in.ValidateLaunchEnv(active); err != nil {
+				return err
+			}
+		}
+		switch err := lookupErr; {
 		case err == nil && current.CleanupPending:
 			return ErrPlanEvalVersionBusy
 		case err == nil && current.Replicas == 0:
