@@ -1,7 +1,7 @@
 {
-  "stride-api": "2026.11.59",
+  "stride-api": "2026.11.60",
   "stride-coach-api": "2026.11.47",
   "stride-coach-worker": "2026.11.42",
   "stride-web": "2026.11.7",
-  "stride-worker": "2026.11.59"
+  "stride-worker": "2026.11.60"
 }
