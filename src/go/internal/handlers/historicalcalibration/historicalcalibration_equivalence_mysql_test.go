@@ -517,13 +517,12 @@ func compareWithReference(t *testing.T, st *storage.Store, blobs tsstore.Store, 
 	hotReport := reportOf("single-worker hot", "fresh worker (new store, empty curve cache); activity evidence prepared by the cold run kept; v3 outputs cleared", hot)
 
 	coldDiff, hotDiff := diffDayRecords(reference, coldRecords), diffDayRecords(reference, hotRecords)
-	dsn, _ := mysqldriver.ParseDSN(os.Getenv("STRIDE_WORKER_TEST_MYSQL_DSN"))
 	outcome := replayOutcome{Report: replayFile{
 		User: uid, AsOfDay: asOfDay, TargetDays: TargetDays, InputFingerprint: cold.InputFingerprint,
 		CodeVersion: codeVersion(), BindingRevision: cold.BindingRevision, PolicyVersion: cold.PolicyVersion, PolicyRevision: cold.PolicyRevision,
 		Reference: "compute.RunCalibrationAsOfDay over every target day with its evidence probe (the per-day step devops#1011 shipped)",
 		Resets:    []string{"before the reference: v3 outputs + activity evidence", "before the single-worker cold run: v3 outputs + activity evidence", "before the single-worker hot run: v3 outputs"},
-		Database:  dsn.Addr + "/" + dsn.DBName, CurveStore: os.Getenv("STRIDE_T07_REPLAY_BLOBS"),
+		Database:  replayDatabaseLabel(), CurveStore: os.Getenv("STRIDE_T07_REPLAY_BLOBS"),
 		Runs:     []passReport{referenceReport, referenceHotReport, coldReport, hotReport},
 		Days:     replayDays(reference, coldRecords),
 		ColdDiff: coldDiff, HotDiff: hotDiff,
@@ -582,14 +581,30 @@ func (o replayOutcome) log(t *testing.T) {
 		return fmt.Sprintf("%.1fx", float64(perDay.WallMS)/float64(max(singleWorker.WallMS, 1)))
 	}
 	runs := o.Report.Runs
-	t.Logf("T07 replay user=%s as_of=%s input_fingerprint=%s binding=%d policy=%d/%d code=%s database=%s curve_store=%s report=%s",
-		o.Report.User, o.Report.AsOfDay, o.Report.InputFingerprint, o.Report.BindingRevision, o.Report.PolicyVersion, o.Report.PolicyRevision,
-		o.Report.CodeVersion, o.Report.Database, o.Report.CurveStore, o.ReportPath)
-	for _, r := range runs {
-		t.Logf("%-19s wall=%dms queue=%dms evidence=%dms compute=%dms write=%dms freeze=%dms curve_reads=%d unique_curves=%d evidence_reused=%d evidence_built=%d bundle=%s",
-			r.Name, r.WallMS, r.QueueWaitMS, r.EvidenceMS, r.ComputeMS, r.WriteMS, r.FreezeMS, r.CurveReads, r.UniqueCurves, r.EvidenceReused, r.EvidenceBuilt, r.Bundle)
-	}
+	o.Report.logTo(t, runs...)
+	t.Logf("report=%s", o.ReportPath)
 	t.Logf("speedup cold=%s hot=%s", speedup(runs[0], runs[2]), speedup(runs[1], runs[3]))
+}
+
+func (f replayFile) logTo(t *testing.T, runs ...passReport) {
+	t.Helper()
+	logReplayFile(t, &f)
+	for _, r := range runs {
+		logPass(t, r)
+	}
+}
+
+func logReplayFile(t *testing.T, report *replayFile) {
+	t.Helper()
+	t.Logf("T07 replay user=%s as_of=%s input_fingerprint=%s binding=%d policy=%d/%d code=%s database=%s curve_store=%s",
+		report.User, report.AsOfDay, report.InputFingerprint, report.BindingRevision, report.PolicyVersion, report.PolicyRevision,
+		report.CodeVersion, report.Database, report.CurveStore)
+}
+
+func logPass(t *testing.T, r passReport) {
+	t.Helper()
+	t.Logf("%-19s wall=%dms queue=%dms evidence=%dms compute=%dms write=%dms freeze=%dms curve_reads=%d unique_curves=%d evidence_reused=%d evidence_built=%d bundle=%s",
+		r.Name, r.WallMS, r.QueueWaitMS, r.EvidenceMS, r.ComputeMS, r.WriteMS, r.FreezeMS, r.CurveReads, r.UniqueCurves, r.EvidenceReused, r.EvidenceBuilt, r.Bundle)
 }
 
 func TestHistoricalCalibrationMatchesPerDayImplementation(t *testing.T) {
@@ -611,7 +626,8 @@ func TestHistoricalCalibrationMatchesPerDayImplementation(t *testing.T) {
 	}
 }
 
-func TestHistoricalCalibrationRealDataReplay(t *testing.T) {
+func replayTarget(t *testing.T) (string, string) {
+	t.Helper()
 	user := os.Getenv("STRIDE_T07_REPLAY_USER")
 	if user == "" {
 		t.Skip("opt-in devops#1103 real-data acceptance: STRIDE_T07_REPLAY_USER (athlete UUID) + STRIDE_T07_REPLAY_BLOBS (local curve directory) + STRIDE_WORKER_TEST_MYSQL_DSN pointing at a disposable loopback database whose name contains \"replay\"; it publishes same-day v3 rows and resets v3 outputs and evidence for that athlete")
@@ -628,6 +644,19 @@ func TestHistoricalCalibrationRealDataReplay(t *testing.T) {
 	if err != nil || cfg.Net != "tcp" || !net.ParseIP(host).IsLoopback() || !strings.Contains(cfg.DBName, "replay") {
 		t.Fatal("the real-data replay publishes and resets v3 rows: it requires a loopback MySQL database whose name contains \"replay\"")
 	}
+	return user, dsn
+}
+
+func replayAsOfDay() string {
+	if asOfDay := os.Getenv("STRIDE_T07_REPLAY_AS_OF"); asOfDay != "" {
+		return asOfDay
+	}
+	return timefmt.ShanghaiToday().Format("2006-01-02")
+}
+
+func replayStore(t *testing.T) (string, string, *storage.Store, *tsstore.FileStore) {
+	t.Helper()
+	user, dsn := replayTarget(t)
 	blobs, err := tsstore.NewFileStore(os.Getenv("STRIDE_T07_REPLAY_BLOBS"))
 	if err != nil {
 		t.Fatal(err)
@@ -638,9 +667,48 @@ func TestHistoricalCalibrationRealDataReplay(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	st.SetTSBlobStore(blobs)
-	asOfDay := os.Getenv("STRIDE_T07_REPLAY_AS_OF")
-	if asOfDay == "" {
-		asOfDay = timefmt.ShanghaiToday().Format("2006-01-02")
+	return user, replayAsOfDay(), st, blobs
+}
+
+func replayDatabaseLabel() string {
+	dsn, _ := mysqldriver.ParseDSN(os.Getenv("STRIDE_WORKER_TEST_MYSQL_DSN"))
+	if dsn == nil {
+		return ""
 	}
+	return dsn.Addr + "/" + dsn.DBName
+}
+
+func TestHistoricalCalibrationRealDataReplay(t *testing.T) {
+	user, asOfDay, st, blobs := replayStore(t)
 	compareWithReference(t, st, blobs, user, asOfDay).log(t)
+}
+
+func TestHistoricalCalibrationRealDataSingleWorker(t *testing.T) {
+	if os.Getenv("STRIDE_T07_REPLAY_SINGLE") == "" {
+		t.Skip("opt-in devops#1103 real-data acceptance: set STRIDE_T07_REPLAY_SINGLE=1 with the replay env to run only the single-worker cold and hot passes on the athlete")
+	}
+	user, asOfDay, st, blobs := replayStore(t)
+	admin := openReplayAdmin(t)
+	admin.resetOutputs(t, user)
+	admin.resetEvidence(t, user)
+	cold, _, _ := incrementalPass(t, st, blobs, user, asOfDay)
+	admin.resetOutputs(t, user)
+	hot, _, _ := incrementalPass(t, st, blobs, user, asOfDay)
+	if cold.InputFingerprint != hot.InputFingerprint || cold.BundleFingerprint != hot.BundleFingerprint {
+		t.Fatalf("the cold and hot single-worker runs disagree: cold %+v, hot %+v", cold, hot)
+	}
+	if cold.Stats.CurveReads != cold.Stats.EvidenceBuilt || cold.Stats.UniqueCurves != cold.Stats.EvidenceBuilt {
+		t.Fatalf("a cold run must read every curve it builds exactly once: %+v", cold.Stats)
+	}
+	if hot.Stats.CurveReads != 0 || hot.Stats.EvidenceBuilt != 0 || hot.Stats.EvidenceReused != cold.Stats.EvidenceBuilt {
+		t.Fatalf("a hot run must reuse the prepared evidence and read no curve: hot %+v, cold %+v", hot.Stats, cold.Stats)
+	}
+	replayFile{
+		User: user, AsOfDay: asOfDay, TargetDays: TargetDays, InputFingerprint: cold.InputFingerprint,
+		CodeVersion: codeVersion(), BindingRevision: cold.BindingRevision, PolicyVersion: cold.PolicyVersion, PolicyRevision: cold.PolicyRevision,
+		Database: replayDatabaseLabel(), CurveStore: os.Getenv("STRIDE_T07_REPLAY_BLOBS"),
+	}.logTo(t, reportOf("single-worker cold", "", cold), reportOf("single-worker hot", "", hot))
+	if expect := os.Getenv("STRIDE_T07_REPLAY_EXPECT_BUNDLE"); expect != "" && expect != cold.BundleFingerprint {
+		t.Fatalf("bundle %s, want %s", cold.BundleFingerprint, expect)
+	}
 }
