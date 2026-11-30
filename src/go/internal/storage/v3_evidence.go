@@ -61,8 +61,104 @@ func (r *v3InputRow) signature(format int) ([]byte, error) {
 type V3EvidenceVisitor struct {
 	Running func(Activity) bool
 	// Return false for a miss or an unreadable/obsolete payload.
-	Reuse func([]byte) bool
+	Reuse func(Activity, []byte) bool
 	Build func(Activity, []TimeseriesPoint, []Lap) ([]byte, error)
+}
+
+func selectV3InputRows(db *gorm.DB, uid string, start, end time.Time) ([]v3InputRow, error) {
+	var rows []v3InputRow
+	// Keep the order (including same-day ties) of ActivitiesInWindow.
+	err := db.Table("activities AS a").
+		Select(`a.label_id, a.date, a.sport, a.sport_type, a.distance_m, a.duration_s,
+                    a.avg_hr, a.max_hr, a.avg_power, a.ts_blob_key, a.ts_point_count, a.ts_sha256,
+                    COALESCE((SELECT MAX(l.id) FROM laps l
+                              WHERE l.user_id=a.user_id AND l.label_id=a.label_id), 0) AS last_lap,
+                    c.input_hash, c.payload`).
+		Joins("LEFT JOIN running_calibration_v3_evidence c ON c.user_id=a.user_id AND c.label_id=a.label_id").
+		Where("a.user_id=? AND DATE(a.date + INTERVAL 8 HOUR) BETWEEN ? AND ?", uid, start.Format("2006-01-02"), end.Format("2006-01-02")).
+		Order("a.date,a.label_id").Scan(&rows).Error
+	return rows, err
+}
+
+func ensureV3Evidence(ctx context.Context, view *Store, uid string, r *v3InputRow, format int, visit V3EvidenceVisitor) (*V3CalibrationEvidence, error) {
+	if !visit.Running(r.Activity) {
+		return nil, nil
+	}
+	sig, err := r.signature(format)
+	if err != nil {
+		return nil, err
+	}
+	if sig != nil && bytes.Equal(sig, r.InputHash) && visit.Reuse(r.Activity, r.Payload) {
+		return nil, nil
+	}
+	points, err := view.ActivityTimeseries(ctx, uid, r.LabelID)
+	if err != nil {
+		return nil, err
+	}
+	laps, err := view.ActivityLaps(ctx, uid, r.LabelID)
+	if err != nil {
+		return nil, err
+	}
+	payload, err := visit.Build(r.Activity, points, laps)
+	if err != nil {
+		return nil, err
+	}
+	if sig == nil {
+		return nil, nil
+	}
+	cache := V3CalibrationEvidence{UserID: uid, LabelID: r.LabelID, ActivityDay: timefmt.ShanghaiDayStr(r.Date), InputHash: sig, Payload: payload}
+	return &cache, nil
+}
+
+func visitV3Evidence(ctx context.Context, tx *gorm.DB, view *Store, uid string, start, end time.Time, format int, visit V3EvidenceVisitor) error {
+	rows, err := selectV3InputRows(tx, uid, start, end)
+	if err != nil {
+		return err
+	}
+	var fresh []V3CalibrationEvidence
+	for i := range rows {
+		cache, err := ensureV3Evidence(ctx, view, uid, &rows[i], format, visit)
+		if err != nil {
+			return err
+		}
+		if cache != nil {
+			fresh = append(fresh, *cache)
+		}
+	}
+	if len(fresh) == 0 {
+		return nil
+	}
+	return tx.Clauses(clause.OnConflict{UpdateAll: true}).CreateInBatches(&fresh, 100).Error
+}
+
+func (s *Store) VisitV3CalibrationEvidence(ctx context.Context, user string, start, end time.Time, format int, visit V3EvidenceVisitor) error {
+	uid, err := canonicalUserID(user)
+	if err != nil {
+		return err
+	}
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return visitV3Evidence(ctx, tx, &Store{db: tx, tsBlob: s.tsBlob, tsCache: s.tsCache}, uid, start, end, format, visit)
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return fmt.Errorf("v3 evidence range: %w", err)
+	}
+	return nil
+}
+
+func v3EvidenceRetentionFloor(db *gorm.DB, uid, own string) (string, error) {
+	if !db.Migrator().HasTable(&HistoricalRecomputeRun{}) {
+		return own, nil
+	}
+	var earliest *string
+	err := db.Raw("SELECT DATE_FORMAT(MIN(DATE_SUB(target_from_day, INTERVAL ? DAY)), '%Y-%m-%d') FROM historical_recompute_runs WHERE user_id = ? AND state IN ?",
+		HistoricalRecomputeEvidenceDays, uid, []string{HistoricalRecomputeStatePending, HistoricalRecomputeStateRunning}).Scan(&earliest).Error
+	if err != nil {
+		return "", fmt.Errorf("v3 evidence retention floor: %w", err)
+	}
+	if earliest != nil && *earliest != "" && *earliest < own {
+		return *earliest, nil
+	}
+	return own, nil
 }
 
 func (s *Store) VisitV3CalibrationWindow(ctx context.Context, user string, start, end time.Time, format int, visit V3EvidenceVisitor) ([]DailyHealth, error) {
@@ -72,54 +168,14 @@ func (s *Store) VisitV3CalibrationWindow(ctx context.Context, user string, start
 	}
 	var health []DailyHealth
 	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var rows []v3InputRow
-		// Keep the order (including same-day ties) of ActivitiesInWindow.
-		err := tx.Table("activities AS a").
-			Select(`a.label_id, a.date, a.sport, a.sport_type, a.distance_m, a.duration_s,
-                    a.avg_hr, a.max_hr, a.avg_power, a.ts_blob_key, a.ts_point_count, a.ts_sha256,
-                    COALESCE((SELECT MAX(l.id) FROM laps l
-                              WHERE l.user_id=a.user_id AND l.label_id=a.label_id), 0) AS last_lap,
-                    c.input_hash, c.payload`).
-			Joins("LEFT JOIN running_calibration_v3_evidence c ON c.user_id=a.user_id AND c.label_id=a.label_id").
-			Where("a.user_id=? AND DATE(a.date + INTERVAL 8 HOUR) BETWEEN ? AND ?", uid, start.Format("2006-01-02"), end.Format("2006-01-02")).
-			Order("a.date,a.label_id").Scan(&rows).Error
+		if err := visitV3Evidence(ctx, tx, &Store{db: tx, tsBlob: s.tsBlob, tsCache: s.tsCache}, uid, start, end, format, visit); err != nil {
+			return err
+		}
+		floor, err := v3EvidenceRetentionFloor(tx, uid, start.Format("2006-01-02"))
 		if err != nil {
 			return err
 		}
-		view := &Store{db: tx, tsBlob: s.tsBlob, tsCache: s.tsCache}
-		for i := range rows {
-			r := &rows[i]
-			if !visit.Running(r.Activity) {
-				continue
-			}
-			sig, err := r.signature(format)
-			if err != nil {
-				return err
-			}
-			if sig != nil && bytes.Equal(sig, r.InputHash) && visit.Reuse(r.Payload) {
-				continue
-			}
-			points, err := view.ActivityTimeseries(ctx, uid, r.LabelID)
-			if err != nil {
-				return err
-			}
-			laps, err := view.ActivityLaps(ctx, uid, r.LabelID)
-			if err != nil {
-				return err
-			}
-			payload, err := visit.Build(r.Activity, points, laps)
-			if err != nil {
-				return err
-			}
-			if sig == nil {
-				continue
-			}
-			cache := V3CalibrationEvidence{UserID: uid, LabelID: r.LabelID, ActivityDay: timefmt.ShanghaiDayStr(r.Date), InputHash: sig, Payload: payload}
-			if err := tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&cache).Error; err != nil {
-				return err
-			}
-		}
-		if err := tx.Where("user_id=? AND activity_day < ?", uid, start.Format("2006-01-02")).Delete(&V3CalibrationEvidence{}).Error; err != nil {
+		if err := tx.Where("user_id=? AND activity_day < ?", uid, floor).Delete(&V3CalibrationEvidence{}).Error; err != nil {
 			return err
 		}
 		// The legacy reader admits both YYYYMMDD and YYYY-MM-DD health dates.

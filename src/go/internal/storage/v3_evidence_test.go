@@ -36,7 +36,7 @@ func TestV3EvidenceWindow(t *testing.T) {
 	var visits []string
 	v := V3EvidenceVisitor{
 		Running: func(Activity) bool { return true },
-		Reuse:   func(b []byte) bool { visits = append(visits, "reuse"); return string(b) == "ok" },
+		Reuse:   func(_ Activity, b []byte) bool { visits = append(visits, "reuse"); return string(b) == "ok" },
 		Build: func(Activity, []TimeseriesPoint, []Lap) ([]byte, error) {
 			visits = append(visits, "build")
 			return []byte("ok"), nil

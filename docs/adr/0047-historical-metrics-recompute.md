@@ -78,8 +78,8 @@ the analysis honestly is not.
   pinned calibration-window digest (row count, max update, source CRC sum)
   supersedes the metrics run the moment any window day is rewritten — before
   any further staging and again inside the publication fence. Within a single
-  chunk, T07's own per-day atomic publication keeps each row individually
-  consistent (its visibility argument), so no mixed-vintage row can publish.
+  chunk, T07's own atomic batch publication (ADR 0046) keeps each day's row
+  individually consistent (its visibility argument), so no mixed-vintage row can publish.
 
 ## Revision isolation
 

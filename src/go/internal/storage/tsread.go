@@ -181,6 +181,9 @@ func (s *Store) readActivityBlob(ctx context.Context, uid, labelID string) ([]Ti
 		return nil, readFailed("get_error", key,
 			slog.Duration("latency", time.Since(start)), slog.String("error", err.Error()))
 	}
+	if stats, ok := ctx.Value(tsReadStatsKey{}).(*TSReadStats); ok {
+		stats.recordCurveRead(key)
+	}
 	blob, err := tsstore.DecodePoints(payload)
 	if err != nil {
 		return nil, readFailed("decode_error", key,

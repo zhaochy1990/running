@@ -1,6 +1,7 @@
 // Package historicalcalibration provides the worker job handler for job type
-// "historical_calibration_recompute" (devops#1011, epic devops#1004 T07): the
-// explicit, auditable, default-off historical-calibration recompute run.
+// "historical_calibration_recompute" (devops#1011, devops#1103, epic
+// devops#1004 T07): the explicit, auditable, default-off historical-calibration
+// recompute run.
 //
 // Semantics this executor owns (the ticket's acceptance criteria):
 //
@@ -10,17 +11,16 @@
 //     step or a listener — the only entry is an operator-dispatched job of
 //     this type, and the handler stays inert unless the rollout flag is on.
 //   - Event cutoff (AC2): each target day D is estimated through the canonical
-//     per-day seam (compute.RunCalibrationAsOfDay) over the activities of
-//     [D-179, D] and the health rows of [D-89, D] — the estimator's own as-of
-//     windows. No future event contributes to a day's baseline, and the
-//     active/candidate policy is never touched (v3-only; a non-v3 active
-//     policy is refused, ADR 0045/0046).
-//   - Chunked resume with yield (AC3): one job run processes at most 7 target
-//     days (日校准每 7 日 checkpoint), persists the day ledger, then chains the
-//     next chunk as a NEW job and returns in_progress — the per-user work
-//     holds no lease between chunks, so new trainings and webhooks jump the
-//     queue. Evidence-insufficient days are recorded partial/unavailable in
-//     the ledger; they are honest outcomes, never retried as network faults.
+//     per-day estimate over the activities of [D-180, D] and the health rows of
+//     [D-89, D] — the estimator's own as-of windows. No future event contributes
+//     to a day's baseline, and the active/candidate policy is never touched
+//     (v3-only; a non-v3 active policy is refused, ADR 0045/0046).
+//   - Single worker, batched commits (devops#1103): one job holds the run and
+//     walks the target window oldest-first, reusing the per-activity evidence
+//     of the v3 delta update in a rolling window so every curve is read at
+//     most once. Snapshots, both zone sets, the day ledger and the checkpoint
+//     commit together every BatchDays target days; a worker that takes over
+//     resumes from the first day without a ledger row.
 //   - Frozen bundle + visibility (AC4): each day's snapshot publishes under
 //     the same (user, day, version) natural key as the ordinary path — every
 //     row individually consistent as-of its day — and the run's final
@@ -28,10 +28,10 @@
 //     the pinned input revisions, the set marker downstream derived recompute
 //     steps (load/PMC/ability, later tickets) must consume as one consistent
 //     baseline.
-//   - Revision isolation (AC5): before every chunk publishes and again at
-//     final publication the run re-verifies its pinned binding revision,
+//   - Revision isolation (AC5): before every batch publishes and again at final
+//     publication the run re-verifies its pinned binding revision,
 //     policy revision and data fingerprint; a change supersedes the run — old
-//     chunks refuse to publish — and concurrent explicit requests
+//     batches refuse to publish — and concurrent explicit requests
 //     create-or-merge onto at most one active run per user. No production
 //     backfill is executed by this ticket: the flag is off by default and the
 //     spec authorizes development of the capability only.
@@ -42,13 +42,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/zhaochy1990/stride/internal/compute/calibration"
-	"github.com/zhaochy1990/stride/internal/compute/watchmap"
+	"github.com/zhaochy1990/stride/internal/compute/calibrationsource"
 	handlerscompute "github.com/zhaochy1990/stride/internal/handlers/compute"
 	"github.com/zhaochy1990/stride/internal/job"
 	"github.com/zhaochy1990/stride/internal/storage"
@@ -65,57 +65,53 @@ const JobType = "historical_calibration_recompute"
 // a day's evidence may reach 180 activity days / 90 health days back.
 const (
 	TargetDays           = 365
-	EvidenceActivityDays = 180
+	EvidenceActivityDays = handlerscompute.CalibrationLookbackDays
 	EvidenceHealthDays   = 90
 )
 
-// Chunk cadence (AC3): at most DaysPerChunk target days per job run — the
-// 日校准每 7 日 checkpoint of the parent spec. maxChunkSeq bounds a run's
-// continuations so a pathological no-progress loop surfaces as a failed run
-// instead of spinning forever (53 chunks cover 365 days; job-level retries
-// re-run the same chunk key without bumping the run's ChunkSeq).
+// BatchDays target days share one commit. maxChunkSeq bounds a run's job
+// takeovers so a pathological loop surfaces as a failed run instead of
+// spinning forever; retries of the same job do not count.
 const (
-	DaysPerChunk = 7
-	maxChunkSeq  = 200
+	BatchDays   = 30
+	maxChunkSeq = 200
 )
 
 // Store is the persistence + canonical-input surface the executor needs
 // (satisfied by *storage.Store).
 type Store interface {
-	// The canonical per-day calibration seam's whole surface.
+	// The calibration policy, revision and override reads.
 	handlerscompute.CalibrationStore
+	calibrationsource.V3EvidenceSource
 	// Run tables.
 	ClaimOrCreateHistoricalRecomputeRun(ctx context.Context, spec storage.HistoricalRecomputeClaimSpec) (*storage.HistoricalRecomputeClaimResult, error)
 	GetHistoricalRecomputeRun(ctx context.Context, runID string) (*storage.HistoricalRecomputeRun, error)
 	ListHistoricalRecomputeDays(ctx context.Context, runID string) ([]*storage.HistoricalRecomputeDay, error)
-	RecordHistoricalRecomputeDay(ctx context.Context, row *storage.HistoricalRecomputeDay) (bool, error)
-	HistoricalRecomputeCounts(ctx context.Context, runID string) (storage.HistoricalRecomputeDayCounts, error)
-	AdvanceHistoricalRecomputeCheckpoint(ctx context.Context, runID, checkpointDay string, chunkSeq int, jobID string) error
-	FinalizeHistoricalRecomputeRun(ctx context.Context, runID, state, bundleFingerprint string, counts storage.HistoricalRecomputeDayCounts) error
+	AdoptHistoricalRecomputeRun(ctx context.Context, runID, jobID string) (*storage.HistoricalRecomputeRun, error)
+	CommitHistoricalRecomputeBatch(ctx context.Context, runID, jobID string, days []storage.HistoricalRecomputeDayPublication) (storage.HistoricalRecomputeBatchOutcome, error)
+	FreezeHistoricalRecomputeRun(ctx context.Context, runID, jobID string) (*storage.HistoricalRecomputeRun, error)
 	SupersedeHistoricalRecomputeRun(ctx context.Context, runID, reason string) error
 	FailHistoricalRecomputeRun(ctx context.Context, runID, msg string) error
 	// Pinned-revision inputs.
 	GetWatchBinding(ctx context.Context, userID string) (*storage.WatchBindingState, error)
 	OnboardingAnalysisDigest(ctx context.Context, userID, fromDay, toDay string) (storage.OnboardingAnalysisDigest, error)
-	// Job lookups (enqueue-conflict adoption + merge liveness).
+	// Job lookups (merge liveness).
 	JobByID(ctx context.Context, jobID string) (*job.Job, error)
-	JobByIdempotencyKey(ctx context.Context, userID, key string) (*job.Job, error)
 }
 
 // Config wires the handler. Enabled is the rollout flag (default off):
 // disabled workers fail any stray job permanently instead of running an
-// unauthorized historical recompute. ChunkDays overrides DaysPerChunk (tests).
+// unauthorized historical recompute. BatchDays overrides the batch size (tests).
 type Config struct {
 	Store     Store
-	Enq       job.Enqueuer
 	Enabled   bool
-	ChunkDays int
+	BatchDays int
 }
 
-// chunkInput is the job's InputJSON. Request jobs (operator-dispatched) carry
+// jobInput is the job's InputJSON. Request jobs (operator-dispatched) carry
 // Request=true and optionally pin the analysis as-of day; continuation jobs
-// chained by a finished chunk carry the run id they advance.
-type chunkInput struct {
+// carry the run they resume.
+type jobInput struct {
 	Request         bool   `json:"request,omitempty"`
 	AsOfDay         string `json:"as_of_day,omitempty"`
 	BindingRevision int64  `json:"binding_revision,omitempty"`
@@ -144,13 +140,28 @@ type runResult struct {
 	SupersedeReason   string                               `json:"supersede_reason,omitempty"`
 	SupersededFrom    string                               `json:"superseded_run,omitempty"`
 	CreatedRun        bool                                 `json:"created_run,omitempty"`
+	Stats             runStats                             `json:"stats"`
+}
+
+type runStats struct {
+	WallMS         int64 `json:"wall_ms"`
+	QueueWaitMS    int64 `json:"queue_wait_ms"`
+	EvidencePrepMS int64 `json:"evidence_prep_ms"`
+	DayComputeMS   int64 `json:"day_compute_ms"`
+	BatchWriteMS   int64 `json:"batch_write_ms"`
+	FinalFreezeMS  int64 `json:"final_freeze_ms"`
+	Batches        int   `json:"batches"`
+	CurveReads     int   `json:"curve_reads"`
+	UniqueCurves   int   `json:"unique_curves"`
+	EvidenceReused int   `json:"evidence_reused"`
+	EvidenceBuilt  int   `json:"evidence_built"`
 }
 
 // New returns the historical_calibration_recompute job.Handler.
 func New(cfg Config) job.Handler {
-	chunkDays := cfg.ChunkDays
-	if chunkDays <= 0 {
-		chunkDays = DaysPerChunk
+	batchDays := cfg.BatchDays
+	if batchDays <= 0 {
+		batchDays = BatchDays
 	}
 	return func(ctx context.Context, j *job.Job, hb job.Heartbeat) (string, error) {
 		if !cfg.Enabled {
@@ -161,22 +172,22 @@ func New(cfg Config) job.Handler {
 			return "", job.NewPermanentError("historical_recompute_disabled",
 				errors.New("historicalcalibration: the explicit historical recompute rollout flag is off"))
 		}
-		if cfg.Store == nil || cfg.Enq == nil {
+		if cfg.Store == nil {
 			return "", job.NewPermanentError("bad_wiring",
-				errors.New("historicalcalibration: store and enqueue are required"))
+				errors.New("historicalcalibration: store is required"))
 		}
 		user := j.UserID
 		if _, err := uuid.Parse(user); err != nil {
 			return "", job.NewPermanentError("bad_partition",
 				fmt.Errorf("historicalcalibration: partition key must be a user UUID: %w", err))
 		}
-		var in chunkInput
+		var in jobInput
 		if j.InputJSON != "" {
 			if err := json.Unmarshal([]byte(j.InputJSON), &in); err != nil {
 				return "", job.NewPermanentError("bad_payload", fmt.Errorf("historicalcalibration: parse input: %w", err))
 			}
 		}
-		e := &executor{cfg: cfg, chunkDays: chunkDays, user: user, job: j, hb: hb}
+		e := &executor{cfg: cfg, batchDays: batchDays, user: user, job: j, hb: hb, started: time.Now()}
 		var run *storage.HistoricalRecomputeRun
 		var created, merged bool
 		var supersededFrom string
@@ -191,16 +202,8 @@ func New(cfg Config) job.Handler {
 				return "", job.NewPermanentError("run_gone",
 					fmt.Errorf("historicalcalibration: run %s not found", in.RunID))
 			}
-			if !r.Terminal() {
-				if in.ChunkSeq > 0 && in.ChunkSeq < r.ChunkSeq {
-					return e.resultJSON(r, "merged"), nil
-				}
-				// Track the executing continuation before its first checkpoint.
-				// A recovered chunk can run for minutes before it advances.
-				r.ChunkSeq = max(r.ChunkSeq, in.ChunkSeq)
-				if err := cfg.Store.AdvanceHistoricalRecomputeCheckpoint(ctx, r.RunID, "", r.ChunkSeq, j.ID); err != nil {
-					return "", err
-				}
+			if !r.Terminal() && in.ChunkSeq > 0 && in.ChunkSeq < r.ChunkSeq && derefStr(r.LastJobID) != j.ID {
+				return e.resultJSON(r, "merged"), nil
 			}
 			run = r
 		default:
@@ -237,17 +240,21 @@ func New(cfg Config) job.Handler {
 // executor carries one job invocation's context.
 type executor struct {
 	cfg            Config
-	chunkDays      int
+	batchDays      int
 	user           string
 	job            *job.Job
 	hb             job.Heartbeat
+	started        time.Time
 	supersededFrom string
 	createdRun     bool
 	daysProcessed  int
+	window         *calibrationsource.V3RollingEvidence
+	curveReads     *storage.TSReadStats
+	stats          runStats
 }
 
 // claim resolves the CURRENT pinned revisions and atomically create-or-merges
-// the user's active run (AC5 合并派发): same identity → merge (and if a chunk
+// the user's active run (AC5 合并派发): same identity → merge (and if a job
 // is still live, this request only observes), different identity → the old
 // run is superseded and a fresh run starts under the new revision.
 func (e *executor) claim(ctx context.Context, asOfDay string, bindingRevision int64, createdBy string) (*storage.HistoricalRecomputeRun, bool, bool, *string, error) {
@@ -304,7 +311,7 @@ func (e *executor) claim(ctx context.Context, asOfDay string, bindingRevision in
 		return nil, false, false, nil, err
 	}
 	if !claim.Created {
-		// Merged into a live run: if its latest chunk job is still queued or
+		// Merged into a live run: if its owning job is still queued or
 		// running, this request observes instead of executing beside it.
 		if claim.Run.LastJobID != nil && *claim.Run.LastJobID != e.job.ID {
 			if j, err := e.cfg.Store.JobByID(ctx, *claim.Run.LastJobID); err == nil && j != nil && !j.Status.Terminal() {
@@ -356,30 +363,22 @@ func CheckPinnedInputs(ctx context.Context, store pinnedInputStore, run *storage
 	return "", nil
 }
 
-// advanceRun executes one bounded chunk of the run and either chains the next
-// chunk or publishes the terminal outcome.
 func (e *executor) advanceRun(ctx context.Context, run *storage.HistoricalRecomputeRun) (string, error) {
 	store := e.cfg.Store
-	// Publish fence BEFORE any chunk write (旧块拒绝发布).
-	reason, err := CheckPinnedInputs(ctx, store, run)
+	run, err := store.AdoptHistoricalRecomputeRun(ctx, run.RunID, e.job.ID)
 	if err != nil {
 		return "", err
 	}
-	if reason != "" {
-		if err := store.SupersedeHistoricalRecomputeRun(ctx, run.RunID, reason); err != nil {
-			return "", err
-		}
-		run.State, run.SupersedeReason = storage.HistoricalRecomputeStateSuperseded, &reason
-		return e.resultJSON(run, storage.HistoricalRecomputeStateSuperseded), nil
+	if run.Terminal() {
+		return e.resultJSON(run, run.State), nil
 	}
 	if run.ChunkSeq >= maxChunkSeq {
-		msg := fmt.Sprintf("run exceeded %d chunk continuations", maxChunkSeq)
+		msg := fmt.Sprintf("run exceeded %d job takeovers", maxChunkSeq)
 		if err := store.FailHistoricalRecomputeRun(ctx, run.RunID, msg); err != nil {
 			return "", err
 		}
 		return "", job.NewPermanentError("chunk_budget_exceeded", errors.New(msg))
 	}
-
 	days, err := pendingDays(run)
 	if err != nil {
 		return "", err
@@ -388,174 +387,172 @@ func (e *executor) advanceRun(ctx context.Context, run *storage.HistoricalRecomp
 	if err != nil {
 		return "", err
 	}
-	done := make(map[string]bool, len(ledger))
-	for _, d := range ledger {
-		done[d.Day] = true
+	settled := make(map[string]bool, len(ledger))
+	for _, row := range ledger {
+		settled[row.Day] = true
 	}
-	var chunk []string
-	for _, d := range days {
-		if !done[d] {
-			chunk = append(chunk, d)
-			if len(chunk) >= e.chunkDays {
-				break
-			}
-		}
+	first := slices.IndexFunc(days, func(day string) bool { return !settled[day] })
+	if first < 0 {
+		return e.freeze(ctx, run, len(days))
 	}
 
-	processed := 0
-	for i, day := range chunk {
-		if err := e.processDay(ctx, run, day); err != nil {
-			// An infra fault mid-chunk is retryable at the JOB level: the
-			// ledger keeps every settled day, so the re-run resumes exactly
-			// here. Evidence gaps are NOT errors (AC3) — they are recorded
-			// inside processDay.
-			return "", err
-		}
-		processed = i + 1
-		e.heartbeat("historical_calibration", progress(len(done)+processed, run.DaysTotal))
+	lastDay, err := time.Parse("2006-01-02", run.TargetToDay)
+	if err != nil {
+		return "", err
 	}
-	if processed > 0 {
-		if err := store.AdvanceHistoricalRecomputeCheckpoint(ctx, run.RunID, chunk[processed-1], run.ChunkSeq, e.job.ID); err != nil {
-			return "", err
-		}
-		run.CheckpointDay = &chunk[processed-1]
+	ctx, e.curveReads = storage.WithTSReadStats(ctx)
+	e.window, err = calibrationsource.NewV3RollingEvidence(ctx, store, run.UserID, EvidenceActivityDays, lastDay)
+	if err != nil {
+		return "", err
 	}
-
-	remaining := len(days) - len(done) - processed
-	if remaining > 0 {
-		// Chain the next chunk as a NEW job (让权): between chunks the
-		// per-user work holds no lease, and the queue can prioritize new
-		// trainings and webhooks. The stable chunk key dedupes crash-restarts.
-		nextSeq := run.ChunkSeq + 1
-		input, err := json.Marshal(chunkInput{RunID: run.RunID, ChunkSeq: nextSeq})
+	var batch []storage.HistoricalRecomputeDayPublication
+	for _, day := range days[first:] {
+		if settled[day] {
+			continue
+		}
+		publication, err := e.settleDay(ctx, day)
 		if err != nil {
+			// An infra fault mid-batch is retryable at the JOB level: the
+			// ledger keeps every settled batch, so the re-run resumes exactly
+			// here. Evidence gaps are NOT errors (AC3) — they are recorded
+			// inside settleDay.
 			return "", err
 		}
-		key := continuationKey(run.RunID, nextSeq)
-		jobID, err := e.cfg.Enq.Enqueue(ctx, job.EnqueueSpec{
-			Type: JobType, UserID: run.UserID,
-			InputJSON: string(input), IdempotencyKey: key,
-		})
-		if errors.Is(err, job.ErrConflict) {
-			existing, lookupErr := store.JobByIdempotencyKey(ctx, run.UserID, key)
-			if lookupErr != nil {
-				return "", fmt.Errorf("historicalcalibration: continuation conflict resolve: %w", lookupErr)
-			}
-			jobID = existing.ID
-		} else if err != nil {
-			// The chunk's writes are durable (ledger + checkpoint); a failed
-			// enqueue surfaces as a retryable job error so the re-run re-does
-			// only the chaining — never the settled days.
-			return "", fmt.Errorf("historicalcalibration: chain next chunk: %w", err)
+		batch = append(batch, publication)
+		if len(batch) < e.batchDays {
+			continue
 		}
-		if err := store.AdvanceHistoricalRecomputeCheckpoint(ctx, run.RunID, "", nextSeq, jobID); err != nil {
-			return "", err
+		if result, err := e.commit(ctx, run, first, len(days), batch); err != nil || result != "" {
+			return result, err
 		}
-		run.ChunkSeq = nextSeq
-		run.State = storage.HistoricalRecomputeStateRunning
-		return e.resultJSON(run, "in_progress"), nil
+		batch = nil
 	}
+	if len(batch) > 0 {
+		if result, err := e.commit(ctx, run, first, len(days), batch); err != nil || result != "" {
+			return result, err
+		}
+	}
+	return e.freeze(ctx, run, len(days))
+}
 
-	// Final publication: re-verify the pinned revisions one last time, then
-	// freeze the whole ledger into the bundle fingerprint (AC4/AC5).
-	reason, err = CheckPinnedInputs(ctx, store, run)
+func (e *executor) settleDay(ctx context.Context, day string) (storage.HistoricalRecomputeDayPublication, error) {
+	asOf, err := time.Parse("2006-01-02", day)
+	if err != nil {
+		return storage.HistoricalRecomputeDayPublication{}, fmt.Errorf("historicalcalibration: bad target day %q: %w", day, err)
+	}
+	// The evidence probe decides whether the day has anything to estimate at
+	// all: running activities over the 180-day probe window plus RHR days over
+	// the 90-day health window (the estimator drops non-running sports — a
+	// strength-only day is no calibration evidence).
+	loading := time.Now()
+	rows, err := e.window.Day(ctx, asOf)
+	e.stats.EvidencePrepMS += millisSince(loading)
+	if err != nil {
+		return storage.HistoricalRecomputeDayPublication{}, err
+	}
+	probeStart := asOf.AddDate(0, 0, -(EvidenceActivityDays - 1))
+	runningEvidence := 0
+	for _, r := range rows {
+		if !r.Day.Before(probeStart) {
+			runningEvidence++
+		}
+	}
+	healthStart := asOf.AddDate(0, 0, -(EvidenceHealthDays - 1))
+	healthDays := 0
+	for _, h := range e.window.Health() {
+		if !h.Date.Before(healthStart) && !h.Date.After(asOf) {
+			healthDays++
+		}
+	}
+	if runningEvidence == 0 && healthDays == 0 {
+		// A day with zero evidence in both windows writes NO snapshot and
+		// records unavailable — explicitly not an error (AC3 证据缺失如实报告).
+		return storage.HistoricalRecomputeDayPublication{Day: day, Status: storage.HistoricalRecomputeDayUnavailable, Reason: "no_evidence"}, nil
+	}
+	computing := time.Now()
+	estimate, err := handlerscompute.EstimateCalibrationV3FromEvidence(e.user, asOf, calibrationsource.EvidenceOf(rows), e.window.Health())
+	e.stats.DayComputeMS += millisSince(computing)
+	if err != nil {
+		return storage.HistoricalRecomputeDayPublication{}, err
+	}
+	publication := storage.HistoricalRecomputeDayPublication{
+		Day: day, Status: storage.HistoricalRecomputeDayPartial, Reason: "insufficient_evidence",
+		CalibrationPublication: estimate.CalibrationPublication,
+	}
+	if estimate.CentersDone {
+		publication.Status, publication.Reason = storage.HistoricalRecomputeDayReady, ""
+	}
+	return publication, nil
+}
+
+func (e *executor) commit(ctx context.Context, run *storage.HistoricalRecomputeRun, settledBefore, total int, batch []storage.HistoricalRecomputeDayPublication) (string, error) {
+	reason, err := CheckPinnedInputs(ctx, e.cfg.Store, run)
 	if err != nil {
 		return "", err
 	}
 	if reason != "" {
-		if err := store.SupersedeHistoricalRecomputeRun(ctx, run.RunID, reason); err != nil {
-			return "", err
-		}
-		run.State, run.SupersedeReason = storage.HistoricalRecomputeStateSuperseded, &reason
-		return e.resultJSON(run, storage.HistoricalRecomputeStateSuperseded), nil
+		return e.supersede(ctx, run, reason)
 	}
-	ledgerRows, err := store.ListHistoricalRecomputeDays(ctx, run.RunID)
+	writing := time.Now()
+	out, err := e.cfg.Store.CommitHistoricalRecomputeBatch(ctx, run.RunID, e.job.ID, batch)
+	e.stats.BatchWriteMS += millisSince(writing)
+	if errors.Is(err, storage.ErrHistoricalRecomputeNotOwner) || errors.Is(err, storage.ErrHistoricalRecomputeNotActive) {
+		return e.observe(ctx, run.RunID)
+	}
 	if err != nil {
 		return "", err
 	}
-	counts, err := store.HistoricalRecomputeCounts(ctx, run.RunID)
-	if err != nil {
-		return "", err
-	}
-	rows := make([]storage.HistoricalRecomputeDay, len(ledgerRows))
-	for i, r := range ledgerRows {
-		rows[i] = *r
-	}
-	bundleFP := storage.HistoricalRecomputeBundleFingerprint(rows)
-	state := storage.HistoricalRecomputeStateCompleted
-	if counts.Partial > 0 || counts.Unavailable > 0 {
-		state = storage.HistoricalRecomputeStateCompletedWithGaps
-	}
-	if err := store.FinalizeHistoricalRecomputeRun(ctx, run.RunID, state, bundleFP, counts); err != nil {
-		return "", err
-	}
-	run.State, run.BundleFingerprint = state, &bundleFP
-	run.DaysTotal, run.DaysReady, run.DaysPartial, run.DaysUnavailable =
-		counts.Total, counts.Ready, counts.Partial, counts.Unavailable
-	return e.resultJSON(run, state), nil
+	e.stats.Batches++
+	e.daysProcessed += len(out.Days)
+	checkpoint := out.CheckpointDay
+	run.CheckpointDay = &checkpoint
+	e.heartbeat("historical_calibration", progress(settledBefore+e.daysProcessed, total))
+	return "", nil
 }
 
-// processDay executes ONE target day: canonical per-day estimate under the
-// day's event cutoff, honest outcome classification, ledger write. A day with
-// zero evidence in both windows writes NO snapshot (nothing to estimate) and
-// records unavailable — explicitly not an error (AC3 证据缺失如实报告).
-func (e *executor) processDay(ctx context.Context, run *storage.HistoricalRecomputeRun, day string) error {
-	asOf, err := time.Parse("2006-01-02", day)
+func (e *executor) freeze(ctx context.Context, run *storage.HistoricalRecomputeRun, total int) (string, error) {
+	// Final publication: re-verify the pinned revisions one last time, then
+	// freeze the whole ledger into the bundle fingerprint (AC4/AC5).
+	reason, err := CheckPinnedInputs(ctx, e.cfg.Store, run)
 	if err != nil {
-		return fmt.Errorf("historicalcalibration: bad target day %q: %w", day, err)
+		return "", err
 	}
-	// Cheap evidence probe first: the 180-day RUNNING-activity window (the
-	// estimator drops non-running sports — a strength-only day is no
-	// calibration evidence) + 90-day RHR health window decide whether the day
-	// has anything to estimate at all.
-	activities, err := e.cfg.Store.ActivitiesInWindow(ctx, run.UserID, "",
-		asOf.AddDate(0, 0, -(EvidenceActivityDays-1)), asOf)
+	if reason != "" {
+		return e.supersede(ctx, run, reason)
+	}
+	freezing := time.Now()
+	frozen, err := e.cfg.Store.FreezeHistoricalRecomputeRun(ctx, run.RunID, e.job.ID)
+	e.stats.FinalFreezeMS += millisSince(freezing)
+	if errors.Is(err, storage.ErrHistoricalRecomputeNotOwner) {
+		return e.observe(ctx, run.RunID)
+	}
 	if err != nil {
-		return err
+		return "", err
 	}
-	runningEvidence := 0
-	for i := range activities {
-		if watchmap.IsRunningSport(watchmap.SportFromRow(activities[i].Sport, activities[i].SportType)) {
-			runningEvidence++
-		}
-	}
-	health, err := e.cfg.Store.DailyHealthWithRHR(ctx, run.UserID)
-	if err != nil {
-		return err
-	}
-	healthStart := asOf.AddDate(0, 0, -(EvidenceHealthDays - 1))
-	healthDays := 0
-	for _, h := range health {
-		d, ok := parseHealthDay(h.Date)
-		if ok && !d.Before(healthStart) && !d.After(asOf) {
-			healthDays++
-		}
-	}
-	row := &storage.HistoricalRecomputeDay{RunID: run.RunID, Day: day}
-	switch {
-	case runningEvidence == 0 && healthDays == 0:
-		row.Status, row.Reason = storage.HistoricalRecomputeDayUnavailable, "no_evidence"
-	default:
-		out, err := handlerscompute.RunCalibrationAsOfDay(ctx, e.cfg.Store, run.UserID, asOf, run.PolicyVersion)
-		if err != nil {
-			return err
-		}
-		row.Status = storage.HistoricalRecomputeDayPartial
-		row.Reason = "insufficient_evidence"
-		if out.CentersDone {
-			row.Status, row.Reason = storage.HistoricalRecomputeDayReady, ""
-		}
-		row.SnapshotID = &out.SnapshotID
-		row.Fingerprint = out.Fingerprint
-		row.VerifiedExisting = out.Verified
-	}
-	_, err = e.cfg.Store.RecordHistoricalRecomputeDay(ctx, row)
-	return err
+	e.heartbeat("historical_calibration", progress(total, total))
+	return e.resultJSON(frozen, frozen.State), nil
 }
 
-// continuationKey is the stable idempotency key of one chunk continuation.
-func continuationKey(runID string, chunkSeq int) string {
-	return fmt.Sprintf("histcal:%s:c%d", runID, chunkSeq)
+func (e *executor) supersede(ctx context.Context, run *storage.HistoricalRecomputeRun, reason string) (string, error) {
+	if err := e.cfg.Store.SupersedeHistoricalRecomputeRun(ctx, run.RunID, reason); err != nil {
+		return "", err
+	}
+	run.State, run.SupersedeReason = storage.HistoricalRecomputeStateSuperseded, &reason
+	return e.resultJSON(run, storage.HistoricalRecomputeStateSuperseded), nil
+}
+
+func (e *executor) observe(ctx context.Context, runID string) (string, error) {
+	run, err := e.cfg.Store.GetHistoricalRecomputeRun(ctx, runID)
+	if err != nil {
+		return "", err
+	}
+	if run == nil {
+		return "", fmt.Errorf("historicalcalibration: run %s not found", runID)
+	}
+	if run.Terminal() {
+		return e.resultJSON(run, run.State), nil
+	}
+	return e.resultJSON(run, "merged"), nil
 }
 
 // pendingDays lists the run's target days oldest-first.
@@ -578,6 +575,10 @@ func pendingDays(run *storage.HistoricalRecomputeRun) ([]string, error) {
 	return days, nil
 }
 
+func millisSince(t time.Time) int64 {
+	return max(time.Since(t).Milliseconds(), 0)
+}
+
 func (e *executor) resultJSON(run *storage.HistoricalRecomputeRun, status string) string {
 	out := runResult{
 		User: run.UserID, RunID: run.RunID, Status: status,
@@ -593,6 +594,7 @@ func (e *executor) resultJSON(run *storage.HistoricalRecomputeRun, status string
 		},
 		SupersededFrom: e.supersededFrom,
 		CreatedRun:     e.createdRun,
+		Stats:          e.runStats(),
 	}
 	if run.CheckpointDay != nil {
 		out.CheckpointDay = *run.CheckpointDay
@@ -608,6 +610,21 @@ func (e *executor) resultJSON(run *storage.HistoricalRecomputeRun, status string
 		return "{}"
 	}
 	return string(raw)
+}
+
+func (e *executor) runStats() runStats {
+	stats := e.stats
+	stats.WallMS = millisSince(e.started)
+	if e.job != nil {
+		stats.QueueWaitMS = max(e.started.Sub(e.job.CreatedAt).Milliseconds(), 0)
+	}
+	if e.curveReads != nil {
+		stats.CurveReads, stats.UniqueCurves = e.curveReads.CurveReads(), e.curveReads.UniqueCurves()
+	}
+	if e.window != nil {
+		stats.EvidenceReused, stats.EvidenceBuilt = e.window.Reused, e.window.Built
+	}
+	return stats
 }
 
 func progress(done, total int) int {
@@ -633,18 +650,4 @@ func derefStr(s *string) string {
 		return ""
 	}
 	return *s
-}
-
-// parseHealthDay parses a daily_health.date (Shanghai-local, "YYYYMMDD" or
-// "YYYY-MM-DD") into a UTC-midnight civil day (same rule as calibrationsource).
-func parseHealthDay(s string) (time.Time, bool) {
-	s = strings.ReplaceAll(strings.TrimSpace(s), "-", "")
-	if len(s) < 8 {
-		return time.Time{}, false
-	}
-	t, err := time.Parse("20060102", s[:8])
-	if err != nil {
-		return time.Time{}, false
-	}
-	return t, true
 }

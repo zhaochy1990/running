@@ -2,6 +2,7 @@ package onboardingsync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -137,24 +138,26 @@ func TestOnboardingSyncHistoricalSweepRecoversInterruptedMultiYearHistory(t *tes
 	}
 	assertHistoricalJob(t, h, sess, historicalmetrics.JobType, false)
 
-	cal := historicalcalibration.New(historicalcalibration.Config{Store: h.store, Enq: h.svc.enq, Enabled: true, ChunkDays: 180})
+	cal := historicalcalibration.New(historicalcalibration.Config{Store: h.store, Enabled: true})
 	metrics := historicalmetrics.New(historicalmetrics.Config{Store: h.store, Enq: h.svc.enq, Enabled: true})
-	finishHistoricalJob(t, h, first, cal)
+	loseHistoricalJob(t, h, first, historicalcalibration.New(historicalcalibration.Config{
+		Store: &interruptedCalibrationStore{Store: h.store, loseAfter: 1}, Enabled: true,
+	}))
 	firstRun, err := h.store.ActiveHistoricalRecomputeRunByUser(ctx, user)
 	if err != nil || firstRun == nil {
 		t.Fatalf("first calibration run: %v", err)
 	}
 	seedHistoryActivity(t, h, user, "sync-while-calibrating", today)
-	finishHistoricalJob(t, h, assertHistoricalJob(t, h, sess, historicalcalibration.JobType, true), cal)
+	finishHistoricalJob(t, h, first, cal)
 	old, err := h.store.GetHistoricalRecomputeRun(ctx, firstRun.RunID)
 	if err != nil || old.State != storage.HistoricalRecomputeStateSuperseded || old.BundleFingerprint != nil {
 		t.Fatalf("interrupted calibration published a bundle: %+v, %v", old, err)
 	}
+	if days, err := h.store.ListHistoricalRecomputeDays(ctx, firstRun.RunID); err != nil || len(days) != historicalcalibration.BatchDays {
+		t.Fatalf("interrupted calibration kept publishing after its inputs changed: %d days, %v", len(days), err)
+	}
 	h.svc.Sweep(ctx)
-	assertHistoricalJob(t, h, sess, historicalmetrics.JobType, false)
-	drainHistoricalJobs(t, h, sess, historicalcalibration.JobType, cal)
-
-	h.svc.Sweep(ctx)
+	assertHistoricalJob(t, h, sess, historicalmetrics.JobType, true)
 	// Simulate a fenced sync committing after the handler's last digest
 	// read but just before the storage publication transaction begins.
 	midPublish := false
@@ -293,6 +296,40 @@ func (s metricsPublishBoundary) PublishHistoricalMetricsRun(ctx context.Context,
 	s.beforePublish()
 	return s.Store.PublishHistoricalMetricsRun(ctx, runID)
 }
+
+var errCalibrationWorkerLost = errors.New("calibration worker lost after a committed batch")
+
+type interruptedCalibrationStore struct {
+	*storage.Store
+	commits   int
+	loseAfter int
+}
+
+func (s *interruptedCalibrationStore) CommitHistoricalRecomputeBatch(ctx context.Context, runID, jobID string, days []storage.HistoricalRecomputeDayPublication) (storage.HistoricalRecomputeBatchOutcome, error) {
+	s.commits++
+	out, err := s.Store.CommitHistoricalRecomputeBatch(ctx, runID, jobID, days)
+	if err == nil && s.commits == s.loseAfter {
+		return out, errCalibrationWorkerLost
+	}
+	return out, err
+}
+
+func loseHistoricalJob(t *testing.T, h *harness, j *job.Job, handler job.Handler) {
+	t.Helper()
+	ctx := context.Background()
+	running, claimed, err := h.store.Jobs().Claim(ctx, j.ID, time.Now())
+	if err != nil || !claimed {
+		t.Fatalf("claim %s: %v", j.ID, err)
+	}
+	if _, err := handler(ctx, running, func(string, int) error { return nil }); !errors.Is(err, errCalibrationWorkerLost) {
+		t.Fatalf("execute %s %s: %v", j.Type, j.InputJSON, err)
+	}
+	if _, err := h.store.TransitionJob(ctx, j.ID, job.JobTransition{From: ptrJobStatus(job.StatusRunning), To: job.StatusQueued}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func ptrJobStatus(s job.Status) *job.Status { return &s }
 
 func seedHistoryActivity(t *testing.T, h *harness, user, label string, day time.Time) {
 	t.Helper()

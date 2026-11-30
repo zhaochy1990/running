@@ -12,6 +12,12 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+type CalibrationPublication struct {
+	Snapshot  *RunningCalibrationSnapshot
+	PaceZones []RunningCalibrationPaceZone
+	HRZones   []RunningCalibrationHRZone
+}
+
 // UpsertRunningCalibrationSnapshot writes one calibration snapshot, upserting on
 // the unique (user_id, as_of_date, algorithm_version, algorithm_revision) key,
 // and returns its row id (needed later to link daily_training_load.calibration_id).
@@ -27,24 +33,44 @@ func (s *Store) UpsertRunningCalibrationSnapshot(ctx context.Context, snap *Runn
 	if snap.ComputedAt.IsZero() {
 		snap.ComputedAt = time.Now().UTC()
 	}
-	if err := s.db.WithContext(ctx).
-		Clauses(clause.OnConflict{UpdateAll: true}).
-		Create(snap).Error; err != nil {
+	rows := []RunningCalibrationSnapshot{*snap}
+	if err := upsertCalibrationSnapshots(s.db.WithContext(ctx), rows); err != nil {
 		return 0, err
 	}
+	snap.ID = rows[0].ID
 	if snap.ID != 0 {
 		return snap.ID, nil
 	}
 	// Update path: MySQL's ON DUPLICATE KEY UPDATE does not repopulate the id,
 	// so read it back by the unique key.
-	var out RunningCalibrationSnapshot
-	if err := s.db.WithContext(ctx).
-		Select("id").
-		Where("user_id = ? AND as_of_date = ? AND algorithm_version = ? AND algorithm_revision = ?", uid, snap.AsOfDate, snap.AlgorithmVersion, snap.AlgorithmRevision).
-		First(&out).Error; err != nil {
+	stored, err := calibrationSnapshotsByDay(s.db.WithContext(ctx), *snap, []string{snap.AsOfDate})
+	if err != nil {
 		return 0, err
 	}
-	return out.ID, nil
+	row, ok := stored[snap.AsOfDate]
+	if !ok {
+		return 0, gorm.ErrRecordNotFound
+	}
+	return row.ID, nil
+}
+
+func upsertCalibrationSnapshots(db *gorm.DB, snapshots []RunningCalibrationSnapshot) error {
+	return db.Clauses(clause.OnConflict{UpdateAll: true}).CreateInBatches(&snapshots, 100).Error
+}
+
+func calibrationSnapshotsByDay(db *gorm.DB, identity RunningCalibrationSnapshot, days []string) (map[string]RunningCalibrationSnapshot, error) {
+	var rows []RunningCalibrationSnapshot
+	if err := db.Select("id", "as_of_date", "source_json").
+		Where("user_id = ? AND algorithm_version = ? AND algorithm_revision = ? AND as_of_date IN ?",
+			identity.UserID, identity.AlgorithmVersion, identity.AlgorithmRevision, days).
+		Order("as_of_date, id").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make(map[string]RunningCalibrationSnapshot, len(rows))
+	for _, row := range rows {
+		out[row.AsOfDate] = row
+	}
+	return out, nil
 }
 
 // ReplaceActivityTrainingLoad upserts per-activity load rows (on user_id,label_id).
@@ -106,26 +132,28 @@ func (s *Store) ReplaceCalibrationZones(ctx context.Context, userID string, snap
 		hrZones[i].SnapshotID = snapshotID
 	}
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Where("user_id = ? AND snapshot_id = ?", uid, snapshotID).
-			Delete(&RunningCalibrationPaceZone{}).Error; err != nil {
-			return err
-		}
-		if err := tx.Where("user_id = ? AND snapshot_id = ?", uid, snapshotID).
-			Delete(&RunningCalibrationHRZone{}).Error; err != nil {
-			return err
-		}
-		if len(paceZones) > 0 {
-			if err := tx.CreateInBatches(&paceZones, 100).Error; err != nil {
-				return err
-			}
-		}
-		if len(hrZones) > 0 {
-			if err := tx.CreateInBatches(&hrZones, 100).Error; err != nil {
-				return err
-			}
-		}
-		return nil
+		return replaceCalibrationZones(tx, uid, []uint64{snapshotID}, paceZones, hrZones)
 	})
+}
+
+func replaceCalibrationZones(db *gorm.DB, uid string, snapshotIDs []uint64, paceZones []RunningCalibrationPaceZone, hrZones []RunningCalibrationHRZone) error {
+	if err := db.Where("user_id = ? AND snapshot_id IN ?", uid, snapshotIDs).Delete(&RunningCalibrationPaceZone{}).Error; err != nil {
+		return err
+	}
+	if err := db.Where("user_id = ? AND snapshot_id IN ?", uid, snapshotIDs).Delete(&RunningCalibrationHRZone{}).Error; err != nil {
+		return err
+	}
+	if len(paceZones) > 0 {
+		if err := db.CreateInBatches(&paceZones, 100).Error; err != nil {
+			return err
+		}
+	}
+	if len(hrZones) > 0 {
+		if err := db.CreateInBatches(&hrZones, 100).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ReplaceActivityZones replaces one activity's STRIDE-calibrated zone rows in a

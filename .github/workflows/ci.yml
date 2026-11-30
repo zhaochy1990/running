@@ -254,7 +254,7 @@ jobs:
           STRIDE_WORKER_TEST_MYSQL_DSN: "root:root@tcp(127.0.0.1:3306)/stride_test?parseTime=true&loc=UTC&charset=utf8mb4"
         run: >-
           go test ./internal/storage/...
-          -run 'TestWriteIsolation|TestV3EvidenceWindow|TestActivityTimeseriesCached'
+          -run 'TestWriteIsolation|TestV3Evidence|TestActivityTimeseriesCached'
           -count=1 -v
       # The first-sync session claim/claim-race/rebind isolation plus the
       # create→dispatch→completion crash-boundary recovery are transactional
@@ -298,19 +298,26 @@ jobs:
           -run 'TestOnboardingAnalysis'
           -count=1 -v
       # The explicit historical-calibration recompute executor (devops#1004
-      # T07, devops#1011) drives the real run/ledger tables, the real binding
-      # and policy rows, the real job store and the REAL canonical per-day
-      # calibration seam over real MySQL: event-date cutoff (no future
-      # health/activity leaks into a day's baseline), missing-evidence
-      # honesty (partial/unavailable, never retried as faults), cross-chunk
-      # resume with yield, policy-change and rebind supersede (old chunks
-      # refuse to publish), and merged dispatch of concurrent requests.
+      # T07, devops#1011, devops#1103) drives the real run/ledger tables, the
+      # real binding and policy rows, the real job store and the REAL canonical
+      # per-day calibration estimate over real MySQL: event-date cutoff (no
+      # future health/activity leaks into a day's baseline), missing-evidence
+      # honesty (partial/unavailable, never retried as faults), one worker
+      # committing the whole window in batches with resume after a worker loss
+      # or a failed batch write, takeover fencing, policy-change and rebind
+      # supersede (an old run refuses to publish), merged dispatch of
+      # concurrent requests, and the per-day equivalence replay against the
+      # shipped per-day implementation. The storage half covers the atomic
+      # batch commit, the ownership token and the freeze. -p 1 serializes the
+      # two packages: both automigrate the same schema.
       - name: Historical calibration recompute tests (MySQL)
         env:
           STRIDE_WORKER_TEST_MYSQL_DSN: "root:root@tcp(127.0.0.1:3306)/stride_test?parseTime=true&loc=UTC&charset=utf8mb4"
         run: >-
-          go test ./internal/handlers/historicalcalibration/...
-          -run 'TestHistoricalCalibration'
+          go test -p 1
+          ./internal/handlers/historicalcalibration/...
+          ./internal/storage/...
+          -run 'TestHistoricalCalibration|TestHistoricalRecompute'
           -count=1 -v
       # The T08 executor suite (devops#1012) drives a completed T07
       # calibration run first, then the staged metrics rebuild over real

@@ -7,25 +7,29 @@
 // request under the SAME pinned input revision (analysis as-of day, 365-day
 // target, binding revision, calibration policy, input fingerprint) merges into
 // the existing run (新的请求合并派发); a request under a DIFFERENT revision
-// supersedes the active run and starts a fresh one — an old run's chunks can
+// supersedes the active run and starts a fresh one — an old run's batches can
 // never publish as the new revision's result (旧块拒绝发布并 supersede).
 //
 // Day ledger: historical_recompute_days records every target day's explicit
 // outcome (ready | partial | unavailable) with the published snapshot's
 // fingerprint. It is BOTH the honesty record (证据缺失如实报告) and the
-// durable resume cursor: a chunk restarts from the first day without a ledger
-// row, so the same logical run survives across worker chunks and crashes
-// without recomputing settled days.
+// durable resume cursor: a restarted worker resumes from the first day
+// without a ledger row, so the same logical run survives takeovers and
+// crashes without recomputing settled days.
 package storage
 
 import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/zhaochy1990/stride/internal/compute/calibration"
+
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -49,10 +53,10 @@ const (
 
 // HistoricalRecomputeRun is one explicit historical-calibration recompute run.
 // Every revision input is PINNED at claim time and verified again before each
-// chunk publishes and at final publication (fencing): binding revision,
+// batch commits and at final publication (fencing): binding revision,
 // calibration policy version + revision, and the input fingerprint over the
 // run's evidence window. A mid-run change supersedes the run instead of
-// letting old chunks publish against new revisions.
+// letting old batches publish against new revisions.
 type HistoricalRecomputeRun struct {
 	RunID  string `gorm:"column:run_id;type:char(36);primaryKey"`
 	UserID string `gorm:"column:user_id;type:char(36);not null;index"`
@@ -78,8 +82,9 @@ type HistoricalRecomputeRun struct {
 	// (binding_revision_changed | policy_revision_changed | data_revision_changed |
 	// input_revision_changed).
 	SupersedeReason *string `gorm:"column:supersede_reason;type:varchar(64)"`
-	// CheckpointDay is the last fully processed target day (audit hint; the
-	// day ledger is the authoritative resume cursor).
+	// CheckpointDay is the last target day of a committed batch; it only moves
+	// inside that batch's transaction (the day ledger is the authoritative
+	// resume cursor).
 	CheckpointDay *string `gorm:"column:checkpoint_day;type:char(10)"`
 	ChunkSeq      int     `gorm:"column:chunk_seq;type:int;not null;default:0"`
 	DaysTotal     int     `gorm:"column:days_total;type:int;not null;default:0"`
@@ -90,7 +95,8 @@ type HistoricalRecomputeRun struct {
 	// BundleFingerprint is the frozen bundle fingerprint over the whole day
 	// ledger, written at final publication (AC4: 保存 frozen bundle/fingerprint).
 	BundleFingerprint *string `gorm:"column:bundle_fingerprint;type:char(64)"`
-	// LastJobID is the newest chunk job dispatched for the run (merge check).
+	// LastJobID is the job that owns the run's commits (merge check and
+	// commit token).
 	LastJobID *string   `gorm:"column:last_job_id;type:varchar(64)"`
 	LastError *string   `gorm:"column:last_error;type:text"`
 	CreatedBy string    `gorm:"column:created_by;type:varchar(64);not null;default:''"`
@@ -111,8 +117,8 @@ func (r HistoricalRecomputeRun) Terminal() bool {
 }
 
 // HistoricalRecomputeDay is one target day's explicit outcome in the run's
-// evidence ledger. First writer wins (insert-only per (run, day)): a retried
-// chunk re-observes the day and the unique key keeps one authoritative row.
+// evidence ledger. A day is settled once: a batch commit skips days that
+// already have a ledger row, and the unique key keeps one authoritative row.
 type HistoricalRecomputeDay struct {
 	ID         int64   `gorm:"column:id;primaryKey"`
 	RunID      string  `gorm:"column:run_id;type:char(36);not null;uniqueIndex:uq_histrec_day,priority:1"`
@@ -217,8 +223,8 @@ func (s *Store) ClaimOrCreateHistoricalRecomputeRun(ctx context.Context, spec Hi
 			}
 		}
 		// Different pinned revision (or none): every active run is superseded
-		// before the new one exists — an old chunk may still finish its current
-		// job, but its next publish fence refuses it.
+		// before the new one exists — the old run's job may still be running,
+		// but its next publish fence refuses it.
 		for i := range active {
 			reason := "input_revision_changed"
 			if err := tx.Model(&HistoricalRecomputeRun{}).
@@ -304,7 +310,7 @@ func (s *Store) LatestTerminalHistoricalRecomputeRunByUser(ctx context.Context, 
 }
 
 // ListHistoricalRecomputeDays returns the run's whole evidence ledger, sorted
-// by day (the resume decision reads it once per chunk).
+// by day (the resume decision reads it once per job).
 func (s *Store) ListHistoricalRecomputeDays(ctx context.Context, runID string) ([]*HistoricalRecomputeDay, error) {
 	var rows []*HistoricalRecomputeDay
 	if err := s.db.WithContext(ctx).Where("run_id = ?", runID).Order("day ASC").Find(&rows).Error; err != nil {
@@ -313,22 +319,225 @@ func (s *Store) ListHistoricalRecomputeDays(ctx context.Context, runID string) (
 	return rows, nil
 }
 
-// RecordHistoricalRecomputeDay inserts one day outcome. Insert-only per
-// (run, day): on conflict nothing changes — the first writer's outcome is
-// authoritative, so concurrent chunks cannot double-record or flip a settled
-// day. Returns whether THIS call was the writer (false = a row already
-// existed).
-func (s *Store) RecordHistoricalRecomputeDay(ctx context.Context, row *HistoricalRecomputeDay) (bool, error) {
-	now := time.Now().UTC()
-	row.CreatedAt, row.UpdatedAt = now, now
-	tx := s.db.WithContext(ctx).Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "run_id"}, {Name: "day"}},
-		DoNothing: true,
-	}).Create(row)
-	if tx.Error != nil {
-		return false, tx.Error
+const HistoricalRecomputeEvidenceDays = calibration.ContractEvidenceWindowDays
+
+var (
+	ErrHistoricalRecomputeNotOwner         = errors.New("storage: historical recompute run is owned by another job")
+	ErrHistoricalRecomputeNotActive        = errors.New("storage: historical recompute run is not active")
+	ErrHistoricalRecomputeIncomplete       = errors.New("storage: historical recompute ledger does not cover the target window")
+	ErrHistoricalRecomputeDayOutsideWindow = errors.New("storage: historical recompute day is outside the target window")
+)
+
+type HistoricalRecomputeDayPublication struct {
+	Day    string
+	Status string
+	Reason string
+	CalibrationPublication
+}
+
+type HistoricalRecomputeBatchOutcome struct {
+	Days          []HistoricalRecomputeDay
+	CheckpointDay string
+}
+
+func lockHistoricalRecomputeRun(tx *gorm.DB, runID string) (*HistoricalRecomputeRun, error) {
+	var rows []HistoricalRecomputeRun
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("run_id = ?", runID).Limit(1).Find(&rows).Error; err != nil {
+		return nil, err
 	}
-	return tx.RowsAffected > 0, nil
+	if len(rows) == 0 {
+		return nil, fmt.Errorf("storage: historical recompute run %s not found", runID)
+	}
+	return &rows[0], nil
+}
+
+func (s *Store) AdoptHistoricalRecomputeRun(ctx context.Context, runID, jobID string) (*HistoricalRecomputeRun, error) {
+	if jobID == "" {
+		return nil, errors.New("storage: historical recompute adoption requires a job id")
+	}
+	var out HistoricalRecomputeRun
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		run, err := lockHistoricalRecomputeRun(tx, runID)
+		if err != nil {
+			return err
+		}
+		out = *run
+		if run.Terminal() {
+			return nil
+		}
+		updates := map[string]any{"updated_at": time.Now().UTC()}
+		if run.State == HistoricalRecomputeStatePending {
+			updates["state"] = HistoricalRecomputeStateRunning
+			out.State = HistoricalRecomputeStateRunning
+		}
+		if derefString(run.LastJobID) != jobID {
+			updates["last_job_id"] = jobID
+			updates["chunk_seq"] = run.ChunkSeq + 1
+			out.LastJobID, out.ChunkSeq = &jobID, run.ChunkSeq+1
+		}
+		return tx.Model(&HistoricalRecomputeRun{}).Where("run_id = ?", runID).Updates(updates).Error
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func unsettledHistoricalRecomputeDays(tx *gorm.DB, run *HistoricalRecomputeRun, days []HistoricalRecomputeDayPublication) ([]HistoricalRecomputeDayPublication, error) {
+	keys := make([]string, 0, len(days))
+	for _, d := range days {
+		if d.Day < run.TargetFromDay || d.Day > run.TargetToDay {
+			return nil, fmt.Errorf("%w: %s not in %s..%s", ErrHistoricalRecomputeDayOutsideWindow, d.Day, run.TargetFromDay, run.TargetToDay)
+		}
+		keys = append(keys, d.Day)
+	}
+	var settled []string
+	if err := tx.Model(&HistoricalRecomputeDay{}).Where("run_id = ? AND day IN ?", run.RunID, keys).
+		Pluck("day", &settled).Error; err != nil {
+		return nil, err
+	}
+	done := make(map[string]bool, len(settled))
+	for _, day := range settled {
+		done[day] = true
+	}
+	pending := make([]HistoricalRecomputeDayPublication, 0, len(days))
+	for _, d := range days {
+		if !done[d.Day] {
+			pending = append(pending, d)
+		}
+	}
+	return pending, nil
+}
+
+func writeHistoricalRecomputeDays(ctx context.Context, tx *gorm.DB, runID string, pending []HistoricalRecomputeDayPublication) ([]HistoricalRecomputeDay, error) {
+	now := time.Now().UTC()
+	ledger := make([]HistoricalRecomputeDay, len(pending))
+	slots := make([]int, len(pending))
+	var snapshots []RunningCalibrationSnapshot
+	var fingerprints []string
+	var paceSets [][]RunningCalibrationPaceZone
+	var hrSets [][]RunningCalibrationHRZone
+	for i := range pending {
+		p := pending[i]
+		slots[i] = -1
+		ledger[i] = HistoricalRecomputeDay{RunID: runID, Day: p.Day, Status: p.Status, Reason: p.Reason, CreatedAt: now, UpdatedAt: now}
+		if p.Snapshot == nil {
+			continue
+		}
+		snap, pace, hr, _, err := prepareCalibrationPublication(p.Snapshot, p.PaceZones, p.HRZones)
+		if err != nil {
+			return nil, err
+		}
+		if snap.ComputedAt.IsZero() {
+			snap.ComputedAt = now
+		}
+		slots[i] = len(snapshots)
+		snapshots = append(snapshots, *snap)
+		fingerprints = append(fingerprints, calibration.ParseSource(snap.SourceJSON).Fingerprint)
+		paceSets = append(paceSets, pace)
+		hrSets = append(hrSets, hr)
+	}
+	if len(snapshots) == 0 {
+		return ledger, tx.Create(&ledger).Error
+	}
+	identity := snapshots[0]
+	days := make([]string, len(snapshots))
+	for i := range snapshots {
+		days[i] = snapshots[i].AsOfDate
+	}
+	prior, err := calibrationSnapshotsByDay(tx, identity, days)
+	if err != nil {
+		return nil, err
+	}
+	if err := upsertCalibrationSnapshots(tx, snapshots); err != nil {
+		return nil, err
+	}
+	stored, err := calibrationSnapshotsByDay(tx, identity, days)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]uint64, 0, len(snapshots))
+	var paceRows []RunningCalibrationPaceZone
+	var hrRows []RunningCalibrationHRZone
+	for i := range snapshots {
+		row, ok := stored[snapshots[i].AsOfDate]
+		if !ok {
+			return nil, fmt.Errorf("storage: historical recompute day %s has no snapshot after publish", snapshots[i].AsOfDate)
+		}
+		ids = append(ids, row.ID)
+		for _, zone := range paceSets[i] {
+			zone.UserID, zone.SnapshotID = identity.UserID, row.ID
+			paceRows = append(paceRows, zone)
+		}
+		for _, zone := range hrSets[i] {
+			zone.UserID, zone.SnapshotID = identity.UserID, row.ID
+			hrRows = append(hrRows, zone)
+		}
+	}
+	if err := replaceCalibrationZones(tx, identity.UserID, ids, paceRows, hrRows); err != nil {
+		return nil, err
+	}
+	for p := range pending {
+		slot := slots[p]
+		if slot < 0 {
+			continue
+		}
+		day := snapshots[slot].AsOfDate
+		id := stored[day].ID
+		ledger[p].SnapshotID, ledger[p].Fingerprint = &id, fingerprints[slot]
+		ledger[p].VerifiedExisting = prior[day].ID != 0 && calibration.ParseSource(prior[day].SourceJSON).Fingerprint == fingerprints[slot]
+	}
+	if err := tx.Create(&ledger).Error; err != nil {
+		return nil, err
+	}
+	return ledger, nil
+}
+
+func (s *Store) CommitHistoricalRecomputeBatch(ctx context.Context, runID, jobID string, days []HistoricalRecomputeDayPublication) (HistoricalRecomputeBatchOutcome, error) {
+	var out HistoricalRecomputeBatchOutcome
+	commit := func() error {
+		out = HistoricalRecomputeBatchOutcome{}
+		return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			run, err := lockHistoricalRecomputeRun(tx, runID)
+			if err != nil {
+				return err
+			}
+			if run.Terminal() {
+				return ErrHistoricalRecomputeNotActive
+			}
+			if jobID == "" || derefString(run.LastJobID) != jobID {
+				return ErrHistoricalRecomputeNotOwner
+			}
+			pending, err := unsettledHistoricalRecomputeDays(tx, run, days)
+			if err != nil {
+				return err
+			}
+			out.CheckpointDay = derefString(run.CheckpointDay)
+			if len(pending) == 0 {
+				return nil
+			}
+			ledger, err := writeHistoricalRecomputeDays(ctx, tx, runID, pending)
+			if err != nil {
+				return err
+			}
+			for _, row := range ledger {
+				if row.Day > out.CheckpointDay {
+					out.CheckpointDay = row.Day
+				}
+			}
+			out.Days = ledger
+			updates := map[string]any{"checkpoint_day": out.CheckpointDay, "updated_at": time.Now().UTC()}
+			if run.State == HistoricalRecomputeStatePending {
+				updates["state"] = HistoricalRecomputeStateRunning
+			}
+			return tx.Model(&HistoricalRecomputeRun{}).Where("run_id = ?", runID).Updates(updates).Error
+		})
+	}
+	if err := withDeadlockRetry(commit); err != nil {
+		return HistoricalRecomputeBatchOutcome{}, err
+	}
+	return out, nil
 }
 
 // HistoricalRecomputeDayCounts aggregates the ledger's outcome counts.
@@ -339,92 +548,91 @@ type HistoricalRecomputeDayCounts struct {
 	Unavailable int
 }
 
-// HistoricalRecomputeCounts folds the run's day ledger into the outcome counts.
-func (s *Store) HistoricalRecomputeCounts(ctx context.Context, runID string) (HistoricalRecomputeDayCounts, error) {
-	var rows []struct {
-		Status string
-		N      int
-	}
-	if err := s.db.WithContext(ctx).Model(&HistoricalRecomputeDay{}).
-		Select("status, COUNT(*) AS n").Where("run_id = ?", runID).
-		Group("status").Scan(&rows).Error; err != nil {
-		return HistoricalRecomputeDayCounts{}, err
-	}
+func foldHistoricalRecomputeDays(rows []*HistoricalRecomputeDay) HistoricalRecomputeDayCounts {
 	var out HistoricalRecomputeDayCounts
 	for _, r := range rows {
-		out.Total += r.N
+		out.Total++
 		switch r.Status {
 		case HistoricalRecomputeDayReady:
-			out.Ready += r.N
+			out.Ready++
 		case HistoricalRecomputeDayPartial:
-			out.Partial += r.N
+			out.Partial++
 		case HistoricalRecomputeDayUnavailable:
-			out.Unavailable += r.N
+			out.Unavailable++
 		}
 	}
-	return out, nil
+	return out
 }
 
-// AdvanceHistoricalRecomputeCheckpoint records chunk progress: the checkpoint
-// only moves FORWARD (a lagging concurrent writer cannot regress it), and the
-// run flips pending → running on its first chunk. No-op for a terminal run.
-func (s *Store) AdvanceHistoricalRecomputeCheckpoint(ctx context.Context, runID, checkpointDay string, chunkSeq int, jobID string) error {
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var rows []HistoricalRecomputeRun
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-			Where("run_id = ?", runID).Limit(1).Find(&rows).Error; err != nil {
+func historicalRecomputeTargetDayCount(run *HistoricalRecomputeRun) (int, error) {
+	from, err := time.Parse("2006-01-02", run.TargetFromDay)
+	if err != nil {
+		return 0, fmt.Errorf("storage: historical recompute bad target from %q: %w", run.TargetFromDay, err)
+	}
+	to, err := time.Parse("2006-01-02", run.TargetToDay)
+	if err != nil {
+		return 0, fmt.Errorf("storage: historical recompute bad target to %q: %w", run.TargetToDay, err)
+	}
+	if to.Before(from) {
+		return 0, fmt.Errorf("storage: historical recompute target window %s..%s is empty", run.TargetFromDay, run.TargetToDay)
+	}
+	return int(to.Sub(from).Hours()/24) + 1, nil
+}
+
+func (s *Store) FreezeHistoricalRecomputeRun(ctx context.Context, runID, jobID string) (*HistoricalRecomputeRun, error) {
+	var out HistoricalRecomputeRun
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		run, err := lockHistoricalRecomputeRun(tx, runID)
+		if err != nil {
 			return err
 		}
-		if len(rows) == 0 {
-			return fmt.Errorf("storage: historical recompute run %s not found", runID)
+		out = *run
+		if run.Terminal() {
+			return nil
 		}
-		run := rows[0]
-		if run.Terminal() || chunkSeq < run.ChunkSeq {
-			return nil // superseded between the fence check and here: drop the write
+		if jobID == "" || derefString(run.LastJobID) != jobID {
+			return ErrHistoricalRecomputeNotOwner
 		}
-		updates := map[string]any{"updated_at": time.Now().UTC()}
-		if run.State == HistoricalRecomputeStatePending {
-			updates["state"] = HistoricalRecomputeStateRunning
+		scoped := *s
+		scoped.db = tx
+		rows, err := scoped.ListHistoricalRecomputeDays(ctx, runID)
+		if err != nil {
+			return err
 		}
-		if checkpointDay != "" && (run.CheckpointDay == nil || checkpointDay > *run.CheckpointDay) {
-			updates["checkpoint_day"] = checkpointDay
+		expected, err := historicalRecomputeTargetDayCount(run)
+		if err != nil {
+			return err
 		}
-		if chunkSeq > run.ChunkSeq {
-			updates["chunk_seq"] = chunkSeq
+		if len(rows) != expected {
+			return fmt.Errorf("%w: %d of %d days settled", ErrHistoricalRecomputeIncomplete, len(rows), expected)
 		}
-		if jobID != "" {
-			updates["last_job_id"] = jobID
+		values := make([]HistoricalRecomputeDay, len(rows))
+		for i, r := range rows {
+			values[i] = *r
 		}
-		return tx.Model(&HistoricalRecomputeRun{}).Where("run_id = ?", runID).Updates(updates).Error
+		counts := foldHistoricalRecomputeDays(rows)
+		state := HistoricalRecomputeStateCompleted
+		if counts.Partial > 0 || counts.Unavailable > 0 {
+			state = HistoricalRecomputeStateCompletedWithGaps
+		}
+		bundle := HistoricalRecomputeBundleFingerprint(values)
+		if err := tx.Model(&HistoricalRecomputeRun{}).Where("run_id = ?", runID).Updates(map[string]any{
+			"state": state, "bundle_fingerprint": bundle,
+			"days_total": counts.Total, "days_ready": counts.Ready,
+			"days_partial": counts.Partial, "days_unavailable": counts.Unavailable,
+			"updated_at": time.Now().UTC(),
+		}).Error; err != nil {
+			return err
+		}
+		out.State, out.BundleFingerprint = state, &bundle
+		out.DaysTotal, out.DaysReady, out.DaysPartial, out.DaysUnavailable =
+			counts.Total, counts.Ready, counts.Partial, counts.Unavailable
+		return nil
 	})
-}
-
-// FinalizeHistoricalRecomputeRun publishes the run's terminal outcome from the
-// running/pending state: the frozen bundle fingerprint and the ledger's
-// outcome counts land atomically. Guarded — a superseded run cannot finalize.
-func (s *Store) FinalizeHistoricalRecomputeRun(ctx context.Context, runID, state, bundleFingerprint string, counts HistoricalRecomputeDayCounts) error {
-	if state != HistoricalRecomputeStateCompleted && state != HistoricalRecomputeStateCompletedWithGaps {
-		return fmt.Errorf("storage: invalid historical recompute finalize state %q", state)
+	if err != nil {
+		return nil, err
 	}
-	res := s.db.WithContext(ctx).Model(&HistoricalRecomputeRun{}).
-		Where("run_id = ? AND state IN ?", runID,
-			[]string{HistoricalRecomputeStatePending, HistoricalRecomputeStateRunning}).
-		Updates(map[string]any{
-			"state":              state,
-			"bundle_fingerprint": bundleFingerprint,
-			"days_total":         counts.Total,
-			"days_ready":         counts.Ready,
-			"days_partial":       counts.Partial,
-			"days_unavailable":   counts.Unavailable,
-			"updated_at":         time.Now().UTC(),
-		})
-	if res.Error != nil {
-		return res.Error
-	}
-	if res.RowsAffected == 0 {
-		return fmt.Errorf("storage: historical recompute run %s not finalizable (not active)", runID)
-	}
-	return nil
+	return &out, nil
 }
 
 // SupersedeHistoricalRecomputeRun marks an active run superseded with a

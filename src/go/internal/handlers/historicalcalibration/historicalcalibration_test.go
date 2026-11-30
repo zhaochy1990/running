@@ -1,12 +1,13 @@
 // historicalcalibration_test.go covers the executor's pure logic without a
-// database: window derivation, chunk keys, fingerprint sensitivity, and the
-// default-off gate.
+// database: window derivation, fingerprint sensitivity, and the default-off
+// gate.
 package historicalcalibration
 
 import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -30,15 +31,15 @@ func TestPendingDaysWindow(t *testing.T) {
 	if _, err := pendingDays(&storage.HistoricalRecomputeRun{TargetFromDay: "junk", TargetToDay: "2026-06-28"}); err == nil {
 		t.Fatal("invalid day must be an error")
 	}
+	days, err = pendingDays(&storage.HistoricalRecomputeRun{TargetFromDay: "2025-07-01", TargetToDay: "2026-06-30"})
+	if err != nil || len(days) != TargetDays || days[0] != "2025-07-01" {
+		t.Fatalf("a 365-day target lists %d days from %v, err=%v", len(days), days, err)
+	}
 }
 
-func TestContinuationKeyStable(t *testing.T) {
-	a, b := continuationKey("r1", 3), continuationKey("r1", 3)
-	if a != b || a != "histcal:r1:c3" {
-		t.Fatalf("key not stable: %q vs %q", a, b)
-	}
-	if continuationKey("r1", 4) == a {
-		t.Fatal("distinct chunk must have a distinct key")
+func TestEvidenceWindowMatchesStorageRetentionReach(t *testing.T) {
+	if EvidenceActivityDays != storage.HistoricalRecomputeEvidenceDays {
+		t.Fatalf("the executor reads %d activity days but storage only retains %d", EvidenceActivityDays, storage.HistoricalRecomputeEvidenceDays)
 	}
 }
 
@@ -102,7 +103,8 @@ func TestDisabledWorkerRefusesJob(t *testing.T) {
 }
 
 func TestResultJSONCarriesAuditFields(t *testing.T) {
-	e := &executor{}
+	cp, fp, reason := "2026-06-30", "bundle", "input_revision_changed"
+	e := &executor{job: &job.Job{CreatedAt: parseUTC(t, "2026-11-30T01:00:00Z")}, started: parseUTC(t, "2026-11-30T01:00:07Z"), daysProcessed: 12}
 	run := &storage.HistoricalRecomputeRun{
 		RunID: "r", UserID: "u", AnalysisAsOfDay: "2026-06-30",
 		TargetFromDay: "2025-07-02", TargetToDay: "2026-06-30",
@@ -110,7 +112,6 @@ func TestResultJSONCarriesAuditFields(t *testing.T) {
 		InputFingerprint: "fp", State: storage.HistoricalRecomputeStateCompletedWithGaps,
 		ChunkSeq: 7, DaysTotal: 365, DaysReady: 300, DaysUnavailable: 65,
 	}
-	cp, fp, reason := "2026-06-30", "bundle", "input_revision_changed"
 	run.CheckpointDay, run.BundleFingerprint, run.SupersedeReason = &cp, &fp, &reason
 	raw := e.resultJSON(run, run.State)
 	var out map[string]any
@@ -119,10 +120,23 @@ func TestResultJSONCarriesAuditFields(t *testing.T) {
 	}
 	for _, k := range []string{"run_id", "as_of_day", "target_from", "target_to",
 		"binding_revision", "policy_version", "policy_revision", "input_fingerprint",
-		"bundle_fingerprint", "checkpoint_day", "counts"} {
+		"bundle_fingerprint", "checkpoint_day", "counts", "days_processed", "stats"} {
 		if _, ok := out[k]; !ok {
 			t.Fatalf("result JSON missing %s: %s", k, raw)
 		}
+	}
+	if out["days_processed"] != 12.0 {
+		t.Fatalf("days_processed = %v, want 12", out["days_processed"])
+	}
+	stats := out["stats"].(map[string]any)
+	for _, k := range []string{"queue_wait_ms", "evidence_prep_ms", "day_compute_ms", "batch_write_ms", "final_freeze_ms",
+		"batches", "curve_reads", "unique_curves", "evidence_reused", "evidence_built"} {
+		if _, ok := stats[k]; !ok {
+			t.Fatalf("stats missing %s: %s", k, raw)
+		}
+	}
+	if stats["queue_wait_ms"] != 7000.0 {
+		t.Fatalf("queue_wait_ms = %v, want 7000", stats["queue_wait_ms"])
 	}
 }
 
@@ -132,18 +146,11 @@ func TestProgressBounded(t *testing.T) {
 	}
 }
 
-func TestParseHealthDayFormats(t *testing.T) {
-	for _, c := range []struct {
-		in   string
-		want bool
-	}{
-		{"20260630", true}, {"2026-06-30", true}, {"2026-06-30T00:00:00Z", true}, {"junk", false},
-	} {
-		if _, ok := parseHealthDay(c.in); ok != c.want {
-			t.Fatalf("parseHealthDay(%q) ok = %v, want %v", c.in, ok, c.want)
-		}
+func parseUTC(t *testing.T, s string) time.Time {
+	t.Helper()
+	out, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if d, ok := parseHealthDay("2026-06-30"); !ok || d.Format("2006-01-02") != "2026-06-30" {
-		t.Fatal("parsed day value wrong")
-	}
+	return out
 }
