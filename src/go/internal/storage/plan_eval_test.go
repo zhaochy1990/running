@@ -845,3 +845,75 @@ func TestPlanEvalReportMetadataCountsTextNotArtifactContent(t *testing.T) {
 		t.Fatalf("missing metadata: %v", err)
 	}
 }
+
+func TestPlanEval_DeleteScenarioOnlyWhenNoTaskReferencesIt(t *testing.T) {
+	st := openPlanEvalStore(t)
+	ctx := context.Background()
+	upsertScenario := func(id string) {
+		t.Helper()
+		if err := st.UpsertPlanEvalScenario(ctx, &PlanEvalScenario{ID: id, Name: "scene " + id, ArtifactType: "master_plan", RequestJSON: "{}", SnapshotIDs: "[]", RuleRefs: "[]", AsOf: "2026-12-01T00:00:00+08:00"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	referenced, deletable := uuid.NewString(), uuid.NewString()
+	upsertScenario(referenced)
+	for _, site := range []struct {
+		name   string
+		attach func(*PlanEvalTaskCreate)
+		tasks  int64
+	}{
+		{"tasks.scenario_id", func(in *PlanEvalTaskCreate) { in.Task.ScenarioID = referenced }, 1},
+		{"tasks.scenarios_json", func(in *PlanEvalTaskCreate) { in.Task.ScenariosJSON = `[{"id":"` + referenced + `","request":{}}]` }, 2},
+		{"executions.scenario_id", func(in *PlanEvalTaskCreate) { in.Executions[0].ScenarioID = referenced }, 3},
+		{"frozen_rules.scenario_id", func(in *PlanEvalTaskCreate) {
+			in.FrozenRules = []*PlanEvalFrozenRule{{ScenarioID: referenced, CheckID: "rule", Version: 1, ArtifactType: "master_plan", Source: "x"}}
+		}, 4},
+	} {
+		in := newPlanEvalTaskCreate("delete-"+uuid.NewString()[:8], "[]", 1)
+		site.attach(in)
+		if _, _, err := st.CreatePlanEvalTask(ctx, in); err != nil {
+			t.Fatalf("%s: create task: %v", site.name, err)
+		}
+		err := st.DeletePlanEvalScenario(ctx, referenced)
+		var inUse *PlanEvalScenarioInUseError
+		if !errors.As(err, &inUse) || inUse.TaskCount != site.tasks {
+			t.Fatalf("%s: delete returned %v, want in-use error naming %d tasks", site.name, err, site.tasks)
+		}
+	}
+	snapshotID := uuid.NewString()
+	if err := st.UpsertPlanEvalRunnerSnapshot(ctx, &PlanEvalRunnerSnapshot{ID: snapshotID, Username: "runner", GenerationKind: "new_season", Event: "FM", AsOfDay: "2026-12-01", ConstraintsJSON: "{}", SnapshotJSON: "{}"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertPlanEvalRule(ctx, &PlanEvalRule{ID: "weekly_run_days", Version: 1, Name: "每周跑步日上限", Description: "d", ArtifactType: "master_plan", Source: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertPlanEvalScenario(ctx, &PlanEvalScenario{ID: deletable, Name: "scene", ArtifactType: "master_plan", RequestJSON: "{}", SnapshotIDs: `["` + snapshotID + `"]`, RuleRefs: `[{"id":"weekly_run_days","version":1}]`, AsOf: "2026-12-01T00:00:00+08:00"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeletePlanEvalScenario(ctx, deletable); err != nil {
+		t.Fatalf("delete unreferenced scenario: %v", err)
+	}
+	if _, err := st.GetPlanEvalScenario(ctx, deletable); !errors.Is(err, ErrPlanEvalNotFound) {
+		t.Fatalf("deleted scenario is still readable: %v", err)
+	}
+	if _, err := st.GetPlanEvalRunnerSnapshot(ctx, snapshotID); err != nil {
+		t.Fatalf("delete removed the referenced snapshot: %v", err)
+	}
+	if _, err := st.GetPlanEvalRule(ctx, "weekly_run_days", 1); err != nil {
+		t.Fatalf("delete removed the referenced rule: %v", err)
+	}
+	if _, err := st.GetPlanEvalScenario(ctx, referenced); err != nil {
+		t.Fatalf("delete removed another scenario: %v", err)
+	}
+	if err := st.DeletePlanEvalScenario(ctx, uuid.NewString()); !errors.Is(err, ErrPlanEvalNotFound) {
+		t.Fatalf("missing scenario: %v", err)
+	}
+	const probe = "delete-alias-probe"
+	upsertScenario(probe)
+	if err := st.DeletePlanEvalScenario(ctx, "DELETE-ALIAS-PROBE"); !errors.Is(err, ErrPlanEvalNotFound) {
+		t.Fatalf("case variant of a stored id: %v", err)
+	}
+	if _, err := st.GetPlanEvalScenario(ctx, probe); err != nil {
+		t.Fatalf("case variant deleted the stored row: %v", err)
+	}
+}

@@ -540,6 +540,8 @@ func (s *Service) mapStorageError(err error) *Error {
 			return fail(409, "launch_config_conflict", fmt.Sprintf("该 Agent 版本的有效副本数为 %d，与请求的 %d 冲突。副本数留空则沿用；要调整请使用独立扩缩容入口。", e.ExistingReplicas, e.RequestedReplicas))
 		}
 		return &Error{Status: 409, Code: "launch_config_conflict", Detail: "该 Agent 版本已有一份启动配置。环境变量留空则沿用；要更换请先清理该版本的 Deployment。"}
+	case *storage.PlanEvalScenarioInUseError:
+		return fail(409, "scenario_in_use", fmt.Sprintf("该场景已被 %d 个任务引用，不能删除。", e.TaskCount))
 	case nil:
 		return nil
 	}
