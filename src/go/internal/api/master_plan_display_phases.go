@@ -1,0 +1,183 @@
+package api
+
+import (
+	"errors"
+	"fmt"
+	"sort"
+)
+
+type displayPhaseLabel struct {
+	name  string
+	order int
+	focus string
+}
+
+func applyDisplayPhases(doc map[string]any, totalWeeks int, weeks []map[string]any) {
+	phases := parseDisplayPhases(doc["display_phases"], totalWeeks)
+	if len(phases) == 0 {
+		var principles []string
+		phases, principles = historicalDisplayPhases(doc, totalWeeks)
+		if len(phases) == 0 {
+			delete(doc, "display_phases")
+			return
+		}
+		doc["display_phases"] = phases
+		doc["training_principles"] = principles
+	}
+	for _, week := range weeks {
+		index := asInt(week["week_index"])
+		if id := displayPhaseIDForWeek(phases, index); id != "" {
+			week["display_phase_id"] = id
+		}
+	}
+}
+
+func historicalDisplayPhases(doc map[string]any, totalWeeks int) ([]map[string]any, []string) {
+	policy, _ := doc["policy"].(map[string]any)
+	policyPhases := toMapSlice(policy["phases"])
+	skeleton, _ := doc["skeleton"].(map[string]any)
+	skeletonWeeks := toMapSlice(skeleton["weeks"])
+	if len(policyPhases) == 0 || totalWeeks < 1 || len(skeletonWeeks) != totalWeeks {
+		return nil, nil
+	}
+	weeksByIndex := make(map[int]map[string]any, totalWeeks)
+	for _, week := range skeletonWeeks {
+		weeksByIndex[asInt(week["week"])] = week
+	}
+	sort.Slice(policyPhases, func(i, j int) bool {
+		return asInt(policyPhases[i]["start_week"]) < asInt(policyPhases[j]["start_week"])
+	})
+	var phases []map[string]any
+	var principles []string
+	addPhase := func(id string, start, end int, focus string) {
+		name := displayPhaseLabels[id].name
+		phases = append(phases, map[string]any{"id": id, "name": name, "start_week": start, "end_week": end, "focus": focus})
+		principles = append(principles, displayPhasePrinciple(name, start, end, focus))
+	}
+	oldPhasePrinciples := make(map[string]bool, len(policyPhases))
+	nextWeek := 1
+	for _, phase := range policyPhases {
+		id := asString(phase["canonical"])
+		start, end := asInt(phase["start_week"]), asInt(phase["end_week"])
+		label, validID := displayPhaseLabels[id]
+		goal := asString(phase["training_goal"])
+		if !validID || id == "taper" || start != nextWeek || end < start || end > totalWeeks || goal == "" {
+			return nil, nil
+		}
+		taperStart := 0
+		for index := start; index <= end; index++ {
+			week := weeksByIndex[index]
+			if asString(week["canonical"]) != id {
+				return nil, nil
+			}
+			taperRole, validRole := displayTaperRoles[asString(week["role"])]
+			if !validRole {
+				return nil, nil
+			}
+			if taperStart == 0 && id == "final_quality" && taperRole {
+				taperStart = index
+			}
+		}
+		oldPhasePrinciples[fmt.Sprintf("%s（W%d-W%d）：%s", asString(phase["name"]), start, end, goal)] = true
+		focus := goal
+		if label.focus != "" {
+			focus = label.focus
+		}
+		if taperStart == 0 {
+			addPhase(id, start, end, focus)
+		} else {
+			if start < taperStart {
+				addPhase(id, start, taperStart-1, focus)
+			}
+			addPhase("taper", taperStart, end, displayPhaseLabels["taper"].focus)
+		}
+		nextWeek = end + 1
+	}
+	if !validDisplayPhasePartition(phases, totalWeeks) {
+		return nil, nil
+	}
+	for _, principle := range principles {
+		oldPhasePrinciples[principle] = true
+	}
+	for _, phase := range toMapSlice(doc["display_phases"]) {
+		principle := displayPhasePrinciple(asString(phase["name"]), asInt(phase["start_week"]), asInt(phase["end_week"]), asString(phase["focus"]))
+		oldPhasePrinciples[principle] = true
+	}
+	stored, _ := doc["training_principles"].([]any)
+	for _, principle := range stored {
+		if text, ok := principle.(string); ok && !oldPhasePrinciples[text] {
+			principles = append(principles, text)
+		}
+	}
+	return phases, principles
+}
+
+func parseDisplayPhases(raw any, totalWeeks int) []map[string]any {
+	entries, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	phases := toMapSlice(entries)
+	if len(phases) != len(entries) || !validDisplayPhasePartition(phases, totalWeeks) {
+		return nil
+	}
+	return phases
+}
+
+func validDisplayPhasePartition(phases []map[string]any, totalWeeks int) bool {
+	if len(phases) == 0 || asString(phases[len(phases)-1]["id"]) != "taper" {
+		return false
+	}
+	nextWeek := 1
+	previousOrder := -1
+	for _, phase := range phases {
+		id := asString(phase["id"])
+		label, known := displayPhaseLabels[id]
+		start, _ := asFloat(phase["start_week"])
+		end, _ := asFloat(phase["end_week"])
+		if !known || label.order <= previousOrder || asString(phase["name"]) != label.name || asString(phase["focus"]) == "" ||
+			start != float64(nextWeek) || end < start || end > float64(totalWeeks) || end != float64(int(end)) {
+			return false
+		}
+		previousOrder = label.order
+		nextWeek = int(end) + 1
+	}
+	return nextWeek == totalWeeks+1
+}
+
+func displayPhasePrinciple(name string, start, end int, focus string) string {
+	weekRange := fmt.Sprintf("W%d", start)
+	if start != end {
+		weekRange = fmt.Sprintf("W%d-W%d", start, end)
+	}
+	return fmt.Sprintf("%s（%s）：%s", name, weekRange, focus)
+}
+
+func displayPhaseIDForWeek(phases []map[string]any, week int) string {
+	for _, phase := range phases {
+		if week >= asInt(phase["start_week"]) && week <= asInt(phase["end_week"]) {
+			return asString(phase["id"])
+		}
+	}
+	return ""
+}
+
+func validateDisplayPhaseReferences(content map[string]any, totalWeeks int) error {
+	raw, present := content["display_phases"]
+	if !present {
+		return nil
+	}
+	phases := parseDisplayPhases(raw, totalWeeks)
+	if len(phases) == 0 {
+		return errors.New("display phases must cover all plan weeks in order and end with the taper phase")
+	}
+	for _, key := range []string{"weeks", "weekly_docs"} {
+		for _, week := range toMapSlice(content[key]) {
+			index := asInt(week["week_index"])
+			if id := displayPhaseIDForWeek(phases, index); id == "" || asString(week["display_phase_id"]) != id {
+				return fmt.Errorf("display phase does not match week %d in %s", index, key)
+			}
+		}
+	}
+	return nil
+}

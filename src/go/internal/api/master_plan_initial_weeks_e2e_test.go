@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"os"
 	"testing"
 	"time"
@@ -44,8 +45,16 @@ func TestMasterPlanInitialWeeksMySQLE2E(t *testing.T) {
 	content := mustAppliedContent(t, uuid.NewString())
 	content["master_plan_id"] = uuid.NewString()
 	alignCandidateSeason(content, start)
+	content["display_phases"] = []any{
+		map[string]any{"id": "foundation", "name": "第一阶段·基础期", "start_week": 1, "end_week": 1, "focus": "建立有氧基础"},
+		map[string]any{"id": "taper", "name": "赛前减量期", "start_week": 2, "end_week": 2, "focus": "降低负荷，保留比赛配速刺激"},
+	}
+	planWeeks := toMapSlice(content["weeks"])
+	planWeeks[0]["display_phase_id"] = "foundation"
+	planWeeks[1]["display_phase_id"] = "taper"
 	doc := rollingWeeklyPlanDoc(weekName)
 	doc["week_index"] = 1
+	doc["display_phase_id"] = "foundation"
 	content["weekly_docs"] = []any{doc}
 	jobID := registerMySQLCandidate(t, store, uid, content)
 	body := map[string]any{"content": content, "apply_token": jobID}
@@ -56,6 +65,17 @@ func TestMasterPlanInitialWeeksMySQLE2E(t *testing.T) {
 	plan, err := store.GetCurrentMasterPlan(ctx, uid)
 	if err != nil || plan == nil {
 		t.Fatalf("current plan=%+v err=%v", plan, err)
+	}
+	current := h.do(http.MethodGet, "/api/users/me/master-plan/current", h.bearer(t, uid))
+	if current.Code != http.StatusOK {
+		t.Fatalf("current status=%d body=%s", current.Code, current.Body.String())
+	}
+	currentPlan := mustJSONDoc(t, current.Body.String())["plan"].(map[string]any)
+	display := toMapSlice(currentPlan["display_phases"])
+	weeks := toMapSlice(currentPlan["weeks"])
+	if len(display) != 2 || display[1]["id"] != "taper" || len(weeks) != 2 ||
+		weeks[0]["display_phase_id"] != "foundation" || weeks[1]["display_phase_id"] != "taper" {
+		t.Fatalf("current display phases=%+v weeks=%+v", display, weeks)
 	}
 	week, err := store.GetActiveWeeklyPlan(ctx, uid, weekStart)
 	if err != nil || week == nil || week.MasterPlanID == nil || *week.MasterPlanID != plan.PlanID {

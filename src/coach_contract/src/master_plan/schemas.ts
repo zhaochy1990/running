@@ -2,6 +2,8 @@ import { z } from "zod/v4";
 import { RACE_DISTANCES_M } from "../raceDistance.js";
 import { RunWorkoutLenientSchema, RunWorkoutSchema, type WorkoutTarget } from "../workout/schema.js";
 
+import { displayPhaseAtWeek, DisplayPhaseIdSchema, DisplayPhaseSchema, isDisplayPhasePartition } from "./displayPhases.js";
+
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 export const DaySchema = z
   .string()
@@ -148,7 +150,10 @@ const WeekShapeSchema = z.object({
 });
 
 /** Week 形状（字段类型/枚举），带跨字段确定性规则；workout_structure 为共享严格 schema。 */
-const WeekSchema = WeekShapeSchema.extend({ key_sessions: z.array(KeySessionStrictSchema) }).superRefine((week, ctx) => {
+const WeekSchema = WeekShapeSchema.extend({
+  key_sessions: z.array(KeySessionStrictSchema),
+  display_phase_id: DisplayPhaseIdSchema.optional(),
+}).superRefine((week, ctx) => {
   if (week.key_sessions.length > (week.is_recovery_week ? 1 : 3)) {
     ctx.addIssue({
       code: "custom",
@@ -271,6 +276,7 @@ export const MasterPlanLenientSchema = z.object({
 /** Canonical machine-enforced contract for newly generated season plans. */
 export const MasterPlanSchema = MasterPlanLenientSchema.extend({
   phases: z.array(PhaseSchema).min(1),
+  display_phases: z.array(DisplayPhaseSchema).min(1).optional(),
   weeks: z.array(WeekSchema).min(1),
 }).superRefine((plan, ctx) => {
   if (plan.total_weeks !== plan.weeks.length) {
@@ -287,7 +293,13 @@ export const MasterPlanSchema = MasterPlanLenientSchema.extend({
       message: "phase names must be unique",
     });
   }
+  if (plan.display_phases && !isDisplayPhasePartition(plan.display_phases, plan.total_weeks)) {
+    ctx.addIssue({ code: "custom", path: ["display_phases"], message: "must cover all plan weeks in order and end with the taper phase" });
+  }
   for (const [index, week] of plan.weeks.entries()) {
+    if (plan.display_phases && displayPhaseAtWeek(plan.display_phases, week.week_index)?.id !== week.display_phase_id) {
+      ctx.addIssue({ code: "custom", path: ["weeks", index, "display_phase_id"], message: "must match the display phase for this week" });
+    }
     if (week.week_index !== index + 1) {
       ctx.addIssue({
         code: "custom",

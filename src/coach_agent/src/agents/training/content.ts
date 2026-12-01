@@ -58,6 +58,7 @@ export function masterPlanToContent(plan: MasterPlan, goalId: string, availabili
     week_index: week.week_index,
     week_start: week.week_start,
     phase_id: phaseIdByName.get(week.phase_name),
+    ...(week.display_phase_id === undefined ? {} : { display_phase_id: week.display_phase_id }),
     target_weekly_km_low: week.target_weekly_km_low,
     target_weekly_km_high: week.target_weekly_km_high,
     key_sessions: week.key_sessions,

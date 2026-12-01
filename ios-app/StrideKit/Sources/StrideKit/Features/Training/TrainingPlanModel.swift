@@ -15,10 +15,10 @@ public enum PhaseMeta {
 
     public static func label(kind: String) -> String {
         switch kind {
-        case "base": "基础"
-        case "speed": "速度"
-        case "build": "专项"
-        case "peak": "峰值"
+        case "base", "foundation": "基础"
+        case "speed", "transition_quality": "速度"
+        case "build", "early_quality": "专项"
+        case "peak", "final_quality": "峰值"
         case "taper": "减量"
         case "race": "比赛"
         case "recovery": "恢复"
@@ -28,9 +28,9 @@ public enum PhaseMeta {
 
     public static func color(kind: String) -> UInt32 {
         switch kind {
-        case "base": 0x7AC9A3
-        case "speed", "build": 0x6DB3CF
-        case "peak": 0xD9A45F
+        case "base", "foundation": 0x7AC9A3
+        case "speed", "build", "early_quality", "transition_quality": 0x6DB3CF
+        case "peak", "final_quality": 0xD9A45F
         case "taper": 0xB395D6
         case "race": 0xFF6363
         case "recovery": 0x9C9C9D
@@ -38,11 +38,13 @@ public enum PhaseMeta {
         }
     }
 
+    static let displayKinds = ["foundation", "early_quality", "transition_quality", "final_quality"]
+
     static let order = ["base", "speed", "build", "peak", "taper", "race", "recovery"]
 
     /// 阶段类型：phase_type 优先，缺失按名称正则推导，再兜底顺序表。
     public static func kind(of phase: MasterPlanPhase, index: Int) -> String {
-        if let t = phase.phaseType, order.contains(t) { return t }
+        if let t = phase.phaseType, order.contains(t) || displayKinds.contains(t) { return t }
         let name = phase.name
         if name.contains("基础") || name.lowercased().contains("base") { return "base" }
         if name.contains("速度") || name.lowercased().contains("speed") { return "speed" }
@@ -111,6 +113,7 @@ public struct PlanChartSpan: Equatable, Identifiable, Sendable {
     public let label: String
     public let weeks: Int
     public let color: UInt32
+    public let usesDisplayName: Bool
 
     public var id: Int { index }
 }
@@ -241,8 +244,33 @@ public enum TrainingPlanBuilder {
         return "\(pace / 60):\(String(format: "%02d", pace % 60))/km"
     }
 
+    private static func phasesForDisplay(_ plan: SeasonPlanContent) -> [MasterPlanPhase] {
+        guard let displayPhases = plan.displayPhases, !displayPhases.isEmpty, let start = isoYMD(plan.startDate) else {
+            return plan.phases
+        }
+        return displayPhases.map { display in
+            let startDate = Shanghai.addDays(start, (display.startWeek - 1) * 7)
+            let endDate = Shanghai.addDays(start, display.endWeek * 7 - 1)
+            let source = plan.phases.first { $0.startDate == startDate && $0.endDate == endDate }
+            let weeks = plan.weeks.filter { display.startWeek <= $0.weekIndex && $0.weekIndex <= display.endWeek }
+            let targets = weeks.flatMap { [$0.targetWeeklyKmLow, $0.targetWeeklyKmHigh].compactMap { $0 } }
+            let keySessionTypes = weeks.flatMap { $0.keySessions ?? [] }.map(\.type)
+            return MasterPlanPhase(
+                id: display.id, name: display.name, startDate: startDate, endDate: endDate, focus: display.focus,
+                weeklyDistanceKmLow: source?.weeklyDistanceKmLow ?? targets.min() ?? .nan,
+                weeklyDistanceKmHigh: source?.weeklyDistanceKmHigh ?? targets.max() ?? .nan,
+                keySessionTypes: source?.keySessionTypes ?? Array(Set(keySessionTypes)).sorted(), phaseType: display.id, rhythm: source?.rhythm,
+                keyWorkouts: source?.keyWorkouts, monitoringTriggers: source?.monitoringTriggers, coachNote: source?.coachNote,
+                isCompleted: source?.isCompleted, summary: source?.summary
+            )
+        }
+    }
+
     /// 每个阶段覆盖的周区间（weeks 不全覆盖时按日期推，保证每阶段有 span）。
     static func phaseWeekSpans(_ plan: SeasonPlanContent) -> [String: (from: Int, to: Int)] {
+        if let display = plan.displayPhases, !display.isEmpty {
+            return Dictionary(uniqueKeysWithValues: display.map { ($0.id, (from: $0.startWeek, to: $0.endWeek)) })
+        }
         var out: [String: (from: Int, to: Int)] = [:]
         for w in plan.weeks {
             var span = out[w.phaseId] ?? (from: w.weekIndex, to: w.weekIndex)
@@ -283,13 +311,20 @@ public enum TrainingPlanBuilder {
         return max(1, min(total > 0 ? total : raw, raw))
     }
 
-    static func plannedDoseRange(week: MasterPlanWeek?, phase: MasterPlanPhase) -> (low: Double, high: Double) {
-        let lowKm = week?.targetWeeklyKmLow ?? phase.weeklyDistanceKmLow
-        let highKm = week?.targetWeeklyKmHigh ?? phase.weeklyDistanceKmHigh
-        return (
-            week?.targetTrainingDoseLow ?? (lowKm * dosePerKmPlannedLow).rounded(),
-            week?.targetTrainingDoseHigh ?? (highKm * dosePerKmPlannedHigh).rounded()
-        )
+    private static func plannedKmRange(week: MasterPlanWeek?, phase: MasterPlanPhase) -> (low: Double, high: Double)? {
+        let low = week?.targetWeeklyKmLow ?? phase.weeklyDistanceKmLow
+        let high = week?.targetWeeklyKmHigh ?? phase.weeklyDistanceKmHigh
+        guard low.isFinite, high.isFinite else { return nil }
+        return (low, high)
+    }
+
+    static func plannedDoseRange(week: MasterPlanWeek?, phase: MasterPlanPhase) -> (low: Double, high: Double)? {
+        let km = plannedKmRange(week: week, phase: phase)
+        guard let low = week?.targetTrainingDoseLow ?? km.map({ ($0.low * dosePerKmPlannedLow).rounded() }),
+              let high = week?.targetTrainingDoseHigh ?? km.map({ ($0.high * dosePerKmPlannedHigh).rounded() }) else {
+            return nil
+        }
+        return (low, high)
     }
 
     static func actualDose(week: MasterPlanWeek?) -> Double? {
@@ -302,7 +337,8 @@ public enum TrainingPlanBuilder {
         if let low = week?.targetWeeklyKmLow, let high = week?.targetWeeklyKmHigh {
             return "\(fmtKm(low))-\(fmtKm(high)) km"
         }
-        return "\(fmtKm(phase.weeklyDistanceKmLow))-\(fmtKm(phase.weeklyDistanceKmHigh)) km"
+        guard let km = plannedKmRange(week: nil, phase: phase) else { return "—" }
+        return "\(fmtKm(km.low))-\(fmtKm(km.high)) km"
     }
 
     static func weekStartDate(_ plan: SeasonPlanContent, weekIndex: Int) -> String? {
@@ -316,15 +352,17 @@ public enum TrainingPlanBuilder {
     /// 训练周期图（柱 + 阶段 span），归一化到 0-1。
     static func buildChart(plan: SeasonPlanContent, spans: [String: (from: Int, to: Int)],
                            weekNow: Int, weekTotal: Int, metric: Bool) -> (bars: [PlanChartBar], spans: [PlanChartSpan]) {
-        let phasesById = Dictionary(uniqueKeysWithValues: plan.phases.map { ($0.id, $0) })
+        let phases = phasesForDisplay(plan)
+        let usesDisplayPhases = plan.displayPhases?.isEmpty == false
+        let phasesById = Dictionary(uniqueKeysWithValues: phases.map { ($0.id, $0) })
         let weeksByIndex = Dictionary(uniqueKeysWithValues: plan.weeks.map { ($0.weekIndex, $0) })
 
         func phaseOf(week: Int) -> MasterPlanPhase {
-            if let pid = weeksByIndex[week]?.phaseId, let p = phasesById[pid] { return p }
+            if let pid = usesDisplayPhases ? weeksByIndex[week]?.displayPhaseId : weeksByIndex[week]?.phaseId, let p = phasesById[pid] { return p }
             for (id, span) in spans where span.from <= week && week <= span.to {
                 if let p = phasesById[id] { return p }
             }
-            return plan.phases.last ?? plan.phases[0]
+            return phases.last ?? phases[0]
         }
 
         var maxKm = 0.0
@@ -332,9 +370,9 @@ public enum TrainingPlanBuilder {
         for w in 1...max(weekTotal, 1) {
             let week = weeksByIndex[w]
             let phase = phaseOf(week: w)
-            let high = week?.targetWeeklyKmHigh ?? phase.weeklyDistanceKmHigh
+            let high = plannedKmRange(week: week, phase: phase)?.high ?? 0
             maxKm = max(maxKm, high, week?.actualDistanceKm ?? 0)
-            maxDose = max(maxDose, plannedDoseRange(week: week, phase: phase).high, actualDose(week: week) ?? 0)
+            maxDose = max(maxDose, plannedDoseRange(week: week, phase: phase)?.high ?? 0, actualDose(week: week) ?? 0)
         }
         if maxKm <= 0 { maxKm = 1 }
         if maxDose <= 0 { maxDose = 1 }
@@ -343,19 +381,19 @@ public enum TrainingPlanBuilder {
         for w in 1...max(weekTotal, 1) {
             let week = weeksByIndex[w]
             let phase = phaseOf(week: w)
-            let kind = PhaseMeta.kind(of: phase, index: plan.phases.firstIndex(where: { $0.id == phase.id }) ?? 0)
+            let kind = PhaseMeta.kind(of: phase, index: phases.firstIndex(where: { $0.id == phase.id }) ?? 0)
             let state: PlanBarState = w < weekNow ? .done : (w == weekNow ? .current : .future)
-            let plannedLow = week?.targetWeeklyKmLow ?? phase.weeklyDistanceKmLow
-            let plannedHigh = week?.targetWeeklyKmHigh ?? phase.weeklyDistanceKmHigh
-            let plannedMid = week?.plannedDistanceKm ?? (plannedLow + plannedHigh) / 2
+            let plannedKm = plannedKmRange(week: week, phase: phase)
+            let plannedMid = week?.plannedDistanceKm ?? plannedKm.map { ($0.low + $0.high) / 2 } ?? 0
 
             var fill = 0.0
             var band = 0.0
             var tick = 0.0
             if metric {
                 // dose 口径
-                let range = plannedDoseRange(week: week, phase: phase)
-                band = max(range.high, range.low) / maxDose
+                if let range = plannedDoseRange(week: week, phase: phase) {
+                    band = max(range.high, range.low) / maxDose
+                }
                 if let ad = actualDose(week: week) {
                     fill = ad / maxDose
                 }
@@ -377,14 +415,15 @@ public enum TrainingPlanBuilder {
             ))
         }
 
-        let spanVMs = plan.phases.enumerated().map { i, p -> PlanChartSpan in
+        let spanVMs = phases.enumerated().map { i, p -> PlanChartSpan in
             let kind = PhaseMeta.kind(of: p, index: i)
             let span = spans[p.id]
             return PlanChartSpan(
                 index: i,
-                label: PhaseMeta.label(kind: kind),
+                label: usesDisplayPhases ? p.name : PhaseMeta.label(kind: kind),
                 weeks: span.map { $0.to - $0.from + 1 } ?? 1,
-                color: PhaseMeta.color(kind: kind)
+                color: PhaseMeta.color(kind: kind),
+                usesDisplayName: usesDisplayPhases
             )
         }
         return (bars, spanVMs)
@@ -393,33 +432,37 @@ public enum TrainingPlanBuilder {
     /// 点柱后的详情行（Web hover tooltip 等价）。
     public static func buildChartDetail(plan: SeasonPlanContent, spans: [String: (from: Int, to: Int)],
                                         weekNow: Int, weekIndex: Int, metric: Bool) -> String {
+        let phases = phasesForDisplay(plan)
+        let usesDisplayPhases = plan.displayPhases?.isEmpty == false
         let weeksByIndex = Dictionary(uniqueKeysWithValues: plan.weeks.map { ($0.weekIndex, $0) })
-        let phasesById = Dictionary(uniqueKeysWithValues: plan.phases.map { ($0.id, $0) })
+        let phasesById = Dictionary(uniqueKeysWithValues: phases.map { ($0.id, $0) })
         let week = weeksByIndex[weekIndex]
         let phase: MasterPlanPhase
-        if let pid = week?.phaseId, let p = phasesById[pid] {
+        if let pid = usesDisplayPhases ? week?.displayPhaseId : week?.phaseId, let p = phasesById[pid] {
             phase = p
         } else if let entry = spans.first(where: { $0.value.from <= weekIndex && weekIndex <= $0.value.to }),
                   let p = phasesById[entry.key] {
             phase = p
         } else {
-            phase = plan.phases.last ?? plan.phases[0]
+            phase = phases.last ?? phases[0]
         }
 
         var parts: [String] = [String(format: "W%02d", weekIndex)]
+        if usesDisplayPhases { parts.append(phase.name) }
         if let ws = weekStartDate(plan, weekIndex: weekIndex) {
             parts.append("\(Shanghai.shortDate(ymd: ws)) – \(Shanghai.shortDate(ymd: Shanghai.addDays(ws, 6)))")
         }
         let state: PlanBarState = weekIndex < weekNow ? .done : (weekIndex == weekNow ? .current : .future)
         let actualKm = week?.actualDistanceKm
         if metric {
-            let range = plannedDoseRange(week: week, phase: phase)
-            parts.append("计划负荷 \(fmtKm(range.low))-\(fmtKm(range.high)) dose")
+            if let range = plannedDoseRange(week: week, phase: phase) {
+                parts.append("计划负荷 \(fmtKm(range.low))-\(fmtKm(range.high)) dose")
+            }
             if let ad = actualDose(week: week), ad > 0 {
                 parts.append("实际负荷 \(fmtKm(ad)) dose\(state == .current ? "（截至目前）" : "")")
             }
         } else {
-            parts.append("计划 \(plannedKmText(week: week, phase: phase).replacingOccurrences(of: " km", with: "")) km")
+            parts.append("计划 \(plannedKmText(week: week, phase: phase))")
             if let actualKm {
                 parts.append("实际 \(fmtKm(actualKm)) km\(state == .current ? "（截至目前）" : "")")
                 var sub: [String] = []
@@ -435,17 +478,19 @@ public enum TrainingPlanBuilder {
 
     /// 整体视图模型（goal 条 + 周期图 + 时间轴 + 本周关键课 + 原则）。
     public static func buildViewModels(plan: SeasonPlanContent, todayYmd: String) -> TrainingPlanVM {
-        let totalWeeks = plan.totalWeeks > 0 ? plan.totalWeeks : max(plan.weeks.count, plan.phases.count)
+        let phases = phasesForDisplay(plan)
+        let usesDisplayPhases = plan.displayPhases?.isEmpty == false
+        let totalWeeks = plan.totalWeeks > 0 ? plan.totalWeeks : max(plan.weeks.count, phases.count)
         let weekNow = resolveWeekNow(plan, todayYmd: todayYmd)
         let spans = phaseWeekSpans(plan)
         let weeksByIndex = Dictionary(uniqueKeysWithValues: plan.weeks.map { ($0.weekIndex, $0) })
-        let phasesById = Dictionary(uniqueKeysWithValues: plan.phases.map { ($0.id, $0) })
+        let phasesById = Dictionary(uniqueKeysWithValues: phases.map { ($0.id, $0) })
 
-        var currentPhaseId = plan.currentPhaseId ?? ""
+        var currentPhaseId = usesDisplayPhases ? "" : (plan.currentPhaseId ?? "")
         if currentPhaseId.isEmpty || phasesById[currentPhaseId] == nil {
             currentPhaseId = spans.first { $0.value.from <= weekNow && weekNow <= $0.value.to }?.key ?? ""
         }
-        let currentPhase = phasesById[currentPhaseId] ?? plan.phases.last
+        let currentPhase = phasesById[currentPhaseId] ?? phases.last
 
         let goal = plan.goal
         let raceDateYmd = isoYMD(goal.raceDate ?? isoYMD(plan.endDate))
@@ -469,7 +514,7 @@ public enum TrainingPlanBuilder {
 
         let nextMilestoneId = plan.nextMilestone?.id ?? ""
 
-        let phaseVMs: [PlanPhaseVM] = plan.phases.enumerated().map { idx, p in
+        let phaseVMs: [PlanPhaseVM] = phases.enumerated().map { idx, p in
             let kind = PhaseMeta.kind(of: p, index: idx)
             let span = spans[p.id] ?? (from: 1, to: 1)
             let state: PlanBarState
@@ -500,7 +545,7 @@ public enum TrainingPlanBuilder {
             }
 
             let milestones: [PlanMilestoneVM] = plan.milestones
-                .filter { $0.phaseId == p.id }
+                .filter { usesDisplayPhases ? p.startDate <= $0.date && $0.date <= p.endDate : $0.phaseId == p.id }
                 .map { m in
                     let md = ymd(m.date)
                     let daysUntil: Int
@@ -526,12 +571,12 @@ public enum TrainingPlanBuilder {
             return PlanPhaseVM(
                 id: p.id,
                 name: p.name,
-                typeLabel: PhaseMeta.label(kind: kind),
+                typeLabel: usesDisplayPhases ? "" : PhaseMeta.label(kind: kind),
                 color: PhaseMeta.color(kind: kind),
                 weeksLabel: String(format: "W%02d-W%02d", span.from, span.to),
                 weekCount: span.to - span.from + 1,
                 dateRange: phaseDateRange,
-                kmRange: "\(fmtKm(p.weeklyDistanceKmLow))-\(fmtKm(p.weeklyDistanceKmHigh)) km/w",
+                kmRange: plannedKmRange(week: nil, phase: p).map { "\(fmtKm($0.low))-\(fmtKm($0.high)) km/w" } ?? "",
                 focus: p.focus,
                 rhythm: p.rhythm ?? "",
                 keyWorkouts: p.keyWorkouts ?? "",
@@ -549,7 +594,7 @@ public enum TrainingPlanBuilder {
         var timeline: [PlanTimelineItem] = []
         for (idx, pvm) in phaseVMs.enumerated() {
             timeline.append(.phase(pvm))
-            guard let span = spans[plan.phases[idx].id] else { continue }
+            guard let span = spans[phases[idx].id] else { continue }
             for w in span.from...max(span.from, span.to) {
                 let week = weeksByIndex[w]
                 let st: PlanBarState = w < weekNow ? .done : (w == weekNow ? .current : .future)
@@ -563,13 +608,13 @@ public enum TrainingPlanBuilder {
                 if let hr = week?.actualAvgHr { sub.append("\(Int(hr)) bpm") }
                 var tag = ""
                 if w == totalWeeks { tag = "比赛周" }
-                else if week?.isTaperWeek == true { tag = "减量周" }
+                else if (usesDisplayPhases ? pvm.id == "taper" : week?.isTaperWeek == true) { tag = "减量周" }
                 else if week?.isRecoveryWeek == true { tag = "调整周" }
                 timeline.append(.week(PlanWeekRowVM(
                     weekIndex: w,
                     phaseId: pvm.id,
                     dateRange: dateRange,
-                    planKm: plannedKmText(week: week, phase: plan.phases[idx]),
+                    planKm: plannedKmText(week: week, phase: phases[idx]),
                     actualKm: week?.actualDistanceKm != nil ? "\(fmtKm(week!.actualDistanceKm!)) km" : "",
                     actualSub: sub.isEmpty ? "" : sub.joined(separator: " · "),
                     tag: tag,

@@ -634,6 +634,17 @@
           },
           "is_recovery_week": {
             "type": "boolean"
+          },
+          "display_phase_id": {
+            "type": "string",
+            "enum": [
+              "recovery",
+              "foundation",
+              "early_quality",
+              "transition_quality",
+              "final_quality",
+              "taper"
+            ]
           }
         },
         "required": [
@@ -670,6 +681,52 @@
     "updated_at": {
       "type": "string",
       "pattern": "(?:Z|[+-]00:00)$"
+    },
+    "display_phases": {
+      "minItems": 1,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "enum": [
+              "recovery",
+              "foundation",
+              "early_quality",
+              "transition_quality",
+              "final_quality",
+              "taper"
+            ]
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "start_week": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "end_week": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "focus": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "start_week",
+          "end_week",
+          "focus"
+        ],
+        "additionalProperties": false
+      }
     }
   },
   "required": [

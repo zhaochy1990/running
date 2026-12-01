@@ -93,6 +93,18 @@ const structuredPlan = {
   },
 };
 
+const danielsPlan = {
+  ...structuredPlan,
+  plan: {
+    ...structuredPlan.plan,
+    current_week_number: 22,
+    display_phases: [
+      { id: "final_quality", name: "第四阶段·最终质量期", start_week: 1, end_week: 21, focus: "巩固比赛专项能力" },
+      { id: "taper", name: "赛前减量期", start_week: 22, end_week: 23, focus: "降低训练量、消除疲劳" },
+    ],
+  },
+};
+
 const markdownPlan = {
   content_version: 1,
   status: "active",
@@ -154,6 +166,7 @@ function createAppServer() {
       if (req.method === "GET" && pathname === "/api/users/fixture-user/master-plan/current") {
         const mode = requestMode(req);
         if (mode === "structured") return json(res, 200, structuredPlan);
+        if (mode === "daniels") return json(res, 200, danielsPlan);
         if (mode === "markdown") return json(res, 200, markdownPlan);
         if (mode === "none") return json(res, 404, { detail: "not found" });
         if (mode === "error") return json(res, 500, { error: "fixture error" });
@@ -231,6 +244,13 @@ async function main() {
       await page.getByRole("heading", { name: "Fixture 结构化测试马拉松" }).waitFor();
       if (await page.getByText(/revision|修订号|v7/i).count()) throw new Error("structured: revision is visible");
     });
+    await assertScenario(browser, "daniels", async (page) => {
+      await page.getByRole("heading", { name: "赛前减量期", exact: true }).waitFor();
+      await page.getByRole("button", { name: /^W21 .*第四阶段·最终质量期/ }).waitFor();
+      await page.getByRole("button", { name: /^W22 .*赛前减量期/ }).waitFor();
+      await page.getByRole("button", { name: /第四阶段·最终质量期 · 21周/ }).click();
+      await page.getByRole("heading", { name: "第四阶段·最终质量期", exact: true }).waitFor();
+    });
     await assertScenario(browser, "markdown", async (page) => {
       await page.getByRole("heading", { name: "Fixture Markdown 赛季计划" }).waitFor();
       await page.getByText("保持有氧基础").waitFor();
@@ -244,7 +264,7 @@ async function main() {
         throw new Error("error: rendered creation state");
       }
     });
-    console.log("Current plan fixture smoke OK: structured, Markdown, no-plan, read-error");
+    console.log("Current plan fixture smoke OK: Daniels phases, legacy structured, Markdown, no-plan, read-error");
   } catch (error) {
     throw new Error(error instanceof Error ? error.message : String(error));
   } finally {

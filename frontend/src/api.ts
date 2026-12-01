@@ -699,6 +699,14 @@ export interface CompletedPhaseSummary {
   hr_zone_distribution: HrZoneShare[];
 }
 
+export interface MasterPlanDisplayPhase {
+  id: string;
+  name: string;
+  start_week: number;
+  end_week: number;
+  focus: string;
+}
+
 export interface MasterPlanPhase {
   id: string;
   name: string;
@@ -741,6 +749,7 @@ export interface MasterPlanWeek {
   week_start: string;
   week_end?: string | null;
   phase_id: string;
+  display_phase_id?: string;
   target_weekly_km_low: number | null;
   target_weekly_km_high: number | null;
   target_training_dose_low?: number | null;
@@ -782,6 +791,7 @@ export interface MasterPlan {
   start_date: string;
   end_date: string;
   phases: MasterPlanPhase[];
+  display_phases?: MasterPlanDisplayPhase[];
   milestones: MasterPlanMilestone[];
   weeks?: MasterPlanWeek[];
   weekly_key_sessions?: MasterPlanWeek[];
@@ -813,6 +823,7 @@ export interface SeasonPlanContent {
   end_date: string;
   total_weeks: number;
   phases: MasterPlanPhase[];
+  display_phases?: MasterPlanDisplayPhase[];
   milestones: MasterPlanMilestone[];
   weeks: MasterPlanWeek[];
   training_load_projection?: MasterPlanTrainingLoadProjection | null;

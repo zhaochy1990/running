@@ -131,12 +131,22 @@ public struct TrainingPlanView: View {
                                 Rectangle()
                                     .fill(Tokens.color(span.color))
                                     .frame(height: 3)
-                                Text(span.label)
-                                    .font(.system(size: 9))
-                                    .foregroundStyle(app.theme.current.mutedTwo)
+                                if !span.usesDisplayName {
+                                    Text(span.label)
+                                        .font(.system(size: 9))
+                                        .foregroundStyle(app.theme.current.mutedTwo)
+                                }
                             }
                             .frame(width: CGFloat(span.weeks) * 15 - 3)
                         }
+                    }
+                }
+            }
+
+            if model.spans.first?.usesDisplayName == true {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 125), alignment: .leading)], alignment: .leading, spacing: 5) {
+                    ForEach(model.spans) { span in
+                        legendItem(color: span.color, label: span.label)
                     }
                 }
             }
@@ -268,12 +278,14 @@ public struct TrainingPlanView: View {
                 Text(phase.weeksLabel)
                     .font(app.theme.current.font(.fs11, mono: true))
                     .foregroundStyle(app.theme.current.muted)
-                Text(phase.kmRange)
-                    .font(app.theme.current.font(.fs11))
-                    .foregroundStyle(app.theme.current.mutedTwo)
+                if !phase.kmRange.isEmpty {
+                    Text(phase.kmRange)
+                        .font(app.theme.current.font(.fs11))
+                        .foregroundStyle(app.theme.current.mutedTwo)
+                }
             }
             if !phase.dateRange.isEmpty {
-                Text("\(phase.dateRange) · \(phase.typeLabel)")
+                Text(phase.typeLabel.isEmpty ? phase.dateRange : "\(phase.dateRange) · \(phase.typeLabel)")
                     .font(app.theme.current.font(.fs11))
                     .foregroundStyle(app.theme.current.mutedTwo)
             }

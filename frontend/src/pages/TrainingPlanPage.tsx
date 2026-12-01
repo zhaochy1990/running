@@ -20,7 +20,7 @@ import {
   type MasterPlanWeek,
   type SeasonPlanContent,
 } from "../api";
-import { shanghaiToday } from "../lib/shanghai";
+import { shanghaiShiftDays, shanghaiToday } from "../lib/shanghai";
 import { useUser } from "../UserContextValue";
 import TrainingPlanSetup from "./TrainingPlanSetup";
 import ViewHead from "../components/ViewHead";
@@ -38,6 +38,7 @@ interface TargetSummary {
 interface PhaseSpan {
   phase: MasterPlanPhase;
   index: number;
+  display?: boolean;
   weekStart: number;
   weekEnd: number;
   weekCount: number;
@@ -103,9 +104,12 @@ const PHASE_VISUALS: Record<string, PhaseVisual> = {
   recovery: { color: "var(--faint)", soft: "var(--elevated)", edge: "var(--border-subtle)", label: "恢复" },
 };
 
+const DISPLAY_PHASE_VISUAL: Record<string, string> = { foundation: "base", early_quality: "build", transition_quality: "speed", final_quality: "peak" };
+
 const PHASE_ORDER = ["base", "speed", "build", "peak", "taper", "race", "recovery"];
 
 function phaseKind(phase: MasterPlanPhase, index: number): string {
+  if (phase.phase_type && DISPLAY_PHASE_VISUAL[phase.phase_type]) return DISPLAY_PHASE_VISUAL[phase.phase_type];
   if (phase.phase_type && PHASE_VISUALS[phase.phase_type]) return phase.phase_type;
   const name = phase.name;
   if (/基础|Base/i.test(name)) return "base";
@@ -122,8 +126,8 @@ function phaseVisual(phase: MasterPlanPhase, index: number): PhaseVisual {
   return PHASE_VISUALS[phaseKind(phase, index)] ?? PHASE_VISUALS.base;
 }
 
-function shortPhaseName(phase: MasterPlanPhase, index: number): string {
-  return `P${index + 1} ${phaseVisual(phase, index).label}`;
+function shortPhaseName(span: PhaseSpan): string {
+  return span.display ? span.phase.name : `P${span.index + 1} ${phaseVisual(span.phase, span.index).label}`;
 }
 
 function weeksBetween(start: string, end: string): number {
@@ -604,15 +608,14 @@ function SeasonOverviewBody({
   onSelectPhase: (id: string) => void;
 }) {
   const today = shanghaiToday();
-  const phases = plan.phases ?? EMPTY_PHASES;
   const milestones = plan.milestones ?? EMPTY_MILESTONES;
   const trainingPrinciples = plan.training_principles ?? EMPTY_TRAINING_PRINCIPLES;
-  const spans = useMemo(() => buildPhaseSpans(phases, plan.total_weeks), [phases, plan.total_weeks]);
+  const spans = useMemo(() => buildPhaseSpans(plan), [plan]);
   const totalWeeks = plan.total_weeks ?? spans.at(-1)?.weekEnd ?? weeksBetween(plan.start_date, plan.end_date);
   const currentWeek = plan.current_week_number ?? currentWeekNumber(plan.start_date, today, totalWeeks);
-  const currentPhaseId = plan.current_phase_id ?? findPhaseForDate(phases, today)?.id ?? phases[0]?.id ?? null;
+  const currentPhaseId = currentPhaseForOverview(plan, spans, currentWeek, today);
   const activePhaseId = selectedPhaseId ?? currentPhaseId;
-  const activeSpan = spans.find((span) => span.phase.id === activePhaseId) ?? spans[0] ?? null;
+  const activeSpan = spans.find((span) => span.phase.id === activePhaseId) ?? spans.find((span) => span.phase.id === currentPhaseId) ?? spans[0] ?? null;
   const currentSpan = spans.find((span) => span.phase.id === currentPhaseId) ?? activeSpan;
   const nextMilestone = selectNextMilestone(plan, today);
 
@@ -631,7 +634,7 @@ function SeasonOverviewBody({
           phase={activeSpan.phase}
           index={activeSpan.index}
           span={activeSpan}
-          milestones={milestones.filter((milestone) => milestone.phase_id === activeSpan.phase.id)}
+          milestones={milestones.filter((milestone) => milestoneInSpan(milestone, activeSpan))}
         />
       )}
 
@@ -658,11 +661,10 @@ function SeasonOverview({
   onAdjust: () => void;
 }) {
   const today = shanghaiToday();
-  const phases = plan.phases ?? EMPTY_PHASES;
-  const spans = useMemo(() => buildPhaseSpans(phases, plan.total_weeks), [phases, plan.total_weeks]);
+  const spans = useMemo(() => buildPhaseSpans(plan), [plan]);
   const totalWeeks = plan.total_weeks ?? spans.at(-1)?.weekEnd ?? weeksBetween(plan.start_date, plan.end_date);
   const currentWeek = plan.current_week_number ?? currentWeekNumber(plan.start_date, today, totalWeeks);
-  const currentPhaseId = plan.current_phase_id ?? findPhaseForDate(phases, today)?.id ?? phases[0]?.id ?? null;
+  const currentPhaseId = currentPhaseForOverview(plan, spans, currentWeek, today);
   const currentSpan = spans.find((span) => span.phase.id === currentPhaseId) ?? spans[0] ?? null;
   const heroTitle = target.raceName || "赛季训练计划";
   const heroLede = buildHeroLede(plan, target, currentSpan?.phase ?? null, totalWeeks, currentWeek);
@@ -879,7 +881,7 @@ function MileageCycleCard({
             >
               <span>{formatShort(span.phase.start_date)}</span>
               <br />
-              <span className="font-sans text-[11px] text-text-secondary">{shortPhaseName(span.phase, span.index)}</span>
+              <span className="font-sans text-[11px] text-text-secondary">{shortPhaseName(span)}</span>
             </div>
           ))}
         </div>
@@ -1041,7 +1043,8 @@ function PhaseDetail({ phase, index, span, milestones }: { phase: MasterPlanPhas
         <div className="min-w-0 flex-1">
           <h2 className="text-lg font-semibold text-text-primary">{phase.name}</h2>
           <p className="mt-1 font-mono text-[10px] text-text-muted">
-            {formatSlashDate(phase.start_date)} - {formatSlashDate(phase.end_date)} · {phase.phase_type ?? phaseKind(phase, index)}
+            {formatSlashDate(phase.start_date)} - {formatSlashDate(phase.end_date)}
+            {!span.display && ` · ${phase.phase_type ?? phaseKind(phase, index)}`}
             {phase.is_completed ? " · 已完成" : ""}
           </p>
         </div>
@@ -1205,7 +1208,53 @@ function TrainingPrinciples({ principles }: { principles: string[] }) {
   );
 }
 
-function buildPhaseSpans(phases: MasterPlanPhase[], totalWeeks: number | null): PhaseSpan[] {
+function milestoneInSpan(milestone: MasterPlanMilestone, span: PhaseSpan): boolean {
+  return span.display
+    ? milestone.date >= span.phase.start_date && milestone.date <= span.phase.end_date
+    : milestone.phase_id === span.phase.id;
+}
+
+function currentPhaseForOverview(plan: SeasonPlanView, spans: PhaseSpan[], week: number, today: string): string | null {
+  if (spans[0]?.display) return spans.find((span) => week >= span.weekStart && week <= span.weekEnd)?.phase.id ?? spans[0].phase.id;
+  return plan.current_phase_id ?? findPhaseForDate(plan.phases ?? EMPTY_PHASES, today)?.id ?? spans[0]?.phase.id ?? null;
+}
+
+function buildPhaseSpans(plan: SeasonPlanView): PhaseSpan[] {
+  const phases = plan.phases ?? EMPTY_PHASES;
+  const totalWeeks = plan.total_weeks;
+  if (plan.display_phases?.length) {
+    const weeklyTargets = [...masterPlanWeeksByIndex(plan).values()];
+    return plan.display_phases.map((display, index) => {
+      const start = shanghaiShiftDays(plan.start_date.split("T")[0], (display.start_week - 1) * 7);
+      const end = shanghaiShiftDays(plan.start_date.split("T")[0], display.end_week * 7 - 1);
+      const source = phases.find((phase) => phase.start_date === start && phase.end_date === end);
+      const memberWeeks = weeklyTargets.filter((week) => week.week_index >= display.start_week && week.week_index <= display.end_week);
+      const targets = memberWeeks
+        .flatMap((week) => [week.target_weekly_km_low, week.target_weekly_km_high])
+        .map(numberOrNull)
+        .filter((km): km is number => km != null);
+      return {
+        display: true,
+        index,
+        weekStart: display.start_week,
+        weekEnd: display.end_week,
+        weekCount: display.end_week - display.start_week + 1,
+        phase: {
+          ...source,
+          weekly_distance_km_low: source?.weekly_distance_km_low ?? (targets.length ? Math.min(...targets) : NaN),
+          weekly_distance_km_high: source?.weekly_distance_km_high ?? (targets.length ? Math.max(...targets) : NaN),
+          key_session_types: source?.key_session_types ?? [...new Set(memberWeeks.flatMap((week) => week.key_sessions?.map((session) => session.type) ?? []))],
+          milestone_ids: source?.milestone_ids ?? [],
+          id: display.id,
+          name: display.name,
+          focus: display.focus,
+          phase_type: display.id,
+          start_date: start,
+          end_date: end,
+        },
+      };
+    });
+  }
   let cursor = 1;
   const spans = phases.map((phase, index) => {
     const weekCount = weeksBetween(phase.start_date, phase.end_date);
@@ -1273,7 +1322,7 @@ function buildMileageBars(plan: SeasonPlanView, spans: PhaseSpan[], totalWeeks: 
           actualRunCount,
           source: hasActual ? ("actual" as const) : hasExplicitPlannedKm ? ("planned" as const) : ("estimated" as const),
           isRecoveryWeek: Boolean(target?.is_recovery_week),
-          isTaperWeek: Boolean(target?.is_taper_week),
+          isTaperWeek: effectiveSpan.display ? phase.id === "taper" : Boolean(target?.is_taper_week),
         };
       }),
     )
@@ -1317,7 +1366,7 @@ function masterPlanWeeksByIndex(plan: SeasonPlanView): Map<number, MasterPlanWee
 
 function phaseForWeekTarget(week: MasterPlanWeek, spans: PhaseSpan[]): PhaseSpan | null {
   return (
-    spans.find((span) => span.phase.id === week.phase_id) ?? spans.find((span) => week.week_index >= span.weekStart && week.week_index <= span.weekEnd) ?? null
+    spans.find((span) => span.phase.id === (span.display ? week.display_phase_id : week.phase_id)) ?? spans.find((span) => week.week_index >= span.weekStart && week.week_index <= span.weekEnd) ?? null
   );
 }
 
@@ -1341,8 +1390,8 @@ function mileageBarFillColor(bar: MileageBar, visual: PhaseVisual): string {
 }
 
 function interpolateWeeklyKm(phase: MasterPlanPhase, localIndex: number, weekCount: number): number | null {
-  const low = phase.weekly_distance_km_low;
-  const high = phase.weekly_distance_km_high;
+  const low = numberOrNull(phase.weekly_distance_km_low);
+  const high = numberOrNull(phase.weekly_distance_km_high);
   if (low == null && high == null) return null;
   if (low == null || high == null) return Math.round(low ?? high ?? 0);
   if (weekCount <= 1) return Math.round(high);
@@ -1397,12 +1446,13 @@ function buildHeroLede(plan: SeasonPlanView, target: TargetSummary, currentPhase
 }
 
 function formatDistanceBand(phase: MasterPlanPhase): string {
-  return `${formatDistanceValue(phase)} km/w`;
+  const value = formatDistanceValue(phase);
+  return value === "--" ? value : `${value} km/w`;
 }
 
 function formatDistanceValue(phase: MasterPlanPhase): string {
-  const low = phase.weekly_distance_km_low;
-  const high = phase.weekly_distance_km_high;
+  const low = numberOrNull(phase.weekly_distance_km_low);
+  const high = numberOrNull(phase.weekly_distance_km_high);
   if (low == null && high == null) return "--";
   if (low == null || high == null) return String(low ?? high ?? "--");
   return `${low}-${high}`;
