@@ -202,7 +202,7 @@ test("周文档字段：week_name/周号/阶段/里程碑/目标 km/剂量投影
 test("coach_notes 模板：目标（rationale）；第 N 周（role）；出口里程碑", () => {
   const [w4] = buildDocs();
   assert.ok(w4);
-  assert.equal(w4.coach_notes, "建立有氧基础（赛季初有氧储备不足）；第 4 周（progress）；出口里程碑：周量：连续 3 周 ≥60km");
+  assert.equal(w4.coach_notes, "建立有氧基础（赛季初有氧储备不足）；第 4 周（进展周）；出口里程碑：周量：连续 3 周 ≥60km");
 });
 
 test("会话映射：run 会话带估距/时长/dose；无课日补 rest 会话（7 天全覆盖）", () => {
@@ -228,11 +228,16 @@ test("会话映射：run 会话带估距/时长/dose；无课日补 rest 会话�
   );
 });
 
-test("final_quality 周经 span 劈分映射到 marathon/taper 阶段名", () => {
+test("滚动周跨入赛前减量期时使用对应的阶段目标和教练备注", () => {
   const rows: ContentWeekRow[] = [
     { week: 6, phase: "final_quality", role: "progress", totalKm: 72, longRunKm: 24, qualitySessions: 2, qualityFamily: "M 配速比赛专项", zones: ZONES },
     { week: 7, phase: "final_quality", role: "taper", totalKm: 68, longRunKm: 20, qualitySessions: 2, qualityFamily: "M 配速比赛专项", zones: ZONES },
   ];
+  const phaseWeeks = {
+    6: { canonical: "final_quality", role: "progress" },
+    7: { canonical: "final_quality", role: "taper" },
+    8: { canonical: "final_quality", role: "race" },
+  } satisfies Record<number, Partial<LoadPlan["weeks"][number]>>;
   const docs = buildWeeklyDocs({
     scheduled: {
       ...scheduledFixture(),
@@ -244,8 +249,8 @@ test("final_quality 周经 span 劈分映射到 marathon/taper 阶段名", () =>
     },
     batchRows: rows,
     policy: policy8(),
-    skeletonNew: skeleton({ 1: 50, 2: 55, 3: 60, 4: 66, 5: 70, 6: 72, 7: 68, 8: 64 }),
-    skeletonStored: skeleton({ 1: 50, 2: 55, 3: 60, 4: 60, 5: 65, 6: 72, 7: 68, 8: 64 }),
+    skeletonNew: withWeekOverrides(skeleton({ 1: 50, 2: 55, 3: 60, 4: 66, 5: 70, 6: 72, 7: 68, 8: 64 }), phaseWeeks),
+    skeletonStored: withWeekOverrides(skeleton({ 1: 50, 2: 55, 3: 60, 4: 60, 5: 65, 6: 72, 7: 68, 8: 64 }), phaseWeeks),
     planStartMonday: PLAN_START,
     raceDate: "2026-11-28",
     athlete: { weeklyRunDaysMax: 6 },
@@ -253,6 +258,11 @@ test("final_quality 周经 span 劈分映射到 marathon/taper 阶段名", () =>
   });
   assert.equal(docs[0]!.phase_name, "marathon");
   assert.equal(docs[1]!.phase_name, "taper");
+  assert.equal(docs[0]!.display_phase_id, "final_quality");
+  assert.equal(docs[1]!.display_phase_id, "taper");
+  assert.equal(docs[0]!.phase_goal, "巩固比赛专项能力，练习目标比赛配速");
+  assert.equal(docs[1]!.phase_goal, "降低训练量、消除疲劳，保留适量的比赛配速刺激");
+  assert.match(docs[1]!.coach_notes ?? "", /^降低训练量、消除疲劳，保留适量的比赛配速刺激；第 7 周（减量周）/);
   // final_quality 无 L2 出口里程碑时 coach_notes 落「无」，milestone_note 缺省
   assert.match(docs[0]!.coach_notes ?? "", /出口里程碑：无$/);
   assert.equal(docs[0]!.milestone_note, undefined);

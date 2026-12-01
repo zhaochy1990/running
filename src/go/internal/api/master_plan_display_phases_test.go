@@ -3,7 +3,9 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -81,5 +83,38 @@ func TestGetCurrent_MasterPlanDisplayPhases(t *testing.T) {
 	current := read()
 	if !reflect.DeepEqual(current, historical) {
 		t.Fatal("stored display phases differ from the historical read projection")
+	}
+
+	plan["display_phases"] = []any{wantPhases[1]}
+	plan["training_principles"] = []string{"质量课隔日安排"}
+	if withoutStoredPhases := read(); !reflect.DeepEqual(withoutStoredPhases, historical) {
+		t.Fatal("inconsistent saved display phases did not fall back to the stored weekly skeleton")
+	}
+
+	delete(plan, "display_phases")
+	delete(plan["skeleton"].(map[string]any)["weeks"].([]any)[1].(map[string]any), "role")
+	if _, ok := read()["display_phases"]; ok {
+		t.Fatal("published display phases without a valid weekly skeleton")
+	}
+
+	fixtureBytes, err := os.ReadFile("../../../../tests/fixtures/master_plan_display_phases.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture := mustJSONDoc(t, string(fixtureBytes))
+	plan["policy"], plan["skeleton"] = fixture["policy"], fixture["skeleton"]
+	if got := read()["display_phases"]; !reflect.DeepEqual(got, fixture["display_phases"]) {
+		t.Fatalf("historical projection of the shuffled weekly skeleton: %+v", got)
+	}
+}
+
+func TestApplyMasterPlanRejectsIncompleteDisplayPhasePartition(t *testing.T) {
+	content := mustAppliedContent(t, uuid.NewString())
+	content["display_phases"] = []any{
+		map[string]any{"id": "taper", "name": "赛前减量期", "start_week": 2, "end_week": 2, "focus": "降低训练量"},
+	}
+	_, _, err := validateAppliedMasterPlan(content)
+	if err == nil || !strings.Contains(err.Error(), "display phases must cover all plan weeks") {
+		t.Fatalf("invalid display phase partition error: %v", err)
 	}
 }

@@ -8,3 +8,10 @@ var displayPhaseLabels = map[string]displayPhaseLabel{
 	"final_quality":      {name: "第四阶段·最终质量期", focus: "巩固比赛专项能力，练习目标比赛配速"},
 	"taper":              {name: "赛前减量期", focus: "降低训练量、消除疲劳，保留适量的比赛配速刺激"},
 }
+
+var displayTaperRoles = map[string]bool{
+	"progress": false,
+	"absorb":   false,
+	"taper":    true,
+	"race":     true,
+}

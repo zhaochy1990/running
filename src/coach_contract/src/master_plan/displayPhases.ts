@@ -1,5 +1,5 @@
 import { z } from "zod/v4";
-import type { LoadPlan, PhaseDivisionIntent } from "./policy.js";
+import type { LoadPlan, LoadRole, PhaseDivisionIntent } from "./policy.js";
 
 export const PHASE_CANONICAL = z.enum(["recovery", "foundation", "early_quality", "transition_quality", "final_quality"]);
 export const DisplayPhaseIdSchema = z.enum([...PHASE_CANONICAL.options, "taper"]);
@@ -29,7 +29,12 @@ export const DisplayPhaseSchema = z.object({
 export type DisplayPhase = z.infer<typeof DisplayPhaseSchema>;
 
 export function buildDisplayPhases(policy: PhaseDivisionIntent, skeleton: LoadPlan): DisplayPhase[] {
-  const taperStart = skeleton.weeks.find((week) => week.canonical === "final_quality" && (week.role === "taper" || week.role === "race"))?.week;
+  let taperStart: number | undefined;
+  for (const week of skeleton.weeks) {
+    if (week.canonical === "final_quality" && isTaperWeekRole(week.role) && (taperStart === undefined || week.week < taperStart)) {
+      taperStart = week.week;
+    }
+  }
   return [...policy.phases]
     .sort((a, b) => a.start_week - b.start_week)
     .flatMap((phase) => {
@@ -55,4 +60,20 @@ export function displayPhaseAtWeek(phases: readonly DisplayPhase[], week: number
 
 export function displayPhaseWeekRange(phase: DisplayPhase): string {
   return phase.start_week === phase.end_week ? `W${phase.start_week}` : `W${phase.start_week}-W${phase.end_week}`;
+}
+
+export function isTaperWeekRole(role: LoadRole): boolean {
+  return role === "taper" || role === "race";
+}
+
+export function isDisplayPhasePartition(phases: DisplayPhase[], totalWeeks: number): boolean {
+  return (
+    phases.at(-1)?.id === "taper" &&
+    phases.at(-1)?.end_week === totalWeeks &&
+    new Set(phases.map((phase) => phase.id)).size === phases.length &&
+    phases.every(
+      (phase, index) =>
+        phase.name === PHASE_DISPLAY_NAME[phase.id] && phase.start_week === (phases[index - 1]?.end_week ?? 0) + 1 && phase.end_week >= phase.start_week,
+    )
+  );
 }

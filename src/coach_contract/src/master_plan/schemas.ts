@@ -2,7 +2,7 @@ import { z } from "zod/v4";
 import { RACE_DISTANCES_M } from "../raceDistance.js";
 import { RunWorkoutLenientSchema, RunWorkoutSchema, type WorkoutTarget } from "../workout/schema.js";
 
-import { DisplayPhaseIdSchema, DisplayPhaseSchema } from "./displayPhases.js";
+import { displayPhaseAtWeek, DisplayPhaseIdSchema, DisplayPhaseSchema, isDisplayPhasePartition } from "./displayPhases.js";
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 export const DaySchema = z
@@ -293,7 +293,13 @@ export const MasterPlanSchema = MasterPlanLenientSchema.extend({
       message: "phase names must be unique",
     });
   }
+  if (plan.display_phases && !isDisplayPhasePartition(plan.display_phases, plan.total_weeks)) {
+    ctx.addIssue({ code: "custom", path: ["display_phases"], message: "must cover all plan weeks in order and end with the taper phase" });
+  }
   for (const [index, week] of plan.weeks.entries()) {
+    if (plan.display_phases && displayPhaseAtWeek(plan.display_phases, week.week_index)?.id !== week.display_phase_id) {
+      ctx.addIssue({ code: "custom", path: ["weeks", index, "display_phase_id"], message: "must match the display phase for this week" });
+    }
     if (week.week_index !== index + 1) {
       ctx.addIssue({
         code: "custom",

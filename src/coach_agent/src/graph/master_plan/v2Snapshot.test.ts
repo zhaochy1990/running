@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
   addDays,
+  buildDisplayPhases,
   displayPhaseAtWeek,
   type DisplayPhase,
   type LoadPlan,
@@ -222,4 +224,20 @@ test("the generation graph carries the same stage boundaries into the plan and w
   assert.deepEqual(candidate.display_phases, phases);
   assert.ok(Array.isArray(candidate.weeks));
   assert.equal(candidate.weeks.at(-1)?.display_phase_id, "taper");
+});
+
+test("display phases use the first taper week in calendar order", () => {
+  const fixture = JSON.parse(readFileSync(new URL("../../../../../tests/fixtures/master_plan_display_phases.json", import.meta.url), "utf8"));
+  assert.deepEqual(buildDisplayPhases(fixture.policy, fixture.skeleton), fixture.display_phases);
+});
+
+test("a generated snapshot rejects a gap or an incorrect week reference in its display phases", () => {
+  const plan = snapshot(halfMarathonPhases, 15, 2);
+  const phases = plan.display_phases;
+  assert.ok(phases);
+  phases.at(-1)!.start_week++;
+  assert.equal(MasterPlanSchema.safeParse(plan).success, false);
+  phases.at(-1)!.start_week--;
+  plan.weeks.at(-1)!.display_phase_id = "final_quality";
+  assert.equal(MasterPlanSchema.safeParse(plan).success, false);
 });

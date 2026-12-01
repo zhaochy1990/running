@@ -11,11 +11,12 @@ type displayPhaseLabel struct {
 }
 
 func applyDisplayPhases(doc map[string]any, plan mpContent, weeks []map[string]any) {
-	phases := toMapSlice(doc["display_phases"])
+	phases := parseDisplayPhases(doc["display_phases"], plan.TotalWeeks)
 	if len(phases) == 0 {
 		var principles []string
 		phases, principles = historicalDisplayPhases(doc, plan.TotalWeeks)
 		if len(phases) == 0 {
+			delete(doc, "display_phases")
 			return
 		}
 		doc["display_phases"] = phases
@@ -74,8 +75,11 @@ func historicalDisplayPhases(doc map[string]any, totalWeeks int) ([]map[string]a
 			if asString(week["canonical"]) != id {
 				return nil, nil
 			}
-			role := asString(week["role"])
-			if taperStart == 0 && id == "final_quality" && (role == "taper" || role == "race") {
+			taperRole, validRole := displayTaperRoles[asString(week["role"])]
+			if !validRole {
+				return nil, nil
+			}
+			if taperStart == 0 && id == "final_quality" && taperRole {
 				taperStart = index
 			}
 		}
@@ -94,7 +98,7 @@ func historicalDisplayPhases(doc map[string]any, totalWeeks int) ([]map[string]a
 		}
 		nextWeek = end + 1
 	}
-	if nextWeek != totalWeeks+1 {
+	if !validDisplayPhasePartition(phases, totalWeeks) {
 		return nil, nil
 	}
 	stored, _ := doc["training_principles"].([]any)
@@ -104,4 +108,37 @@ func historicalDisplayPhases(doc map[string]any, totalWeeks int) ([]map[string]a
 		}
 	}
 	return phases, principles
+}
+
+func parseDisplayPhases(raw any, totalWeeks int) []map[string]any {
+	entries, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	phases := toMapSlice(entries)
+	if len(phases) != len(entries) || !validDisplayPhasePartition(phases, totalWeeks) {
+		return nil
+	}
+	return phases
+}
+
+func validDisplayPhasePartition(phases []map[string]any, totalWeeks int) bool {
+	if len(phases) == 0 || asString(phases[len(phases)-1]["id"]) != "taper" {
+		return false
+	}
+	nextWeek := 1
+	seen := make(map[string]bool, len(phases))
+	for _, phase := range phases {
+		id := asString(phase["id"])
+		label, known := displayPhaseLabels[id]
+		start, _ := asFloat(phase["start_week"])
+		end, _ := asFloat(phase["end_week"])
+		if !known || seen[id] || asString(phase["name"]) != label.name || asString(phase["focus"]) == "" ||
+			start != float64(nextWeek) || end < start || end > float64(totalWeeks) || end != float64(int(end)) {
+			return false
+		}
+		seen[id] = true
+		nextWeek = int(end) + 1
+	}
+	return nextWeek == totalWeeks+1
 }

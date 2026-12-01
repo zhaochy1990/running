@@ -1,0 +1,28 @@
+{
+  "policy": {
+    "phases": [
+      {
+        "canonical": "final_quality",
+        "name": "第四阶段·最终质量期",
+        "start_week": 1,
+        "end_week": 2,
+        "training_goal": "比赛专项和减量"
+      }
+    ]
+  },
+  "skeleton": {
+    "weeks": [
+      { "week": 2, "canonical": "final_quality", "role": "race" },
+      { "week": 1, "canonical": "final_quality", "role": "taper" }
+    ]
+  },
+  "display_phases": [
+    {
+      "id": "taper",
+      "name": "赛前减量期",
+      "start_week": 1,
+      "end_week": 2,
+      "focus": "降低训练量、消除疲劳，保留适量的比赛配速刺激"
+    }
+  ]
+}

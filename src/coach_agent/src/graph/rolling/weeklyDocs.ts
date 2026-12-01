@@ -4,6 +4,7 @@ import {
   displayPhaseAtWeek,
   estimatedTotalDistanceM,
   type LoadPlan,
+  type LoadRole,
   type PhaseDivisionIntent,
   type RollingStrengthAvailability,
   type RunWorkout,
@@ -225,6 +226,13 @@ export function mergeAdjustedWeekDocs(newDocs: WeeklyPlan[], existingDocs: Weekl
   });
 }
 
+const WEEK_ROLE_LABEL: Record<LoadRole, string> = {
+  progress: "进展周",
+  absorb: "吸收周",
+  taper: "减量周",
+  race: "比赛周",
+};
+
 /** 主入口：批内每周一个 weekly-plan/v1 文档（含滚动扩展字段），逐周过硬校验。 */
 export function buildWeeklyDocs(opts: WeeklyDocsInput): WeeklyPlan[] {
   const { scheduled, batchRows, policy, skeletonNew, skeletonStored, planStartMonday, raceDate, strength } = opts;
@@ -309,6 +317,9 @@ export function buildWeeklyDocs(opts: WeeklyDocsInput): WeeklyPlan[] {
     sessions.sort((a, b) => a.date.localeCompare(b.date) || a.session_index - b.session_index);
 
     // 阶段叙事：训练目标（rationale）+ 出口里程碑（L2 里程碑绑阶段出口周）。
+    const displayPhase = displayPhaseAtWeek(displayPhases, week);
+    const phaseGoal =
+      displayPhase?.id === "taper" || displayPhase?.id === "final_quality" ? displayPhase.focus : `${span.phase.training_goal}（${span.phase.rationale}）`;
     const milestone = policy.milestones.find((candidate) => phaseRefMatches(span.phase, candidate.phase));
     const milestoneNote = milestone != null ? `${milestone.signal}：${milestone.criterion}` : null;
 
@@ -329,13 +340,13 @@ export function buildWeeklyDocs(opts: WeeklyDocsInput): WeeklyPlan[] {
       sessions,
       nutrition: emptyNutrition(weekStart),
       notes_md: null,
-      coach_notes: `${span.phase.training_goal}（${span.phase.rationale}）；第 ${week} 周（${skeletonWeek.role}）；出口里程碑：${milestoneNote ?? "无"}${
+      coach_notes: `${phaseGoal}；第 ${week} 周（${WEEK_ROLE_LABEL[skeletonWeek.role]}）；出口里程碑：${milestoneNote ?? "无"}${
         strengthNoteSuffix != null ? `；${strengthNoteSuffix}` : ""
       }`,
       week_index: week,
       phase_name: span.name,
-      display_phase_id: displayPhaseAtWeek(displayPhases, week)?.id,
-      phase_goal: `${span.phase.training_goal}（${span.phase.rationale}）`,
+      display_phase_id: displayPhase?.id,
+      phase_goal: phaseGoal,
       ...(milestoneNote != null ? { milestone_note: milestoneNote } : {}),
       target_weekly_km_low: skeletonWeek.km,
       target_weekly_km_high: skeletonWeek.km,
