@@ -435,6 +435,20 @@ public struct CompletedPhaseSummary: Decodable, Hashable, Sendable {
     }
 }
 
+public struct MasterPlanDisplayPhase: Decodable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let startWeek: Int
+    public let endWeek: Int
+    public let focus: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, focus
+        case startWeek = "start_week"
+        case endWeek = "end_week"
+    }
+}
+
 public struct MasterPlanPhase: Decodable, Hashable, Sendable {
     public let id: String
     public let name: String
@@ -490,6 +504,7 @@ public struct MasterPlanWeek: Decodable, Hashable, Sendable {
     public let weekStart: String
     public let weekEnd: String?
     public let phaseId: String
+    public let displayPhaseId: String?
     public let targetWeeklyKmLow: Double?
     public let targetWeeklyKmHigh: Double?
     public let targetTrainingDoseLow: Double?
@@ -509,6 +524,7 @@ public struct MasterPlanWeek: Decodable, Hashable, Sendable {
         case weekStart = "week_start"
         case weekEnd = "week_end"
         case phaseId = "phase_id"
+        case displayPhaseId = "display_phase_id"
         case targetWeeklyKmLow = "target_weekly_km_low"
         case targetWeeklyKmHigh = "target_weekly_km_high"
         case targetTrainingDoseLow = "target_training_dose_low"
@@ -559,6 +575,7 @@ public struct SeasonPlanContent: Decodable, Hashable, Sendable {
     public let endDate: String
     public let totalWeeks: Int
     public let phases: [MasterPlanPhase]
+    public let displayPhases: [MasterPlanDisplayPhase]?
     public let milestones: [MasterPlanMilestone]
     public let weeks: [MasterPlanWeek]
     public let trainingPrinciples: [String]
@@ -572,6 +589,7 @@ public struct SeasonPlanContent: Decodable, Hashable, Sendable {
         case endDate = "end_date"
         case totalWeeks = "total_weeks"
         case phases, milestones, weeks
+        case displayPhases = "display_phases"
         case trainingPrinciples = "training_principles"
         case currentPhaseId = "current_phase_id"
         case currentWeekNumber = "current_week_number"

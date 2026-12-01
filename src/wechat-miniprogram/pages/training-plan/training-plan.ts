@@ -40,7 +40,7 @@ import type {
 import type { PlanAdjustment, PlanInjuryState } from '../../types/adjustment';
 import { userStore } from '../../store/index';
 import { currentRouteForRedirect, openLogin } from '../../utils/authGate';
-import { shanghaiWeekdayLabel, shanghaiToday, weekFolderName } from '../../utils/date';
+import { shanghaiWeekdayLabel, shanghaiToday, shanghaiShiftDays, weekFolderName } from '../../utils/date';
 import {
   checkinResultText,
   doctorResultText,
@@ -61,6 +61,22 @@ const PHASE_LABELS: Record<string, string> = {
   marathon: '马拉松专项',
   taper: '赛前减量',
   recovery: '赛后恢复',
+};
+const DISPLAY_PHASE_LEGACY: Record<string, string> = {
+  recovery: 'recovery',
+  foundation: 'base',
+  early_quality: 'build',
+  transition_quality: 'speed',
+  final_quality: 'marathon',
+  taper: 'taper',
+};
+const DISPLAY_PHASE_COLORS: Record<string, string> = {
+  recovery: PHASE_COLORS[5],
+  foundation: PHASE_COLORS[0],
+  early_quality: PHASE_COLORS[1],
+  transition_quality: PHASE_COLORS[2],
+  final_quality: PHASE_COLORS[3],
+  taper: PHASE_COLORS[4],
 };
 const ROLE_LABELS: Record<string, string> = {
   progress: '递进周',
@@ -354,13 +370,42 @@ function milestoneSignalLabel(signal: string): string {
   return signal;
 }
 
+function phasesForDisplay(plan: SeasonPlanContent): MasterPlanPhase[] {
+  if (!plan.display_phases?.length) return plan.phases;
+  return plan.display_phases.map((display) => {
+    const start = shanghaiShiftDays(plan.start_date, (display.start_week - 1) * 7);
+    const end = shanghaiShiftDays(plan.start_date, display.end_week * 7 - 1);
+    const candidates = plan.phases.filter((phase) => phase.start_date <= end && phase.end_date >= start);
+    const source = candidates.find((phase) => phase.name === DISPLAY_PHASE_LEGACY[display.id]) ?? candidates[0];
+    return {
+      ...source,
+      weekly_distance_km_low: source?.weekly_distance_km_low ?? 0,
+      weekly_distance_km_high: source?.weekly_distance_km_high ?? 0,
+      key_session_types: source?.key_session_types ?? [],
+      milestone_ids: source?.milestone_ids ?? [],
+      id: display.id,
+      name: display.name,
+      focus: display.focus,
+      start_date: start,
+      end_date: end,
+    };
+  });
+}
+
 /** 周行所属阶段下标：phase_id（旧 v2）→ phase_name（v3 canonical）→ 日期区间兜底，孤周挂最后。 */
 function phaseIndexOfWeek(
   plan: SeasonPlanContent,
   w: MasterPlanWeek,
+  phases: MasterPlanPhase[],
   phaseById: Map<string, number>,
   phaseByName: Map<string, number>,
 ): number {
+  if (plan.display_phases?.length) {
+    const byId = w.display_phase_id ? phaseById.get(w.display_phase_id) : undefined;
+    if (byId !== undefined) return byId;
+    const byWeek = plan.display_phases.findIndex((p) => p.start_week <= w.week_index && w.week_index <= p.end_week);
+    if (byWeek >= 0) return byWeek;
+  }
   if (w.phase_id) {
     const byId = phaseById.get(w.phase_id);
     if (byId !== undefined) return byId;
@@ -369,11 +414,11 @@ function phaseIndexOfWeek(
     const byName = phaseByName.get(w.phase_name);
     if (byName !== undefined) return byName;
   }
-  for (let i = 0; i < plan.phases.length; i += 1) {
-    const p = plan.phases[i];
+  for (let i = 0; i < phases.length; i += 1) {
+    const p = phases[i];
     if (w.week_start >= p.start_date && (!p.end_date || w.week_start <= p.end_date)) return i;
   }
-  return plan.phases.length - 1;
+  return phases.length - 1;
 }
 
 function skeletonWeekOf(plan: SeasonPlanContent, weekIndex: number) {
@@ -572,9 +617,13 @@ interface PlanVMs {
 }
 
 function buildVMs(plan: SeasonPlanContent, chartMetric: 'km' | 'lr', chosenPhase: number, selectedWeek: number): PlanVMs {
+  const phases = phasesForDisplay(plan);
+  const display = plan.display_phases?.length ? plan.display_phases : undefined;
+  const label = (phase: MasterPlanPhase) => display ? phase.name : phaseLabelOf(phase.name);
+  const color = (index: number) => (display && DISPLAY_PHASE_COLORS[phases[index]?.id]) || PHASE_COLORS[index % PHASE_COLORS.length];
   const phaseById = new Map<string, number>();
   const phaseByName = new Map<string, number>();
-  plan.phases.forEach((p, i) => {
+  phases.forEach((p, i) => {
     if (p.id) phaseById.set(p.id, i);
     if (p.name && !phaseByName.has(p.name)) phaseByName.set(p.name, i);
   });
@@ -602,38 +651,42 @@ function buildVMs(plan: SeasonPlanContent, chartMetric: 'km' | 'lr', chosenPhase
   const peak = knownValues.length > 0 ? Math.max(...knownValues) : null;
   const axis = Math.max(20, Math.ceil((peak ?? 0) / 20) * 20);
   const rhythmBars: RhythmBarVM[] = plan.weeks.map((w, i) => {
-    const phaseIdx = phaseIndexOfWeek(plan, w, phaseById, phaseByName);
+    const phaseIdx = phaseIndexOfWeek(plan, w, phases, phaseById, phaseByName);
     const value = values[i];
     return {
       key: `b${w.week_index}`,
       week: w.week_index,
       value: value == null ? '—' : Number(fmtNum(value)),
       heightPct: Math.round(((value ?? 0) / axis) * 1000) / 10,
-      color: PHASE_COLORS[phaseIdx % PHASE_COLORS.length],
+      color: color(phaseIdx),
       selected: w.week_index === selectedWeek,
       label: w.week_index === 1 || w.week_index % 4 === 0 || w.week_index === plan.total_weeks ? String(w.week_index) : '',
     };
   });
 
   // —— 阶段 tabs
-  const phaseTabs: PhaseTabVM[] = plan.phases.map((p, i) => {
-    const weekCount = plan.weeks.filter((w) => phaseIndexOfWeek(plan, w, phaseById, phaseByName) === i).length;
+  const phaseTabs: PhaseTabVM[] = phases.map((p, i) => {
+    const weekCount = display?.[i]
+      ? display[i].end_week - display[i].start_week + 1
+      : plan.weeks.filter((w) => phaseIndexOfWeek(plan, w, phases, phaseById, phaseByName) === i).length;
     return {
       key: `p${i}`,
       index: i,
-      label: phaseLabelOf(p.name),
+      label: label(p),
       weekCount,
-      color: PHASE_COLORS[i % PHASE_COLORS.length],
+      color: color(i),
     };
   });
 
   // —— 阶段面板（里程碑取 policy：策略阶段按周区间覆盖本展示阶段）
   const policyPhases = plan.policy?.phases ?? [];
-  const chosen = plan.phases[Math.min(chosenPhase, plan.phases.length - 1)];
+  const selectedPhaseIndex = Math.min(chosenPhase, phases.length - 1);
+  const chosen = phases[selectedPhaseIndex];
+  const displayPhase = display?.[selectedPhaseIndex];
   let stage: StageVM | null = null;
   if (chosen) {
-    const weeksInPhase = plan.weeks.filter((w) => phaseIndexOfWeek(plan, w, phaseById, phaseByName) === Math.min(chosenPhase, plan.phases.length - 1));
-    const firstWeek = weeksInPhase[0]?.week_index;
+    const weeksInPhase = plan.weeks.filter((w) => phaseIndexOfWeek(plan, w, phases, phaseById, phaseByName) === selectedPhaseIndex);
+    const firstWeek = displayPhase?.start_week ?? weeksInPhase[0]?.week_index;
     const policyPhase =
       policyPhases.find((pp) => firstWeek != null && pp.start_week <= firstWeek && firstWeek <= pp.end_week) || null;
     const milestones = policyPhase
@@ -643,9 +696,11 @@ function buildVMs(plan: SeasonPlanContent, chartMetric: 'km' | 'lr', chosenPhase
       : [];
     stage = {
       key: `stage${chosenPhase}`,
-      label: phaseLabelOf(chosen.name),
-      color: PHASE_COLORS[Math.min(chosenPhase, plan.phases.length - 1) % PHASE_COLORS.length],
-      weekRangeLabel: weeksInPhase.length
+      label: label(chosen),
+      color: color(selectedPhaseIndex),
+      weekRangeLabel: displayPhase
+        ? `第${displayPhase.start_week}–${displayPhase.end_week}周`
+        : weeksInPhase.length
         ? `第${weeksInPhase[0].week_index}–${weeksInPhase[weeksInPhase.length - 1].week_index}周`
         : chosen.phase_type || '',
       dateRangeLabel: `${shortDate(chosen.start_date)}—${shortDate(chosen.end_date)}`,
@@ -658,7 +713,7 @@ function buildVMs(plan: SeasonPlanContent, chartMetric: 'km' | 'lr', chosenPhase
         label: milestoneSignalLabel(m.signal),
         criterion: m.criterion,
       })),
-      milestoneScope: policyPhase?.canonical === 'final_quality' ? '马拉松专项与赛前减量的共同检查点' : '',
+      milestoneScope: policyPhase?.canonical === 'final_quality' ? '比赛专项与赛前减量的共同检查点' : '',
       strengthPerWeek: chosen.strength?.sessions_per_week != null ? `${chosen.strength.sessions_per_week} 次/周` : '',
       strengthFocus: chosen.strength?.focus || '',
       recoveryText: chosen.recovery?.sleep_target_hours ? `睡眠目标 ${chosen.recovery.sleep_target_hours} 小时` : chosen.recovery?.focus || '',
@@ -668,12 +723,12 @@ function buildVMs(plan: SeasonPlanContent, chartMetric: 'km' | 'lr', chosenPhase
   const principles = (plan.training_principles ?? []).map((t, i) => ({ key: `pr${i}`, text: t }));
 
   // —— 每周安排（按阶段分组；days 由懒加载填充）
-  const calendarGroups: ReviewGroupVM[] = plan.phases.map((p, i) => {
-    const weeks = plan.weeks.filter((w) => phaseIndexOfWeek(plan, w, phaseById, phaseByName) === i);
+  const calendarGroups: ReviewGroupVM[] = phases.map((p, i) => {
+    const weeks = plan.weeks.filter((w) => phaseIndexOfWeek(plan, w, phases, phaseById, phaseByName) === i);
     return {
       key: `g${i}`,
-      label: phaseLabelOf(p.name),
-      color: PHASE_COLORS[i % PHASE_COLORS.length],
+      label: label(p),
+      color: color(i),
       weekCount: weeks.length,
       weeks: weeks.map((w) => {
         const sk = skeletonByWeek.get(w.week_index);

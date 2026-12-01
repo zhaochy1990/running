@@ -153,6 +153,14 @@ export interface CompletedPhaseSummary {
   hr_zone_distribution: HrZoneShare[];
 }
 
+export interface MasterPlanDisplayPhase {
+  id: string;
+  name: string;
+  start_week: number;
+  end_week: number;
+  focus: string;
+}
+
 /** v2 plan 的阶段（MasterPlanPhase 镜像）。 */
 export interface MasterPlanPhase {
   id: string;
@@ -192,6 +200,7 @@ export interface MasterPlanWeek {
   week_end?: string | null;
   /** 旧 v2 快照用 phase_id；v3 快照（#859 起）用 canonical phase_name，二选一。 */
   phase_id?: string;
+  display_phase_id?: string;
   phase_name?: string;
   target_weekly_km_low: number | null;
   target_weekly_km_high: number | null;
@@ -249,6 +258,7 @@ export interface SeasonPlanContent {
   end_date: string;
   total_weeks: number;
   phases: MasterPlanPhase[];
+  display_phases?: MasterPlanDisplayPhase[];
   milestones: MasterPlanMilestone[];
   weeks: MasterPlanWeek[];
   /** 生成任务附带的周课表，用于启用前预览。 */

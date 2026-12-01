@@ -68,8 +68,9 @@ type PageUnderTest = {
     planTotalWeeks: number;
     rhythmBars: Array<{ value: number | string; heightPct: number }>;
     chartPeakLabel: string;
-    stage: { milestones: Array<{ criterion: string }> };
-    calendarGroups: Array<{ weeks: Array<{ key: string; days: Array<{ summary: string; distLabel: string }>; hasDoc: boolean }> }>;
+    phaseTabs: Array<{ label: string; weekCount: number }>;
+    stage: { label: string; focusBrief: string; milestones: Array<{ criterion: string }> };
+    calendarGroups: Array<{ label: string; weeks: Array<{ weekIndex: number; key: string; days: Array<{ summary: string; distLabel: string }>; hasDoc: boolean }> }>;
   };
   _previewPayload: { apply_token: string; content: typeof candidate } | null;
   setData(patch: object): void;
@@ -159,3 +160,24 @@ await settle();
 assert.deepEqual(reads, [dates.weekFolderName(firstWeek), dates.weekFolderName(raceWeek)]);
 assert.equal(week(2).days[0].summary, publishedRace, '启用后读取持久化周课表');
 console.log('training plan preview checks passed');
+
+view.setData({ isPreview: true, chosenPhase: 0 });
+view.applyPlan({
+  ...candidate,
+  goal: { ...candidate.goal, distance: 'HM' },
+  display_phases: [
+    { id: 'final_quality', name: '第四阶段·最终质量期', start_week: 1, end_week: 1, focus: '巩固半马专项能力' },
+    { id: 'taper', name: '赛前减量期', start_week: 2, end_week: 2, focus: '降低训练量' },
+  ],
+  weeks: [
+    { ...candidate.weeks[0], display_phase_id: 'final_quality' },
+    { ...candidate.weeks[1], display_phase_id: 'taper' },
+  ],
+});
+assert.equal(view.data.phaseTabs.map((phase) => phase.label).join(','), '第四阶段·最终质量期,赛前减量期');
+assert.equal(view.data.phaseTabs.map((phase) => phase.weekCount).join(','), '1,1');
+assert.equal(view.data.stage.focusBrief, '巩固半马专项能力');
+assert.equal(view.data.calendarGroups[0].weeks[0].weekIndex, 1);
+assert.equal(view.data.calendarGroups[1].weeks[0].weekIndex, 2);
+view.applyPlan(candidate);
+assert.equal(view.data.phaseTabs[0].label, '赛前减量');

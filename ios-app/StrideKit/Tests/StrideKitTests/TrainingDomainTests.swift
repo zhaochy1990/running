@@ -326,9 +326,9 @@ private func blocks(_ items: [(steps: [WorkoutStep], repeatCount: Int)]) -> [Wor
                         isCompleted: false, summary: nil)
     }
 
-    private func week(_ idx: Int, _ phaseId: String, actualKm: Double? = nil) -> MasterPlanWeek {
+    private func week(_ idx: Int, _ phaseId: String, actualKm: Double? = nil, displayPhaseId: String? = nil) -> MasterPlanWeek {
         MasterPlanWeek(weekIndex: idx, weekStart: "2026-10-\(String(format: "%02d", 5 + (idx - 1) * 7))",
-                       weekEnd: nil, phaseId: phaseId, targetWeeklyKmLow: 30, targetWeeklyKmHigh: 40,
+                       weekEnd: nil, phaseId: phaseId, displayPhaseId: displayPhaseId, targetWeeklyKmLow: 30, targetWeeklyKmHigh: 40,
                        targetTrainingDoseLow: nil, targetTrainingDoseHigh: nil,
                        keySessions: [], isRecoveryWeek: false, isTaperWeek: false,
                        plannedDistanceKm: 35, isCompleted: false, actualDistanceKm: actualKm,
@@ -336,17 +336,41 @@ private func blocks(_ items: [(steps: [WorkoutStep], repeatCount: Int)]) -> [Wor
     }
 
     private func plan(phases: [MasterPlanPhase], weeks: [MasterPlanWeek],
-                      currentWeek: Int? = nil, start: String = "2026-10-05",
+                      currentWeek: Int? = nil, displayPhases: [MasterPlanDisplayPhase]? = nil, start: String = "2026-10-05",
                       endDate: String = "2026-12-27", totalWeeks: Int = 12) -> SeasonPlanContent {
         SeasonPlanContent(
             goal: MasterPlanGoal(goalId: "g", raceName: "上海马拉松", distance: "FM",
                                  raceDate: "2026-12-27", targetTime: "3:59:59"),
             startDate: start, endDate: endDate, totalWeeks: totalWeeks,
-            phases: phases, milestones: [], weeks: weeks,
+            phases: phases, displayPhases: displayPhases, milestones: [], weeks: weeks,
             trainingPrinciples: ["循序渐进", "一致性优先"],
             currentPhaseId: phases.first?.id, currentWeekNumber: currentWeek,
             nextMilestone: nil
         )
+    }
+
+    @Test func trainingCycleUsesBackendDisplayPhasesAndRanges() {
+        let candidate = plan(
+            phases: [phase("legacy", name: "marathon", end: "2026-10-18")],
+            weeks: [week(1, "legacy", displayPhaseId: "final_quality"), week(2, "legacy", displayPhaseId: "taper")],
+            currentWeek: 2,
+            displayPhases: [
+                MasterPlanDisplayPhase(id: "final_quality", name: "第四阶段·最终质量期", startWeek: 1, endWeek: 1, focus: "比赛专项"),
+                MasterPlanDisplayPhase(id: "taper", name: "赛前减量期", startWeek: 2, endWeek: 2, focus: "降低训练量")
+            ],
+            endDate: "2026-10-18", totalWeeks: 2
+        )
+        let model = TrainingPlanBuilder.buildViewModels(plan: candidate, todayYmd: "2026-10-13")
+        #expect(model.spans.map(\.label) == ["第四阶段·最终质量期", "赛前减量期"])
+        #expect(model.spans.map(\.weeks) == [1, 1])
+        #expect(model.chartDetail.contains("赛前减量期"))
+        let stages = model.timeline.compactMap { item -> PlanPhaseVM? in
+            if case .phase(let value) = item { return value }
+            return nil
+        }
+        #expect(stages.map(\.id) == ["final_quality", "taper"])
+        #expect(stages.last?.state == .current)
+        #expect(stages.last?.focus == "降低训练量")
     }
 
     @Test func targetPaceDerivation() {

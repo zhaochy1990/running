@@ -326,6 +326,34 @@ describe("TrainingPlanPage", () => {
     expect(screen.queryByText("180.2-210.4 dose")).not.toBeInTheDocument();
   });
 
+  it("uses display phases for chart groups, week selection, and the phase detail", async () => {
+    vi.mocked(getCurrentMasterPlan).mockResolvedValue({
+      ...structuredCurrentPlan,
+      plan: {
+        ...seasonPlan,
+        current_week_number: 22,
+        display_phases: [
+          { id: "foundation", name: "第一阶段·基础期", start_week: 1, end_week: 11, focus: "建立有氧基础" },
+          { id: "final_quality", name: "第四阶段·最终质量期", start_week: 12, end_week: 21, focus: "巩固比赛专项能力" },
+          { id: "taper", name: "赛前减量期", start_week: 22, end_week: 23, focus: "降低训练量、消除疲劳" },
+        ],
+        weeks: seasonPlan.weeks.map((week) => ({
+          ...week,
+          display_phase_id: week.week_index < 12 ? "foundation" : week.week_index < 22 ? "final_quality" : "taper",
+        })),
+      },
+    });
+    renderPlanPage();
+
+    expect(await screen.findByRole("heading", { name: "赛前减量期" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /赛前减量期（当前） · 2周/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^W21 .*第四阶段·最终质量期/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^W22 .*赛前减量期/ })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /第四阶段·最终质量期 · 10周/ }));
+    expect(screen.getByRole("heading", { name: "第四阶段·最终质量期" })).toBeInTheDocument();
+    expect(screen.getByText("巩固比赛专项能力")).toBeInTheDocument();
+  });
+
   it("keeps mileage usable and disables load when structured load projection is unavailable", async () => {
     vi.mocked(getCurrentMasterPlan).mockResolvedValueOnce({
       ...structuredCurrentPlan,
