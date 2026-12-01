@@ -90,6 +90,7 @@ func (s *Service) Router(adminAuth gin.HandlerFunc, adminID func(*gin.Context) s
 	}
 	admin.POST("/scenarios", saveScenario)
 	admin.PUT("/scenarios/:id", saveScenario)
+	admin.DELETE("/scenarios/:id", s.handleDeleteScenario)
 	admin.POST("/request-preview", func(c *gin.Context) {
 		var req struct {
 			ArtifactType string          `json:"artifact_type"`
@@ -287,6 +288,14 @@ func decode(c *gin.Context, body any) bool {
 		return false
 	}
 	return true
+}
+
+func (s *Service) handleDeleteScenario(c *gin.Context) {
+	if err := s.store.DeletePlanEvalScenario(c.Request.Context(), c.Param("id")); err != nil {
+		writeError(c, s.mapStorageError(err))
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"id": c.Param("id"), "deleted": true})
 }
 
 func (s *Service) handleAgentVersions(c *gin.Context) {

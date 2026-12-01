@@ -55,6 +55,12 @@ func (e *PlanEvalLaunchConfigConflictError) Error() string {
 	return "storage: agent version already has a different launch configuration"
 }
 
+type PlanEvalScenarioInUseError struct{ TaskCount int64 }
+
+func (e *PlanEvalScenarioInUseError) Error() string {
+	return fmt.Sprintf("storage: plan-eval scenario is referenced by %d tasks", e.TaskCount)
+}
+
 // PlanEvalGenerateAck is the persisted acknowledgment body returned to the
 // worker (snake_case mirrors the TS worker's receipt contract).
 type PlanEvalGenerateAck struct {
@@ -141,6 +147,44 @@ func (s *Store) GetPlanEvalScenario(ctx context.Context, id string) (*PlanEvalSc
 		return nil, ErrPlanEvalNotFound
 	}
 	return &row, nil
+}
+
+func (s *Store) DeletePlanEvalScenario(ctx context.Context, id string) error {
+	if _, err := s.GetPlanEvalScenario(ctx, id); err != nil {
+		return err
+	}
+	referencing, err := countPlanEvalScenarioReferences(s.db.WithContext(ctx), id)
+	if err != nil {
+		return err
+	}
+	if referencing > 0 {
+		return &PlanEvalScenarioInUseError{TaskCount: referencing}
+	}
+	deleted := s.db.WithContext(ctx).Delete(&PlanEvalScenario{}, "id = ?", id)
+	if deleted.Error != nil {
+		return fmt.Errorf("storage: delete plan_eval_scenarios: %w", deleted.Error)
+	}
+	if deleted.RowsAffected != 1 {
+		return ErrPlanEvalNotFound
+	}
+	return nil
+}
+
+func countPlanEvalScenarioReferences(db *gorm.DB, scenarioID string) (int64, error) {
+	var referencing int64
+	result := db.Raw(`
+ SELECT COUNT(DISTINCT task_id) FROM (
+   SELECT id AS task_id FROM plan_eval_tasks
+   WHERE scenario_id = ? OR JSON_CONTAINS(JSON_EXTRACT(IF(JSON_VALID(scenarios_json), scenarios_json, '[]'), '$[*].id'), JSON_QUOTE(?))
+   UNION ALL
+   SELECT task_id FROM plan_eval_executions WHERE scenario_id = ?
+   UNION ALL
+   SELECT task_id FROM plan_eval_frozen_rules WHERE scenario_id = ?
+ ) AS scenario_references`, scenarioID, scenarioID, scenarioID, scenarioID).Scan(&referencing)
+	if result.Error != nil {
+		return 0, fmt.Errorf("storage: count plan-eval scenario references: %w", result.Error)
+	}
+	return referencing, nil
 }
 
 func (s *Store) GetPlanEvalRunnerSnapshot(ctx context.Context, id string) (*PlanEvalRunnerSnapshot, error) {
