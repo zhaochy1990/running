@@ -386,7 +386,8 @@ test("prizeConfigError：必有且仅有一个兜底档、兜底不设库存、�
 
 // ── 路由：admin CRUD ─────────────────────────────────────────────────
 
-test("admin 创建活动 → 201 默认停用；更新 → 200；时间窗倒挂 → 422", async () => {
+test("admin 创建活动 → 201 默认停用；更新 → 200；时间窗倒挂 → 422", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-11-30T00:00:00Z") });
   const { app } = lotteryApp();
   const created = await createActivity(app);
   assert.equal(created.status, 201);
@@ -493,7 +494,8 @@ test("admin 列表：新建活动出现在列表", async () => {
 
 // ── 路由：鉴权分层 ───────────────────────────────────────────────────
 
-test("鉴权分层：公开读免登录 200；admin 写无 token → 401、普通用户 → 403、admin → 2xx", async () => {
+test("鉴权分层：公开读免登录 200；admin 写无 token → 401、普通用户 → 403、admin → 2xx", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-11-30T00:00:00Z") });
   const adminApp = lotteryApp();
   const id = ((await (await createActivity(adminApp.app)).json()) as { id: number }).id;
   await adminApp.app.request(`/api/admin/lottery/activities/${id}/prizes`, {
