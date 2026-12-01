@@ -86,7 +86,7 @@ func TestGetCurrent_MasterPlanDisplayPhases(t *testing.T) {
 	}
 
 	plan["display_phases"] = []any{wantPhases[1]}
-	plan["training_principles"] = []string{"质量课隔日安排"}
+	plan["training_principles"] = wantPrinciples
 	if withoutStoredPhases := read(); !reflect.DeepEqual(withoutStoredPhases, historical) {
 		t.Fatal("inconsistent saved display phases did not fall back to the stored weekly skeleton")
 	}
@@ -116,5 +116,35 @@ func TestApplyMasterPlanRejectsIncompleteDisplayPhasePartition(t *testing.T) {
 	_, _, err := validateAppliedMasterPlan(content)
 	if err == nil || !strings.Contains(err.Error(), "display phases must cover all plan weeks") {
 		t.Fatalf("invalid display phase partition error: %v", err)
+	}
+}
+
+func TestApplyMasterPlanRejectsWrongDisplayPhaseReferences(t *testing.T) {
+	content := mustAppliedContent(t, uuid.NewString())
+	content["display_phases"] = []any{
+		map[string]any{"id": "final_quality", "name": "第四阶段·最终质量期", "start_week": 1, "end_week": 1, "focus": "比赛专项"},
+		map[string]any{"id": "taper", "name": "赛前减量期", "start_week": 2, "end_week": 2, "focus": "降低训练量"},
+	}
+	weeks := toMapSlice(content["weeks"])
+	weeks[0]["display_phase_id"] = "taper"
+	weeks[1]["display_phase_id"] = "taper"
+	_, _, err := validateAppliedMasterPlan(content)
+	if err == nil || !strings.Contains(err.Error(), "display phase does not match week") {
+		t.Fatalf("invalid display phase reference error: %v", err)
+	}
+	weeks[0]["display_phase_id"] = "final_quality"
+	if _, _, err := validateAppliedMasterPlan(content); err != nil {
+		t.Fatalf("valid display phase references: %v", err)
+	}
+}
+
+func TestDisplayPhasePartitionRejectsNonDanielsOrder(t *testing.T) {
+	phases := toMapSlice(mustJSONDoc(t, `{"phases": [
+		{"id":"final_quality","name":"第四阶段·最终质量期","start_week":1,"end_week":1,"focus":"专项"},
+		{"id":"foundation","name":"第一阶段·基础期","start_week":2,"end_week":2,"focus":"打基础"},
+		{"id":"taper","name":"赛前减量期","start_week":3,"end_week":3,"focus":"减量"}
+	]}`)["phases"])
+	if validDisplayPhasePartition(phases, 3) {
+		t.Fatal("accepted reversed Daniels stages")
 	}
 }

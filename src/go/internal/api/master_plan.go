@@ -669,8 +669,8 @@ func validateAppliedMasterPlan(content map[string]any) ([]byte, string, error) {
 	if err := validateStructuredPlanDoc(content, parsed); err != nil {
 		return nil, "", err
 	}
-	if raw, present := content["display_phases"]; present && parseDisplayPhases(raw, parsed.TotalWeeks) == nil {
-		return nil, "", errors.New("display phases must cover all plan weeks in order and end with the taper phase")
+	if err := validateDisplayPhaseReferences(content, parsed.TotalWeeks); err != nil {
+		return nil, "", err
 	}
 	if err := deepValidateStructuredContent(content); err != nil {
 		return nil, "", err

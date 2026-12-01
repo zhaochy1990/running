@@ -67,13 +67,16 @@ export function isTaperWeekRole(role: LoadRole): boolean {
 }
 
 export function isDisplayPhasePartition(phases: DisplayPhase[], totalWeeks: number): boolean {
-  return (
-    phases.at(-1)?.id === "taper" &&
-    phases.at(-1)?.end_week === totalWeeks &&
-    new Set(phases.map((phase) => phase.id)).size === phases.length &&
-    phases.every(
-      (phase, index) =>
-        phase.name === PHASE_DISPLAY_NAME[phase.id] && phase.start_week === (phases[index - 1]?.end_week ?? 0) + 1 && phase.end_week >= phase.start_week,
-    )
-  );
+  if (phases.at(-1)?.id !== "taper" || phases.at(-1)?.end_week !== totalWeeks) return false;
+  let previousOrder = -1;
+  let nextWeek = 1;
+  for (const phase of phases) {
+    const order = DisplayPhaseIdSchema.options.indexOf(phase.id);
+    if (order <= previousOrder || phase.name !== PHASE_DISPLAY_NAME[phase.id] || phase.start_week !== nextWeek || phase.end_week < nextWeek) {
+      return false;
+    }
+    previousOrder = order;
+    nextWeek = phase.end_week + 1;
+  }
+  return true;
 }

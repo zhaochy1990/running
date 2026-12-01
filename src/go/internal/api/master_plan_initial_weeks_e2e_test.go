@@ -49,6 +49,9 @@ func TestMasterPlanInitialWeeksMySQLE2E(t *testing.T) {
 		map[string]any{"id": "foundation", "name": "第一阶段·基础期", "start_week": 1, "end_week": 1, "focus": "建立有氧基础"},
 		map[string]any{"id": "taper", "name": "赛前减量期", "start_week": 2, "end_week": 2, "focus": "降低负荷，保留比赛配速刺激"},
 	}
+	planWeeks := toMapSlice(content["weeks"])
+	planWeeks[0]["display_phase_id"] = "foundation"
+	planWeeks[1]["display_phase_id"] = "taper"
 	doc := rollingWeeklyPlanDoc(weekName)
 	doc["week_index"] = 1
 	doc["display_phase_id"] = "foundation"

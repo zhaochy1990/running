@@ -241,3 +241,17 @@ test("a generated snapshot rejects a gap or an incorrect week reference in its d
   plan.weeks.at(-1)!.display_phase_id = "final_quality";
   assert.equal(MasterPlanSchema.safeParse(plan).success, false);
 });
+
+test("a generated snapshot rejects stages presented out of Daniels order", () => {
+  const plan = snapshot(halfMarathonPhases, 15, 2);
+  const phases = plan.display_phases;
+  assert.ok(phases);
+  const [, foundation, , , finalQuality] = phases;
+  assert.ok(foundation && finalQuality);
+  phases[1] = { ...foundation, id: finalQuality.id, name: finalQuality.name };
+  phases[4] = { ...finalQuality, id: foundation.id, name: foundation.name };
+  for (const week of plan.weeks) {
+    week.display_phase_id = displayPhaseAtWeek(phases, week.week_index)?.id;
+  }
+  assert.equal(MasterPlanSchema.safeParse(plan).success, false);
+});

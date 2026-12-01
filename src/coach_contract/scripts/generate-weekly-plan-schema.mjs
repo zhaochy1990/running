@@ -1,6 +1,6 @@
 import { writeFileSync } from "node:fs";
 import { z } from "zod/v4";
-import { DISPLAY_PHASE_FOCUS, isTaperWeekRole, PHASE_DISPLAY_NAME } from "../dist/master_plan/displayPhases.js";
+import { DISPLAY_PHASE_FOCUS, DisplayPhaseIdSchema, isTaperWeekRole, PHASE_DISPLAY_NAME } from "../dist/master_plan/displayPhases.js";
 import { LoadRoleSchema, MasterPlanV3Schema } from "../dist/master_plan/policy.js";
 import { MasterPlanSchema } from "../dist/master_plan/schemas.js";
 import { WeeklyPlanSchema } from "../dist/weekly_plan/schema.js";
@@ -29,13 +29,13 @@ for (const [$id, schema, file, opts] of outputs) {
   writeFileSync(new URL(`../../go/internal/api/${file}`, import.meta.url), `${JSON.stringify(document, null, 2)}\n`);
 }
 
-const displayPhaseKeys = Object.keys(PHASE_DISPLAY_NAME);
+const displayPhaseKeys = DisplayPhaseIdSchema.options;
 const displayPhaseKeyWidth = Math.max(...displayPhaseKeys.map((id) => id.length)) + 4;
-const displayPhaseLabels = displayPhaseKeys.map((id) => {
+const displayPhaseLabels = displayPhaseKeys.map((id, order) => {
   const key = `${JSON.stringify(id)}:`.padEnd(displayPhaseKeyWidth);
   const name = JSON.stringify(PHASE_DISPLAY_NAME[id]);
   const focus = DISPLAY_PHASE_FOCUS[id];
-  return `\t${key}{name: ${name}${focus ? `, focus: ${JSON.stringify(focus)}` : ""}},`;
+  return `\t${key}{name: ${name}, order: ${order}${focus ? `, focus: ${JSON.stringify(focus)}` : ""}},`;
 });
 const loadRoleKeyWidth = Math.max(...LoadRoleSchema.options.map((role) => role.length)) + 4;
 const displayTaperRoles = LoadRoleSchema.options.map((role) => `\t${`${JSON.stringify(role)}:`.padEnd(loadRoleKeyWidth)}${isTaperWeekRole(role)},`);
