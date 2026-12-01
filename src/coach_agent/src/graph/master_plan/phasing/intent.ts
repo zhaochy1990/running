@@ -17,14 +17,7 @@ export {
   PhaseDivisionIntentSchema,
 } from "@stride/contract";
 
-/** canonical → 显示名（daniels.md §1 表）。 */
-export const PHASE_DISPLAY_NAME: Record<PhaseCanonical, string> = {
-  recovery: "恢复期",
-  foundation: "第一阶段·基础期",
-  early_quality: "第二阶段·早期质量期",
-  transition_quality: "第三阶段·过渡质量期",
-  final_quality: "第四阶段·最终质量期",
-};
+export { PHASE_DISPLAY_NAME } from "@stride/contract";
 
 /** canonical → 块模式（daniels.md §3.4；I9 门按此校验）。 */
 export const EXPECTED_BLOCK_MODE: Record<PhaseCanonical, PhaseBlockMode> = {

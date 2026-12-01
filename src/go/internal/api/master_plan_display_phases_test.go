@@ -1,0 +1,85 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/zhaochy1990/stride/internal/storage"
+)
+
+func TestGetCurrent_MasterPlanDisplayPhases(t *testing.T) {
+	h := newMPHarness(t)
+	uid := uuid.NewString()
+	plan := mustJSONDoc(t, samplePlanJSON)
+	plan["goal"].(map[string]any)["distance"] = "HM"
+	plan["training_principles"] = []string{
+		"第四阶段·最终质量期（W1-W2）：半马专项与赛前减量",
+		"质量课隔日安排",
+	}
+	active := &storage.MasterPlan{
+		PlanID: uuid.NewString(), UserID: uid, GoalID: uuid.NewString(),
+		ContentVersion: storage.MasterPlanContentStructured,
+		Status:         storage.MasterPlanStatusActive, ActiveFlag: ptrInt8(1),
+		Revision: ptrInt64(1), CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}
+	h.store.current[uid] = active
+	h.store.weeklyRows = map[string][]storage.WeeklyPlan{
+		uid: {weeklyRow(active.PlanID, "2026-06-08", `{"week_index":2,"phase_name":"taper","target_weekly_km_low":42}`)},
+	}
+	read := func() map[string]any {
+		t.Helper()
+		body, err := json.Marshal(plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		active.Content = string(body)
+		w := h.do(http.MethodGet, "/api/users/"+uid+"/master-plan/current", internalHdr())
+		if w.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+		}
+		return mustJSONDoc(t, w.Body.String())["plan"].(map[string]any)
+	}
+	legacy := read()
+	if _, ok := legacy["display_phases"]; ok || !reflect.DeepEqual(legacy["training_principles"], []any{
+		"第四阶段·最终质量期（W1-W2）：半马专项与赛前减量", "质量课隔日安排",
+	}) {
+		t.Fatalf("legacy plan changed: %+v", legacy)
+	}
+
+	plan["policy"] = mustJSONDoc(t, `{
+		"taper_weeks": 2,
+		"phases": [{"canonical":"final_quality","name":"第四阶段·最终质量期","start_week":1,"end_week":2,"training_goal":"半马专项与赛前减量"}]
+	}`)
+	plan["skeleton"] = mustJSONDoc(t, `{
+		"weeks": [{"week":1,"canonical":"final_quality","role":"progress"},{"week":2,"canonical":"final_quality","role":"race"}]
+	}`)
+	historical := read()
+	wantPhases := []any{
+		map[string]any{"id": "final_quality", "name": "第四阶段·最终质量期", "start_week": float64(1), "end_week": float64(1), "focus": "巩固比赛专项能力，练习目标比赛配速"},
+		map[string]any{"id": "taper", "name": "赛前减量期", "start_week": float64(2), "end_week": float64(2), "focus": "降低训练量、消除疲劳，保留适量的比赛配速刺激"},
+	}
+	wantPrinciples := []any{"第四阶段·最终质量期（W1）：巩固比赛专项能力，练习目标比赛配速", "赛前减量期（W2）：降低训练量、消除疲劳，保留适量的比赛配速刺激", "质量课隔日安排"}
+	if !reflect.DeepEqual(historical["display_phases"], wantPhases) || !reflect.DeepEqual(historical["training_principles"], wantPrinciples) {
+		t.Fatalf("display phases=%+v principles=%+v", historical["display_phases"], historical["training_principles"])
+	}
+	if !reflect.DeepEqual(historical["phases"], legacy["phases"]) {
+		t.Fatalf("legacy phases were modified: %+v", historical["phases"])
+	}
+	weeks := toMapSlice(historical["weeks"])
+	if weeks[0]["display_phase_id"] != "final_quality" || weeks[1]["display_phase_id"] != "taper" ||
+		weeks[1]["phase_name"] != "taper" || asInt(weeks[1]["target_weekly_km_low"]) != 42 {
+		t.Fatalf("week display or compatibility fields: %+v", weeks)
+	}
+
+	plan["display_phases"] = wantPhases
+	plan["training_principles"] = wantPrinciples
+	current := read()
+	if !reflect.DeepEqual(current, historical) {
+		t.Fatal("stored display phases differ from the historical read projection")
+	}
+}

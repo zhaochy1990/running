@@ -18,6 +18,9 @@
  */
 import {
   addDays,
+  buildDisplayPhases,
+  displayPhaseAtWeek,
+  displayPhaseWeekRange,
   estimatedTotalDistanceM,
   type LoadPlan,
   type MasterPlan,
@@ -144,7 +147,7 @@ export function buildV2Snapshot(input: SnapshotInput): MasterPlan {
 
   // 阶段区间：final_quality 按 taper_weeks 劈成 marathon + taper 两段（劈分逻辑
   // 单源在 phaseSpansOf，rolling 周课文档复用同一份）。
-  const sorted = [...policy.phases].sort((a, b) => a.start_week - b.start_week);
+  const displayPhases = buildDisplayPhases(policy, skeleton);
   const spans = phaseSpansOf(policy);
   const phaseNameOfWeek = new Map<number, MasterPlan["weeks"][number]["phase_name"]>();
   for (const span of spans) for (let week = span.start; week <= span.end; week += 1) phaseNameOfWeek.set(week, span.name);
@@ -199,6 +202,7 @@ export function buildV2Snapshot(input: SnapshotInput): MasterPlan {
       week_index: week.week,
       week_start: weekStart(planStartMonday, week.week),
       phase_name: phaseNameOfWeek.get(week.week) ?? V2_PHASE_NAME[week.canonical],
+      display_phase_id: displayPhaseAtWeek(displayPhases, week.week)?.id,
       target_weekly_km_low: week.km,
       target_weekly_km_high: week.km,
       key_sessions: keySessions,
@@ -223,9 +227,10 @@ export function buildV2Snapshot(input: SnapshotInput): MasterPlan {
     end_date: weekEnd(planStartMonday, totalWeeks),
     total_weeks: totalWeeks,
     phases,
+    display_phases: displayPhases,
     weeks,
     training_principles: [
-      ...sorted.map((phase) => `${phase.name}（W${phase.start_week}-W${phase.end_week}）：${phase.training_goal}`),
+      ...displayPhases.map((phase) => `${phase.name}（${displayPhaseWeekRange(phase)}）：${phase.focus}`),
       "质量课隔日安排，长跑前一日轻量或休息",
       "补给与营养按比赛日方案演练（碳水、电解质、胶）",
     ],

@@ -1,5 +1,6 @@
 import { z } from "zod/v4";
 import { addDays, mondayOnOrBefore, weekFolder } from "../date.js";
+import { DisplayPhaseIdSchema } from "../master_plan/displayPhases.js";
 import { KeySessionSchema } from "../master_plan/schemas.js";
 import { normalizeRunWorkout, RunWorkoutLenientSchema, RunWorkoutSchema, StrengthWorkoutSchema } from "../workout/schema.js";
 
@@ -104,6 +105,7 @@ const RollingExtensionFields = {
   week_index: z.number().int().positive().optional(),
   /** v2 阶段名（final_quality 按 taper_weeks 劈 marathon/taper）。 */
   phase_name: z.string().min(1).optional(),
+  display_phase_id: DisplayPhaseIdSchema.optional(),
   /** 阶段 training_goal+rationale。 */
   phase_goal: z.string().min(1).optional(),
   /** 该阶段出口里程碑一句话。 */

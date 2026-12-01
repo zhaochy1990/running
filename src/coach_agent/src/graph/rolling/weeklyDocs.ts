@@ -1,5 +1,7 @@
 import {
   addDays,
+  buildDisplayPhases,
+  displayPhaseAtWeek,
   estimatedTotalDistanceM,
   type LoadPlan,
   type PhaseDivisionIntent,
@@ -227,6 +229,7 @@ export function mergeAdjustedWeekDocs(newDocs: WeeklyPlan[], existingDocs: Weekl
 export function buildWeeklyDocs(opts: WeeklyDocsInput): WeeklyPlan[] {
   const { scheduled, batchRows, policy, skeletonNew, skeletonStored, planStartMonday, raceDate, strength } = opts;
   const spans = phaseSpansOf(policy);
+  const displayPhases = buildDisplayPhases(policy, skeletonStored);
   const sessionsOfWeek = new Map(scheduled.weeks.map((week) => [week.week, week.sessions]));
   const easyPace = easyPaceOf(scheduled);
   // #222：批级邻界上下文一次算好（跨周的质量课/长跑前日检查共用；构建廉价，
@@ -331,6 +334,7 @@ export function buildWeeklyDocs(opts: WeeklyDocsInput): WeeklyPlan[] {
       }`,
       week_index: week,
       phase_name: span.name,
+      display_phase_id: displayPhaseAtWeek(displayPhases, week)?.id,
       phase_goal: `${span.phase.training_goal}（${span.phase.rationale}）`,
       ...(milestoneNote != null ? { milestone_note: milestoneNote } : {}),
       target_weekly_km_low: skeletonWeek.km,

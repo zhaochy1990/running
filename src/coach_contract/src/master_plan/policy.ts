@@ -12,6 +12,7 @@
 import { z } from "zod/v4";
 import { WeeklyPlanSchema } from "../weekly_plan/schema.js";
 import { WEEKDAY_VALUES } from "./card.js";
+import { PHASE_CANONICAL } from "./displayPhases.js";
 import { DaySchema, MasterPlanSchema } from "./schemas.js";
 
 // ── policy：L2 阶段划分意图（daniels.md §1/§2.2）──────────────────────────────
@@ -20,7 +21,7 @@ import { DaySchema, MasterPlanSchema } from "./schemas.js";
 // 正式化补充；taper 不是阶段，是 final_quality 的必填属性 taper_weeks（结构
 // 参数归意图层，削减深度归载荷层）。旧枚举 base/speed/build/marathon 弃用。
 
-export const PHASE_CANONICAL = z.enum(["recovery", "foundation", "early_quality", "transition_quality", "final_quality"]);
+export { PHASE_CANONICAL } from "./displayPhases.js";
 export type PhaseCanonical = z.infer<typeof PHASE_CANONICAL>;
 
 /** 阶段能力重点（顺序与 canonical 对齐丹尼尔斯 Phase 1-4 职能）。 */
