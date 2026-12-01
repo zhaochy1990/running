@@ -34,7 +34,10 @@ import {
   storedWeeklyDocOf,
 } from "@stride/coach-agent";
 import { type InjuryStateRow, rollingMasterIdOf, snapshotLastGeneratedWeek, type WeeklyPlanWeekRow, weeklyMaxWeek } from "@stride/coach-agent-worker";
+import { getLogger } from "@stride/common";
 import { addDays, mondayOnOrBefore, shanghaiDay, type WeeklyPlan } from "@stride/contract";
+
+const logger = getLogger("coachApi:rollingScan");
 
 /** 枚举面：active v3 master 计划行（content 含 policy 段，只读）。 */
 export interface ScanPlanRef {
@@ -283,6 +286,7 @@ export interface RollingScanSummary {
   adjust_enqueued: number;
   /** #858 PR-D：维持课 job 投递数。 */
   maintenance_enqueued: number;
+  enqueue_failed: number;
   skipped: Array<{ user_id: string; reason: string }>;
   users: RollingScanSummaryUser[];
 }
@@ -308,10 +312,19 @@ export function createRollingScanRunner(deps: {
       const asOf = options.asOf ?? new Date().toISOString();
       const asOfDay = shanghaiDay(asOf);
       const eventWeek = addDays(mondayOnOrBefore(asOfDay), -7);
-      const summary: RollingScanSummary = { scanned: 0, rolling_enqueued: 0, adjust_enqueued: 0, maintenance_enqueued: 0, skipped: [], users: [] };
+      const summary: RollingScanSummary = {
+        scanned: 0,
+        rolling_enqueued: 0,
+        adjust_enqueued: 0,
+        maintenance_enqueued: 0,
+        enqueue_failed: 0,
+        skipped: [],
+        users: [],
+      };
       const plans = await deps.store.listActiveMasterPlans();
       for (const plan of plans) {
         summary.scanned += 1;
+        let enqueueing: ScanAction["jobType"] | undefined;
         try {
           const masterId = rollingMasterIdOf(plan.content, plan.planId);
           const weeklyRows = await deps.weeklyPlans.listWeeklyPlanWeeks(plan.userId, masterId);
@@ -331,12 +344,14 @@ export function createRollingScanRunner(deps: {
           const enqueued: string[] = [];
           if (dispatch) {
             for (const action of decision.actions) {
+              enqueueing = action.jobType;
               await deps.enqueue({
                 userId: plan.userId,
                 jobType: action.jobType,
                 inputJson: JSON.stringify(action.input),
                 idempotencyKey: action.idempotencyKey,
               });
+              enqueueing = undefined;
               enqueued.push(action.idempotencyKey);
               if (action.kind === "rolling") summary.rolling_enqueued += 1;
               else if (action.kind === "adjust") summary.adjust_enqueued += 1;
@@ -367,9 +382,12 @@ export function createRollingScanRunner(deps: {
             enqueued,
           });
         } catch (error) {
+          if (enqueueing !== undefined) summary.enqueue_failed += 1;
+          const reason = error instanceof Error ? error.message : String(error);
+          logger.warn({ userId: plan.userId, planId: plan.planId, jobType: enqueueing, reason }, "rolling scan user failed");
           summary.skipped.push({
             user_id: plan.userId,
-            reason: error instanceof Error ? error.message : String(error),
+            reason,
           });
         }
       }

@@ -385,8 +385,23 @@ test("编排：单用户失败跳过不中断（坏 content 记入 skipped，后
   assert.equal(summary.scanned, 2);
   assert.equal(summary.skipped.length, 1);
   assert.equal(summary.skipped[0]?.user_id, "user-bad");
+  assert.equal(summary.enqueue_failed, 0);
   // 好用户照常投递
   assert.equal(summary.rolling_enqueued + summary.adjust_enqueued, 2);
+});
+
+test("编排：区分投递失败，继续处理其他用户", async () => {
+  const runner = createRollingScanRunner({
+    store: fakeStore([{ ...scanPlan(), userId: "user-broker-failed" }, scanPlan()], [], createTestWeeklyPlanDoc(5)),
+    weeklyPlans: fakeWeeklyChannel(),
+    enqueue: async ({ userId }) => {
+      if (userId === "user-broker-failed") throw new Error("broker unavailable");
+    },
+  });
+  const summary = await runner.runRollingScan({ asOf: AS_OF });
+  assert.equal(summary.enqueue_failed, 1);
+  assert.equal(summary.skipped[0]?.user_id, "user-broker-failed");
+  assert.equal(summary.rolling_enqueued, 1);
 });
 
 test("编排：dispatch=false dry-run 只判定不投", async () => {
