@@ -327,12 +327,12 @@ private func blocks(_ items: [(steps: [WorkoutStep], repeatCount: Int)]) -> [Wor
     }
 
     private func week(_ idx: Int, _ phaseId: String, actualKm: Double? = nil, displayPhaseId: String? = nil, legacyTaper: Bool = false,
-                      keySessions: [MasterPlanKeySession] = []) -> MasterPlanWeek {
+                      keySessions: [MasterPlanKeySession] = [], plannedKm: (Double, Double) = (30, 40)) -> MasterPlanWeek {
         MasterPlanWeek(weekIndex: idx, weekStart: "2026-10-\(String(format: "%02d", 5 + (idx - 1) * 7))",
-                       weekEnd: nil, phaseId: phaseId, displayPhaseId: displayPhaseId, targetWeeklyKmLow: 30, targetWeeklyKmHigh: 40,
+                       weekEnd: nil, phaseId: phaseId, displayPhaseId: displayPhaseId, targetWeeklyKmLow: plannedKm.0, targetWeeklyKmHigh: plannedKm.1,
                        targetTrainingDoseLow: nil, targetTrainingDoseHigh: nil,
                        keySessions: keySessions, isRecoveryWeek: false, isTaperWeek: legacyTaper,
-                       plannedDistanceKm: 35, isCompleted: false, actualDistanceKm: actualKm,
+                       plannedDistanceKm: (plannedKm.0 + plannedKm.1) / 2, isCompleted: false, actualDistanceKm: actualKm,
                        actualAvgPaceFmt: nil, actualAvgHr: nil, actualTrainingDose: nil)
     }
 
@@ -384,6 +384,21 @@ private func blocks(_ items: [(steps: [WorkoutStep], repeatCount: Int)]) -> [Wor
             return nil
         }
         #expect(rows.first?.tag == "")
+    }
+
+    @Test func displayPhaseWithoutTargetsDoesNotShowZeroLoad() {
+        let phases = [phase("legacy", name: "marathon", end: "2026-10-18")]
+        let display = [
+            MasterPlanDisplayPhase(id: "final_quality", name: "第四阶段·最终质量期", startWeek: 1, endWeek: 1, focus: "比赛专项"),
+            MasterPlanDisplayPhase(id: "taper", name: "赛前减量期", startWeek: 2, endWeek: 2, focus: "降低训练量")
+        ]
+        let sparse = plan(phases: phases, weeks: [], displayPhases: display, endDate: "2026-10-18", totalWeeks: 2)
+        let zero = plan(phases: phases, weeks: [week(2, "legacy", plannedKm: (0, 0))], displayPhases: display, endDate: "2026-10-18", totalWeeks: 2)
+        func loadDetail(_ plan: SeasonPlanContent) -> String {
+            TrainingPlanBuilder.buildChartDetail(plan: plan, spans: TrainingPlanBuilder.phaseWeekSpans(plan), weekNow: 2, weekIndex: 2, metric: true)
+        }
+        #expect(!loadDetail(sparse).contains("计划负荷"))
+        #expect(loadDetail(zero).contains("计划负荷 0-0 dose"))
     }
 
     @Test func targetPaceDerivation() {
@@ -458,8 +473,8 @@ private func blocks(_ items: [(steps: [WorkoutStep], repeatCount: Int)]) -> [Wor
         let p = plan(phases: [phase("p1", name: "基础期", low: 30, high: 40)], weeks: [week(1, "p1")])
         let range = TrainingPlanBuilder.plannedDoseRange(week: p.weeks[0], phase: p.phases[0])
         // 周行无显式 dose → 30×6.6 / 40×7.6 兜底。
-        #expect(range.low == 198)
-        #expect(range.high == 304)
+        #expect(range?.low == 198)
+        #expect(range?.high == 304)
     }
 }
 

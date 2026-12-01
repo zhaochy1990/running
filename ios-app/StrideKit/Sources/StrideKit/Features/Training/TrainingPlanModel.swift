@@ -257,8 +257,8 @@ public enum TrainingPlanBuilder {
             let keySessionTypes = weeks.flatMap { $0.keySessions ?? [] }.map(\.type)
             return MasterPlanPhase(
                 id: display.id, name: display.name, startDate: startDate, endDate: endDate, focus: display.focus,
-                weeklyDistanceKmLow: source?.weeklyDistanceKmLow ?? targets.min() ?? 0,
-                weeklyDistanceKmHigh: source?.weeklyDistanceKmHigh ?? targets.max() ?? 0,
+                weeklyDistanceKmLow: source?.weeklyDistanceKmLow ?? targets.min() ?? .nan,
+                weeklyDistanceKmHigh: source?.weeklyDistanceKmHigh ?? targets.max() ?? .nan,
                 keySessionTypes: source?.keySessionTypes ?? Array(Set(keySessionTypes)).sorted(), phaseType: display.id, rhythm: source?.rhythm,
                 keyWorkouts: source?.keyWorkouts, monitoringTriggers: source?.monitoringTriggers, coachNote: source?.coachNote,
                 isCompleted: source?.isCompleted, summary: source?.summary
@@ -311,13 +311,20 @@ public enum TrainingPlanBuilder {
         return max(1, min(total > 0 ? total : raw, raw))
     }
 
-    static func plannedDoseRange(week: MasterPlanWeek?, phase: MasterPlanPhase) -> (low: Double, high: Double) {
-        let lowKm = week?.targetWeeklyKmLow ?? phase.weeklyDistanceKmLow
-        let highKm = week?.targetWeeklyKmHigh ?? phase.weeklyDistanceKmHigh
-        return (
-            week?.targetTrainingDoseLow ?? (lowKm * dosePerKmPlannedLow).rounded(),
-            week?.targetTrainingDoseHigh ?? (highKm * dosePerKmPlannedHigh).rounded()
-        )
+    private static func plannedKmRange(week: MasterPlanWeek?, phase: MasterPlanPhase) -> (low: Double, high: Double)? {
+        let low = week?.targetWeeklyKmLow ?? phase.weeklyDistanceKmLow
+        let high = week?.targetWeeklyKmHigh ?? phase.weeklyDistanceKmHigh
+        guard low.isFinite, high.isFinite else { return nil }
+        return (low, high)
+    }
+
+    static func plannedDoseRange(week: MasterPlanWeek?, phase: MasterPlanPhase) -> (low: Double, high: Double)? {
+        let km = plannedKmRange(week: week, phase: phase)
+        guard let low = week?.targetTrainingDoseLow ?? km.map({ ($0.low * dosePerKmPlannedLow).rounded() }),
+              let high = week?.targetTrainingDoseHigh ?? km.map({ ($0.high * dosePerKmPlannedHigh).rounded() }) else {
+            return nil
+        }
+        return (low, high)
     }
 
     static func actualDose(week: MasterPlanWeek?) -> Double? {
@@ -326,12 +333,12 @@ public enum TrainingPlanBuilder {
         return week.actualDistanceKm.map { $0 * dosePerKmActual }
     }
 
-    static func plannedKmText(week: MasterPlanWeek?, phase: MasterPlanPhase, usesDisplayPhases: Bool = false) -> String {
+    static func plannedKmText(week: MasterPlanWeek?, phase: MasterPlanPhase) -> String {
         if let low = week?.targetWeeklyKmLow, let high = week?.targetWeeklyKmHigh {
             return "\(fmtKm(low))-\(fmtKm(high)) km"
         }
-        if usesDisplayPhases && phase.weeklyDistanceKmLow == 0 && phase.weeklyDistanceKmHigh == 0 { return "—" }
-        return "\(fmtKm(phase.weeklyDistanceKmLow))-\(fmtKm(phase.weeklyDistanceKmHigh)) km"
+        guard let km = plannedKmRange(week: nil, phase: phase) else { return "—" }
+        return "\(fmtKm(km.low))-\(fmtKm(km.high)) km"
     }
 
     static func weekStartDate(_ plan: SeasonPlanContent, weekIndex: Int) -> String? {
@@ -363,9 +370,9 @@ public enum TrainingPlanBuilder {
         for w in 1...max(weekTotal, 1) {
             let week = weeksByIndex[w]
             let phase = phaseOf(week: w)
-            let high = week?.targetWeeklyKmHigh ?? phase.weeklyDistanceKmHigh
+            let high = plannedKmRange(week: week, phase: phase)?.high ?? 0
             maxKm = max(maxKm, high, week?.actualDistanceKm ?? 0)
-            maxDose = max(maxDose, plannedDoseRange(week: week, phase: phase).high, actualDose(week: week) ?? 0)
+            maxDose = max(maxDose, plannedDoseRange(week: week, phase: phase)?.high ?? 0, actualDose(week: week) ?? 0)
         }
         if maxKm <= 0 { maxKm = 1 }
         if maxDose <= 0 { maxDose = 1 }
@@ -376,17 +383,17 @@ public enum TrainingPlanBuilder {
             let phase = phaseOf(week: w)
             let kind = PhaseMeta.kind(of: phase, index: phases.firstIndex(where: { $0.id == phase.id }) ?? 0)
             let state: PlanBarState = w < weekNow ? .done : (w == weekNow ? .current : .future)
-            let plannedLow = week?.targetWeeklyKmLow ?? phase.weeklyDistanceKmLow
-            let plannedHigh = week?.targetWeeklyKmHigh ?? phase.weeklyDistanceKmHigh
-            let plannedMid = week?.plannedDistanceKm ?? (plannedLow + plannedHigh) / 2
+            let plannedKm = plannedKmRange(week: week, phase: phase)
+            let plannedMid = week?.plannedDistanceKm ?? plannedKm.map { ($0.low + $0.high) / 2 } ?? 0
 
             var fill = 0.0
             var band = 0.0
             var tick = 0.0
             if metric {
                 // dose 口径
-                let range = plannedDoseRange(week: week, phase: phase)
-                band = max(range.high, range.low) / maxDose
+                if let range = plannedDoseRange(week: week, phase: phase) {
+                    band = max(range.high, range.low) / maxDose
+                }
                 if let ad = actualDose(week: week) {
                     fill = ad / maxDose
                 }
@@ -448,13 +455,14 @@ public enum TrainingPlanBuilder {
         let state: PlanBarState = weekIndex < weekNow ? .done : (weekIndex == weekNow ? .current : .future)
         let actualKm = week?.actualDistanceKm
         if metric {
-            let range = plannedDoseRange(week: week, phase: phase)
-            parts.append("计划负荷 \(fmtKm(range.low))-\(fmtKm(range.high)) dose")
+            if let range = plannedDoseRange(week: week, phase: phase) {
+                parts.append("计划负荷 \(fmtKm(range.low))-\(fmtKm(range.high)) dose")
+            }
             if let ad = actualDose(week: week), ad > 0 {
                 parts.append("实际负荷 \(fmtKm(ad)) dose\(state == .current ? "（截至目前）" : "")")
             }
         } else {
-            parts.append("计划 \(plannedKmText(week: week, phase: phase, usesDisplayPhases: usesDisplayPhases))")
+            parts.append("计划 \(plannedKmText(week: week, phase: phase))")
             if let actualKm {
                 parts.append("实际 \(fmtKm(actualKm)) km\(state == .current ? "（截至目前）" : "")")
                 var sub: [String] = []
@@ -568,7 +576,7 @@ public enum TrainingPlanBuilder {
                 weeksLabel: String(format: "W%02d-W%02d", span.from, span.to),
                 weekCount: span.to - span.from + 1,
                 dateRange: phaseDateRange,
-                kmRange: usesDisplayPhases && p.weeklyDistanceKmLow == 0 && p.weeklyDistanceKmHigh == 0 ? "" : "\(fmtKm(p.weeklyDistanceKmLow))-\(fmtKm(p.weeklyDistanceKmHigh)) km/w",
+                kmRange: plannedKmRange(week: nil, phase: p).map { "\(fmtKm($0.low))-\(fmtKm($0.high)) km/w" } ?? "",
                 focus: p.focus,
                 rhythm: p.rhythm ?? "",
                 keyWorkouts: p.keyWorkouts ?? "",
@@ -606,7 +614,7 @@ public enum TrainingPlanBuilder {
                     weekIndex: w,
                     phaseId: pvm.id,
                     dateRange: dateRange,
-                    planKm: plannedKmText(week: week, phase: phases[idx], usesDisplayPhases: usesDisplayPhases),
+                    planKm: plannedKmText(week: week, phase: phases[idx]),
                     actualKm: week?.actualDistanceKm != nil ? "\(fmtKm(week!.actualDistanceKm!)) km" : "",
                     actualSub: sub.isEmpty ? "" : sub.joined(separator: " · "),
                     tag: tag,
