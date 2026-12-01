@@ -999,7 +999,7 @@ func buildCurrentResponse(plan *storage.MasterPlan, weeklyRows []storage.WeeklyP
 	rawWeeks = mergeWeeklyPlanWeeks(parsed, rawWeeks, weeklyRows)
 
 	weeks, windows, weekFinished := buildWeekRows(parsed, rawWeeks, today)
-	applyDisplayPhases(doc, parsed, weeks)
+	applyDisplayPhases(doc, parsed.TotalWeeks, weeks)
 	doc["current_phase_id"] = currentPhaseID(parsed.Phases, today)
 	doc["current_week_number"] = currentWeekNumber(parsed, rawWeeks, today)
 	doc["next_milestone"] = nextMilestone(parsed.Milestones, today)

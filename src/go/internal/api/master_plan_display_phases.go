@@ -12,11 +12,11 @@ type displayPhaseLabel struct {
 	focus string
 }
 
-func applyDisplayPhases(doc map[string]any, plan mpContent, weeks []map[string]any) {
-	phases := parseDisplayPhases(doc["display_phases"], plan.TotalWeeks)
+func applyDisplayPhases(doc map[string]any, totalWeeks int, weeks []map[string]any) {
+	phases := parseDisplayPhases(doc["display_phases"], totalWeeks)
 	if len(phases) == 0 {
 		var principles []string
-		phases, principles = historicalDisplayPhases(doc, plan.TotalWeeks)
+		phases, principles = historicalDisplayPhases(doc, totalWeeks)
 		if len(phases) == 0 {
 			delete(doc, "display_phases")
 			return
@@ -25,7 +25,7 @@ func applyDisplayPhases(doc map[string]any, plan mpContent, weeks []map[string]a
 		doc["training_principles"] = principles
 	}
 	for _, week := range weeks {
-		index := derivedWeekIndex(plan.StartDate, asString(week["week_start"]))
+		index := asInt(week["week_index"])
 		if id := displayPhaseIDForWeek(phases, index); id != "" {
 			week["display_phase_id"] = id
 		}

@@ -85,6 +85,17 @@ func TestGetCurrent_MasterPlanDisplayPhases(t *testing.T) {
 		t.Fatal("stored display phases differ from the historical read projection")
 	}
 
+	originalWeeklyRows := h.store.weeklyRows[uid]
+	h.store.weeklyRows[uid] = []storage.WeeklyPlan{
+		weeklyRow(active.PlanID, "2026-06-01", `{"week_index":2}`),
+		weeklyRow(active.PlanID, "2026-06-08", `{"week_index":1}`),
+	}
+	reindexed := toMapSlice(read()["weeks"])
+	if len(reindexed) != 2 || reindexed[0]["display_phase_id"] != "final_quality" || reindexed[1]["display_phase_id"] != "taper" {
+		t.Fatalf("week references diverged from the returned week indexes: %+v", reindexed)
+	}
+	h.store.weeklyRows[uid] = originalWeeklyRows
+
 	plan["display_phases"] = []any{wantPhases[1]}
 	plan["training_principles"] = wantPrinciples
 	if withoutStoredPhases := read(); !reflect.DeepEqual(withoutStoredPhases, historical) {
