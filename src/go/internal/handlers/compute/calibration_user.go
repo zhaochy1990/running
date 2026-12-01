@@ -104,7 +104,7 @@ func evolvedPriorFromSnapshot(row *storage.RunningCalibrationSnapshot, asOf time
 // earlier day, and runs the evolved v4 joint fit. Repeatable inputs give a
 // deterministic result (same event set, same output).
 func runUserEvolvedEstimate(ctx context.Context, store UserEvolvedPreviewStore, user string, asOf time.Time) (calibration.OfflineResult, *storage.RunningCalibrationSnapshot, error) {
-	history, health, metadata, err := calibrationsource.LoadCandidate(ctx, store, user, "", asOf, calibrationLookbackDays)
+	history, health, metadata, err := calibrationsource.LoadCandidate(ctx, store, user, "", asOf, CalibrationLookbackDays)
 	if err != nil {
 		return calibration.OfflineResult{}, nil, err
 	}

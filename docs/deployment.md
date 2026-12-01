@@ -396,3 +396,5 @@ sum(count_over_time({namespace="stride", pod=~"stride-worker-.*"} |= "onboarding
 ```
 
 手动恢复沿用内部任务 API。确认用户当前绑定和数据稳定后，按 [首跑操作手册](https://github.com/zhaochy1990/stride-devops/blob/master/docs/runbooks/onboarding-staged-sync.md) 先发 `historical_calibration_recompute`，回读已完成运行的 `bundle_fingerprint`，再用同一天发 `historical_metrics_recompute`。在 `historical_metrics_recompute_runs` 核对 `published_at`、`output_fingerprint` 和终态，之后读取 `GET /api/users/me/onboarding/sync` 验证 `readiness.historical_analysis`。同一绑定已发布的结果会被复用，超过 72 小时的旧会话也能读取，已发布的缺项会显示为「已就绪（有缺项）」。
+
+历史校准由单个作业从头跑到尾：每 30 个自然日把快照、配速与心率区间、逐日台账和检查点放在一个事务里提交，worker 中断后从最后一个已提交的日期续跑。一次校准里每条曲线最多读取一次；再次运行直接复用已备妥的活动证据，不再读曲线。排查耗时看该作业的 `result_json.stats`：`queue_wait_ms`、`evidence_prep_ms`、`day_compute_ms`、`batch_write_ms`、`final_freeze_ms` 五个阶段耗时，以及 `curve_reads`、`unique_curves`、`evidence_reused`、`evidence_built` 四个计数。中断后续跑的作业只统计本次执行。

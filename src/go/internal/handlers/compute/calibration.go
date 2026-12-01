@@ -19,7 +19,7 @@ import (
 // CalibrationJobType is the registered job_type for the calibration handler.
 const CalibrationJobType = "calibration"
 
-const calibrationLookbackDays = 180
+const CalibrationLookbackDays = calibration.ContractEvidenceWindowDays
 
 // CalibrationStore is the read+write surface the calibration job needs: the
 // calibration inputs (activities-in-window + timeseries/laps + daily RHR), the
@@ -218,9 +218,9 @@ func runCalibrationVersion(ctx context.Context, store CalibrationStore, user str
 	strategy := calibration.StrategyV3
 	if version == calibration.CandidateVersion {
 		strategy = calibration.StrategyCandidate
-		history, health, metadata, err = calibrationsource.LoadCandidate(ctx, store, user, "", asOf, calibrationLookbackDays)
+		history, health, metadata, err = calibrationsource.LoadCandidate(ctx, store, user, "", asOf, CalibrationLookbackDays)
 	} else {
-		history, health, err = calibrationsource.Load(ctx, store, user, "", asOf, calibrationLookbackDays)
+		history, health, err = calibrationsource.Load(ctx, store, user, "", asOf, CalibrationLookbackDays)
 	}
 	if err != nil {
 		return CalibrationDayOutcome{}, err
@@ -233,7 +233,7 @@ func runCalibrationVersion(ctx context.Context, store CalibrationStore, user str
 }
 
 func runIncrementalV3(ctx context.Context, store CalibrationStore, user string, asOf time.Time) (CalibrationDayOutcome, error) {
-	result, n, err := calibrationsource.EstimateIncrementalV3(ctx, store, user, asOf, calibrationLookbackDays)
+	result, n, err := calibrationsource.EstimateIncrementalV3(ctx, store, user, asOf, CalibrationLookbackDays)
 	if err != nil {
 		return CalibrationDayOutcome{}, err
 	}
@@ -241,30 +241,19 @@ func runIncrementalV3(ctx context.Context, store CalibrationStore, user string, 
 }
 
 func publishCalibration(ctx context.Context, store CalibrationStore, user string, asOf time.Time, version int, result calibration.OfflineResult, activities int) (CalibrationDayOutcome, error) {
-	snap := result.Snapshot
-	row := toStorageSnapshot(user, snap)
-	// The in-place evolved v4 separates its rows from historical v4 by the
-	// algorithm revision marker (#995); legacy strategies keep it empty.
-	row.AlgorithmRevision = result.AlgorithmRevision
-	source := calibration.SummarizeSource(result)
-	raw, err := json.Marshal(source)
+	publication, err := calibrationDayPublication(user, result)
 	if err != nil {
 		return CalibrationDayOutcome{}, err
 	}
-	text := string(raw)
-	row.SourceJSON = &text
-	paceZones, hrZones := toStorageZones(calibration.ComputeTrainingZones(snap))
-	snapID, err := store.PublishRunningCalibration(ctx, row, paceZones, hrZones)
+	snapID, err := store.PublishRunningCalibration(ctx, publication.Snapshot, publication.PaceZones, publication.HRZones)
 	if err != nil {
 		return CalibrationDayOutcome{}, err
 	}
 	day := asOf.Format("2006-01-02")
 	out := CalibrationDayOutcome{
-		SnapshotID: snapID,
-		Activities: activities,
-		CentersDone: snap.ThresholdHR != nil || snap.ThresholdSpeedMps != nil ||
-			snap.RHRBaseline != nil || snap.HRMaxEstimate != nil ||
-			snap.CriticalSpeedMps != nil || snap.CriticalPowerW != nil,
+		SnapshotID:  snapID,
+		Activities:  activities,
+		CentersDone: centersDone(result.Snapshot),
 	}
 	// The persisted fingerprint (SourceJSON) is written inside the publish;
 	// read the row back and parse it so callers fingerprint exactly what
@@ -275,11 +264,48 @@ func publishCalibration(ctx context.Context, store CalibrationStore, user string
 	return out, nil
 }
 
+type CalibrationDayEstimate struct {
+	storage.CalibrationPublication
+	CentersDone bool
+}
+
+func EstimateCalibrationV3FromEvidence(user string, asOf time.Time, evidence []calibration.V3ActivityEvidence, health []calibration.HealthRow) (CalibrationDayEstimate, error) {
+	result := calibration.EstimateV3Evidence(evidence, asOf, health)
+	publication, err := calibrationDayPublication(user, result)
+	if err != nil {
+		return CalibrationDayEstimate{}, err
+	}
+	return CalibrationDayEstimate{CalibrationPublication: publication, CentersDone: centersDone(result.Snapshot)}, nil
+}
+
+func centersDone(snap calibration.Snapshot) bool {
+	return snap.ThresholdHR != nil || snap.ThresholdSpeedMps != nil ||
+		snap.RHRBaseline != nil || snap.HRMaxEstimate != nil ||
+		snap.CriticalSpeedMps != nil || snap.CriticalPowerW != nil
+}
+
+func calibrationDayPublication(user string, result calibration.OfflineResult) (storage.CalibrationPublication, error) {
+	row := toStorageSnapshot(user, result.Snapshot)
+	// The in-place evolved v4 separates its rows from historical v4 by the
+	// algorithm revision marker (#995); legacy strategies keep it empty.
+	row.AlgorithmRevision = result.AlgorithmRevision
+	source := calibration.SummarizeSource(result)
+	raw, err := json.Marshal(source)
+	if err != nil {
+		return storage.CalibrationPublication{}, err
+	}
+	text := string(raw)
+	row.SourceJSON = &text
+	paceZones, hrZones := toStorageZones(calibration.ComputeTrainingZones(result.Snapshot))
+	return storage.CalibrationPublication{Snapshot: row, PaceZones: paceZones, HRZones: hrZones}, nil
+}
+
 // RunCalibrationAsOfDay executes ONE day's canonical calibration estimate with
 // that day's event cutoff and publishes it under the same (user, day, version)
 // natural key as the ordinary same-day path — no second algorithm, no second
-// tables (devops#1011, epic devops#1004 T07: the explicit historical
-// recompute's per-day step). Version must be the v3 model version: candidate
+// tables (devops#1011, epic devops#1004 T07: the per-day step the explicit
+// historical recompute shipped with, kept as the reference the single-worker
+// executor of devops#1103 is verified against). Version must be the v3 model version: candidate
 // historical writes stay unauthorized (ADR 0045/0046). A same-day row that
 // already matches the fresh fingerprint is reported Verified instead of being
 // treated as a rebuild.

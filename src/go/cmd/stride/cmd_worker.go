@@ -553,7 +553,6 @@ func registerHandlers(reg *job.Registry, resolve watchsync.Resolver, store *stor
 	// unauthorized production backfill. Dispatched via the internal jobs API or the onboarding sweep.
 	reg.MustRegister(historicalcalibration.JobType, historicalcalibration.New(historicalcalibration.Config{
 		Store:   store,
-		Enq:     enq,
 		Enabled: histRecompute.Enabled,
 	}))
 	// historical_metrics_recompute (devops#1012, epic devops#1004 T08): the

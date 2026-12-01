@@ -16,6 +16,7 @@ package historicalmetrics
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"testing"
@@ -241,54 +242,47 @@ func seedLegacyDerived(t *testing.T, st *storage.Store, uid, day string) {
 // run has a frozen bundle to consume, and returns the T07 run's outcome.
 func driveCalibration(t *testing.T, st *storage.Store, uid, asOfDay string) string {
 	t.Helper()
-	enq := job.NewStoreEnqueuer(st.Jobs(), &memPublisher{})
-	h := historicalcalibration.New(historicalcalibration.Config{Store: st, Enq: enq, Enabled: true, ChunkDays: 400})
+	h := historicalcalibration.New(historicalcalibration.Config{Store: st, Enabled: true})
+	raw, err := runCalibrationJob(t, st, h, uid, historicalcalibrationChunkInput{Request: true, AsOfDay: asOfDay})
+	if err != nil {
+		t.Fatalf("calibration job: %v", err)
+	}
+	var res struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(raw), &res); err != nil {
+		t.Fatalf("parse calibration result %s: %v", raw, err)
+	}
+	if res.Status != storage.HistoricalRecomputeStateCompleted && res.Status != storage.HistoricalRecomputeStateCompletedWithGaps {
+		t.Fatalf("calibration run ended %s after its single worker job", res.Status)
+	}
+	return res.Status
+}
+
+func runCalibrationJob(t *testing.T, st *storage.Store, h job.Handler, uid string, in historicalcalibrationChunkInput) (string, error) {
+	t.Helper()
 	ctx := context.Background()
-	run := func(in historicalcalibrationChunkInput) string {
-		input, err := json.Marshal(in)
-		if err != nil {
-			t.Fatalf("marshal: %v", err)
-		}
-		now := time.Now().UTC()
-		j := &job.Job{ID: uuid.NewString(), UserID: uid, Type: historicalcalibration.JobType,
-			Status: job.StatusQueued, InputJSON: string(input), CreatedAt: now, UpdatedAt: now}
-		if err := st.Jobs().Create(ctx, j); err != nil {
-			t.Fatalf("create job: %v", err)
-		}
-		resJSON, err := h(ctx, j, nil)
-		if err != nil {
-			t.Fatalf("calibration job: %v", err)
-		}
-		if _, err := st.Jobs().TransitionJob(ctx, j.ID, job.JobTransition{From: ptrStatus(job.StatusQueued), To: job.StatusRunning}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := st.Jobs().TransitionJob(ctx, j.ID, job.JobTransition{From: ptrStatus(job.StatusRunning), To: job.StatusDone, ResultJSON: &resJSON}); err != nil {
-			t.Fatal(err)
-		}
-		return resJSON
+	input, err := json.Marshal(in)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
 	}
-	raw := run(historicalcalibrationChunkInput{Request: true, AsOfDay: asOfDay})
-	for i := 0; ; i++ {
-		if i > 100 {
-			t.Fatal("calibration run did not terminalize")
-		}
-		var res struct {
-			Status  string `json:"status"`
-			RunID   string `json:"run_id"`
-			Chunk   int    `json:"chunk_seq"`
-			Supersd string `json:"supersede_reason,omitempty"`
-		}
-		if err := json.Unmarshal([]byte(raw), &res); err != nil {
-			t.Fatalf("parse calibration result %s: %v", raw, err)
-		}
-		if res.Status != "in_progress" {
-			if res.Status == storage.HistoricalRecomputeStateFailed || res.Status == storage.HistoricalRecomputeStateSuperseded {
-				t.Fatalf("calibration run ended %s (%s)", res.Status, res.Supersd)
-			}
-			return res.Status
-		}
-		raw = run(historicalcalibrationChunkInput{RunID: res.RunID, ChunkSeq: res.Chunk})
+	now := time.Now().UTC()
+	j := &job.Job{ID: uuid.NewString(), UserID: uid, Type: historicalcalibration.JobType,
+		Status: job.StatusQueued, InputJSON: string(input), CreatedAt: now, UpdatedAt: now}
+	if err := st.Jobs().Create(ctx, j); err != nil {
+		t.Fatalf("create job: %v", err)
 	}
+	resJSON, err := h(ctx, j, nil)
+	if err != nil {
+		return "", err
+	}
+	if _, err := st.Jobs().TransitionJob(ctx, j.ID, job.JobTransition{From: ptrStatus(job.StatusQueued), To: job.StatusRunning}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Jobs().TransitionJob(ctx, j.ID, job.JobTransition{From: ptrStatus(job.StatusRunning), To: job.StatusDone, ResultJSON: &resJSON}); err != nil {
+		t.Fatal(err)
+	}
+	return resJSON, nil
 }
 
 // historicalcalibrationChunkInput mirrors the T07 executor's input shape (the
@@ -332,6 +326,98 @@ func TestHistoricalMetricsNoCalibrationBundle(t *testing.T) {
 	var perm *job.PermanentError
 	if ok := asPermanent(err, &perm); !ok || perm.Code != "calibration_bundle_missing" {
 		t.Fatalf("want calibration_bundle_missing permanent error, got %v", err)
+	}
+}
+
+type calibrationInterruptedStore struct {
+	*storage.Store
+	commits   int
+	loseAfter int
+}
+
+func (s *calibrationInterruptedStore) CommitHistoricalRecomputeBatch(ctx context.Context, runID, jobID string, days []storage.HistoricalRecomputeDayPublication) (storage.HistoricalRecomputeBatchOutcome, error) {
+	s.commits++
+	out, err := s.Store.CommitHistoricalRecomputeBatch(ctx, runID, jobID, days)
+	if err == nil && s.commits == s.loseAfter {
+		return out, errors.New("calibration worker lost after a committed batch")
+	}
+	return out, err
+}
+
+func TestHistoricalMetricsWaitsForTheWholeCalibrationRun(t *testing.T) {
+	h := newHarness(t, ChunkSizes{})
+	st := h.store
+	ctx := context.Background()
+	uid := uuid.NewString()
+	asOf, _ := time.Parse("2006-01-02", "2026-06-30")
+	seedStandardUser(t, st, uid, asOf, "wait")
+
+	loseWorkerAfterFirstBatch := func() job.Handler {
+		return historicalcalibration.New(historicalcalibration.Config{Store: &calibrationInterruptedStore{Store: st, loseAfter: 1}, Enabled: true})
+	}
+	whole := historicalcalibration.New(historicalcalibration.Config{Store: st, Enabled: true})
+	finishCalibration := func(run *storage.HistoricalRecomputeRun) {
+		t.Helper()
+		if _, err := runCalibrationJob(t, st, whole, uid, historicalcalibrationChunkInput{RunID: run.RunID, ChunkSeq: run.ChunkSeq}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refusedMetricsCode := func(calibrationRunID string) string {
+		t.Helper()
+		_, err := h.runJob(t, uid, chunkInput{Request: true, AsOfDay: "2026-06-30", CalibrationRunID: calibrationRunID})
+		var perm *job.PermanentError
+		if !asPermanent(err, &perm) {
+			t.Fatalf("metrics run against a half-finished baseline was admitted: %v", err)
+		}
+		return perm.Code
+	}
+
+	if _, err := runCalibrationJob(t, st, loseWorkerAfterFirstBatch(), uid, historicalcalibrationChunkInput{Request: true, AsOfDay: "2026-06-30"}); err == nil {
+		t.Fatal("the calibration worker was expected to be lost after its first batch")
+	}
+	first, err := st.ActiveHistoricalRecomputeRunByUser(ctx, uid)
+	if err != nil || first == nil {
+		t.Fatalf("half-finished calibration run: %+v %v", first, err)
+	}
+	if days, err := st.ListHistoricalRecomputeDays(ctx, first.RunID); err != nil || len(days) != historicalcalibration.BatchDays {
+		t.Fatalf("half-finished calibration ledger holds %d days, err=%v", len(days), err)
+	}
+	if code := refusedMetricsCode(""); code != "calibration_bundle_missing" {
+		t.Fatalf("without any frozen baseline the refusal is %s", code)
+	}
+	finishCalibration(first)
+	frozenFirst, err := st.GetHistoricalRecomputeRun(ctx, first.RunID)
+	if err != nil || frozenFirst.BundleFingerprint == nil {
+		t.Fatalf("finished calibration run: %+v err=%v", frozenFirst, err)
+	}
+
+	seedActivity(t, st, uid, "wait-new-input", asOf.AddDate(0, 0, -7), 8000, 2400, 186, 152)
+	if _, err := runCalibrationJob(t, st, loseWorkerAfterFirstBatch(), uid, historicalcalibrationChunkInput{Request: true, AsOfDay: "2026-06-30"}); err == nil {
+		t.Fatal("the second calibration worker was expected to be lost after its first batch")
+	}
+	second, err := st.ActiveHistoricalRecomputeRunByUser(ctx, uid)
+	if err != nil || second == nil || second.RunID == first.RunID {
+		t.Fatalf("second half-finished calibration run: %+v %v", second, err)
+	}
+	if code := refusedMetricsCode(frozenFirst.RunID); code != "calibration_run_active" {
+		t.Fatalf("while a newer calibration run is active the refusal is %s", code)
+	}
+	finishCalibration(second)
+	frozenSecond, err := st.GetHistoricalRecomputeRun(ctx, second.RunID)
+	if err != nil || frozenSecond.BundleFingerprint == nil || *frozenSecond.BundleFingerprint == *frozenFirst.BundleFingerprint {
+		t.Fatalf("second finished calibration run: %+v err=%v", frozenSecond, err)
+	}
+
+	res, err := h.runJob(t, uid, chunkInput{Request: true, AsOfDay: "2026-06-30", CalibrationRunID: frozenSecond.RunID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.CalibrationRunID != frozenSecond.RunID || res.AnalysisAsOfDay != frozenSecond.AnalysisAsOfDay {
+		t.Fatalf("metrics run consumes %s of %s, want %s of %s", res.CalibrationRunID, res.AnalysisAsOfDay, frozenSecond.RunID, frozenSecond.AnalysisAsOfDay)
+	}
+	metrics, err := st.GetHistoricalMetricsRun(ctx, res.RunID)
+	if err != nil || metrics.CalibrationBundleFingerprint != *frozenSecond.BundleFingerprint {
+		t.Fatalf("metrics run pinned bundle %s, want the frozen %s: %v", metrics.CalibrationBundleFingerprint, *frozenSecond.BundleFingerprint, err)
 	}
 }
 
