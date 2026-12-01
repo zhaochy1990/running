@@ -21,7 +21,7 @@ import {
   type PlanDay,
   type StrideZonesResponse,
 } from "../api";
-import { shanghaiDate, shanghaiToday } from "../lib/shanghai";
+import { shanghaiDate, shanghaiShiftDays, shanghaiToday } from "../lib/shanghai";
 import { findCurrentWeek } from "../lib/weeklyPlanView";
 import { useUser } from "../UserContextValue";
 
@@ -151,7 +151,7 @@ export default function TrainingPlanAdjustPage() {
     let cancelled = false;
     setScanLoading(true);
     const today = shanghaiToday();
-    const from = addDays(today, -13);
+    const from = shanghaiShiftDays(today, -13);
 
     async function run() {
       const activitiesP = getActivities(user, { dateFrom: from, dateTo: today, limit: 20, offset: 0 }).catch(() => null);
@@ -1442,13 +1442,6 @@ function buildHrZoneRows(zones: StrideZonesResponse | null): ZoneRow[] {
 
 function zoneColor(index: number): string {
   return ["#00a85a", "#64b800", "#e68a00", "#ff6d00", "#d32f2f", "#c2185b"][index] ?? "#8a8f98";
-}
-
-function addDays(ymd: string, delta: number): string {
-  const [year, month, day] = ymd.split("-").map(Number);
-  const date = new Date(Date.UTC(year, month - 1, day));
-  date.setUTCDate(date.getUTCDate() + delta);
-  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}-${String(date.getUTCDate()).padStart(2, "0")}`;
 }
 
 function formatRange(low: number | null, high: number | null): string {

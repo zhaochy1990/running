@@ -70,7 +70,7 @@ type PageUnderTest = {
     chartPeakLabel: string;
     phaseTabs: Array<{ label: string; weekCount: number }>;
     stage: { label: string; focusBrief: string; milestones: Array<{ criterion: string }> };
-    calendarGroups: Array<{ label: string; weeks: Array<{ weekIndex: number; key: string; days: Array<{ summary: string; distLabel: string }>; hasDoc: boolean }> }>;
+    calendarGroups: Array<{ label: string; weekCount: number; weeks: Array<{ weekIndex: number; key: string; days: Array<{ summary: string; distLabel: string }>; hasDoc: boolean }> }>;
   };
   _previewPayload: { apply_token: string; content: typeof candidate } | null;
   setData(patch: object): void;
@@ -179,5 +179,16 @@ assert.equal(view.data.phaseTabs.map((phase) => phase.weekCount).join(','), '1,1
 assert.equal(view.data.stage.focusBrief, '巩固半马专项能力');
 assert.equal(view.data.calendarGroups[0].weeks[0].weekIndex, 1);
 assert.equal(view.data.calendarGroups[1].weeks[0].weekIndex, 2);
+const currentDanielsPlan = {
+  ...candidate,
+  display_phases: [
+    { id: 'final_quality', name: '第四阶段·最终质量期', start_week: 1, end_week: 1, focus: '比赛专项' },
+    { id: 'taper', name: '赛前减量期', start_week: 2, end_week: 2, focus: '降低训练量' },
+  ],
+  weeks: candidate.weeks.slice(0, 1),
+};
+view.applyPlan(currentDanielsPlan);
+assert.equal(view.data.calendarGroups[1].weekCount, 1);
+assert.equal(view.data.calendarGroups[1].weeks.length, 0);
 view.applyPlan(candidate);
 assert.equal(view.data.phaseTabs[0].label, '赛前减量');

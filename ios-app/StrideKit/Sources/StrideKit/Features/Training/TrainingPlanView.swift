@@ -278,9 +278,11 @@ public struct TrainingPlanView: View {
                 Text(phase.weeksLabel)
                     .font(app.theme.current.font(.fs11, mono: true))
                     .foregroundStyle(app.theme.current.muted)
-                Text(phase.kmRange)
-                    .font(app.theme.current.font(.fs11))
-                    .foregroundStyle(app.theme.current.mutedTwo)
+                if !phase.kmRange.isEmpty {
+                    Text(phase.kmRange)
+                        .font(app.theme.current.font(.fs11))
+                        .foregroundStyle(app.theme.current.mutedTwo)
+                }
             }
             if !phase.dateRange.isEmpty {
                 Text(phase.typeLabel.isEmpty ? phase.dateRange : "\(phase.dateRange) · \(phase.typeLabel)")

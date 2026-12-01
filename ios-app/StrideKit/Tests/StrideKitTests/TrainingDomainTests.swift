@@ -326,11 +326,12 @@ private func blocks(_ items: [(steps: [WorkoutStep], repeatCount: Int)]) -> [Wor
                         isCompleted: false, summary: nil)
     }
 
-    private func week(_ idx: Int, _ phaseId: String, actualKm: Double? = nil, displayPhaseId: String? = nil) -> MasterPlanWeek {
+    private func week(_ idx: Int, _ phaseId: String, actualKm: Double? = nil, displayPhaseId: String? = nil, legacyTaper: Bool = false,
+                      keySessions: [MasterPlanKeySession] = []) -> MasterPlanWeek {
         MasterPlanWeek(weekIndex: idx, weekStart: "2026-10-\(String(format: "%02d", 5 + (idx - 1) * 7))",
                        weekEnd: nil, phaseId: phaseId, displayPhaseId: displayPhaseId, targetWeeklyKmLow: 30, targetWeeklyKmHigh: 40,
                        targetTrainingDoseLow: nil, targetTrainingDoseHigh: nil,
-                       keySessions: [], isRecoveryWeek: false, isTaperWeek: false,
+                       keySessions: keySessions, isRecoveryWeek: false, isTaperWeek: legacyTaper,
                        plannedDistanceKm: 35, isCompleted: false, actualDistanceKm: actualKm,
                        actualAvgPaceFmt: nil, actualAvgHr: nil, actualTrainingDose: nil)
     }
@@ -352,7 +353,12 @@ private func blocks(_ items: [(steps: [WorkoutStep], repeatCount: Int)]) -> [Wor
     @Test func trainingCycleUsesBackendDisplayPhasesAndRanges() {
         let candidate = plan(
             phases: [phase("legacy", name: "marathon", end: "2026-10-18")],
-            weeks: [week(1, "legacy", displayPhaseId: "final_quality"), week(2, "legacy", displayPhaseId: "taper")],
+            weeks: [
+                week(1, "legacy", displayPhaseId: "final_quality", legacyTaper: true, keySessions: [
+                    MasterPlanKeySession(type: "interval", distanceKm: 5, durationMin: 20, intensity: nil, purpose: nil)
+                ]),
+                week(2, "legacy", displayPhaseId: "taper")
+            ],
             currentWeek: 2,
             displayPhases: [
                 MasterPlanDisplayPhase(id: "final_quality", name: "第四阶段·最终质量期", startWeek: 1, endWeek: 1, focus: "比赛专项"),
@@ -371,6 +377,13 @@ private func blocks(_ items: [(steps: [WorkoutStep], repeatCount: Int)]) -> [Wor
         #expect(stages.map(\.id) == ["final_quality", "taper"])
         #expect(stages.last?.state == .current)
         #expect(stages.last?.focus == "降低训练量")
+        #expect(stages.first?.keySessionTypes == ["间歇跑"])
+        #expect(stages.last?.keySessionTypes.isEmpty == true)
+        let rows = model.timeline.compactMap { item -> PlanWeekRowVM? in
+            if case .week(let value) = item { return value }
+            return nil
+        }
+        #expect(rows.first?.tag == "")
     }
 
     @Test func targetPaceDerivation() {

@@ -337,21 +337,35 @@ describe("TrainingPlanPage", () => {
           { id: "final_quality", name: "第四阶段·最终质量期", start_week: 12, end_week: 21, focus: "巩固比赛专项能力" },
           { id: "taper", name: "赛前减量期", start_week: 22, end_week: 23, focus: "降低训练量、消除疲劳" },
         ],
-        weeks: seasonPlan.weeks.map((week) => ({
-          ...week,
-          display_phase_id: week.week_index < 12 ? "foundation" : week.week_index < 22 ? "final_quality" : "taper",
-        })),
+        weeks: [
+          ...seasonPlan.weeks.map((week) => ({
+            ...week,
+            display_phase_id: week.week_index < 12 ? "foundation" : "final_quality",
+          })),
+          {
+            ...seasonPlan.weeks[0],
+            week_index: 21,
+            week_start: "2026-09-21",
+            display_phase_id: "final_quality",
+            target_weekly_km_low: 30,
+            target_weekly_km_high: 40,
+            is_taper_week: true,
+            key_sessions: [{ type: "time_trial", distance_km: 5, duration_min: 20 }],
+          },
+        ],
       },
     });
     renderPlanPage();
 
     expect(await screen.findByRole("heading", { name: "赛前减量期" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /赛前减量期（当前） · 2周/ })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /^W21 .*第四阶段·最终质量期/ })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /^W22 .*赛前减量期/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^W21 .*第四阶段·最终质量期$/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^W22 .*赛前减量期 · 减量周$/ })).toBeInTheDocument();
+    expect(screen.queryByText("time_trial")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /第四阶段·最终质量期 · 10周/ }));
     expect(screen.getByRole("heading", { name: "第四阶段·最终质量期" })).toBeInTheDocument();
     expect(screen.getByText("巩固比赛专项能力")).toBeInTheDocument();
+    expect(screen.getByText("time_trial")).toBeInTheDocument();
   });
 
   it("keeps mileage usable and disables load when structured load projection is unavailable", async () => {

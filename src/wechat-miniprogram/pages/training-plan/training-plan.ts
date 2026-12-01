@@ -62,14 +62,6 @@ const PHASE_LABELS: Record<string, string> = {
   taper: '赛前减量',
   recovery: '赛后恢复',
 };
-const DISPLAY_PHASE_LEGACY: Record<string, string> = {
-  recovery: 'recovery',
-  foundation: 'base',
-  early_quality: 'build',
-  transition_quality: 'speed',
-  final_quality: 'marathon',
-  taper: 'taper',
-};
 const DISPLAY_PHASE_COLORS: Record<string, string> = {
   recovery: PHASE_COLORS[5],
   foundation: PHASE_COLORS[0],
@@ -375,8 +367,7 @@ function phasesForDisplay(plan: SeasonPlanContent): MasterPlanPhase[] {
   return plan.display_phases.map((display) => {
     const start = shanghaiShiftDays(plan.start_date, (display.start_week - 1) * 7);
     const end = shanghaiShiftDays(plan.start_date, display.end_week * 7 - 1);
-    const candidates = plan.phases.filter((phase) => phase.start_date <= end && phase.end_date >= start);
-    const source = candidates.find((phase) => phase.name === DISPLAY_PHASE_LEGACY[display.id]) ?? candidates[0];
+    const source = plan.phases.find((phase) => phase.start_date === start && phase.end_date === end);
     return {
       ...source,
       weekly_distance_km_low: source?.weekly_distance_km_low ?? 0,
@@ -729,7 +720,7 @@ function buildVMs(plan: SeasonPlanContent, chartMetric: 'km' | 'lr', chosenPhase
       key: `g${i}`,
       label: label(p),
       color: color(i),
-      weekCount: weeks.length,
+      weekCount: phaseTabs[i].weekCount,
       weeks: weeks.map((w) => {
         const sk = skeletonByWeek.get(w.week_index);
         return {

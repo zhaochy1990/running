@@ -38,20 +38,13 @@ public enum PhaseMeta {
         }
     }
 
-    static let displayLegacyNames = [
-        "recovery": "recovery",
-        "foundation": "base",
-        "early_quality": "build",
-        "transition_quality": "speed",
-        "final_quality": "marathon",
-        "taper": "taper",
-    ]
+    static let displayKinds = ["foundation", "early_quality", "transition_quality", "final_quality"]
 
     static let order = ["base", "speed", "build", "peak", "taper", "race", "recovery"]
 
     /// 阶段类型：phase_type 优先，缺失按名称正则推导，再兜底顺序表。
     public static func kind(of phase: MasterPlanPhase, index: Int) -> String {
-        if let t = phase.phaseType, order.contains(t) || displayLegacyNames[t] != nil { return t }
+        if let t = phase.phaseType, order.contains(t) || displayKinds.contains(t) { return t }
         let name = phase.name
         if name.contains("基础") || name.lowercased().contains("base") { return "base" }
         if name.contains("速度") || name.lowercased().contains("speed") { return "speed" }
@@ -258,15 +251,17 @@ public enum TrainingPlanBuilder {
         return displayPhases.map { display in
             let startDate = Shanghai.addDays(start, (display.startWeek - 1) * 7)
             let endDate = Shanghai.addDays(start, display.endWeek * 7 - 1)
-            let candidates = plan.phases.filter { $0.startDate <= endDate && $0.endDate >= startDate }
-            let source = candidates.first { $0.name == PhaseMeta.displayLegacyNames[display.id] } ?? candidates.first
-            let sameRange = source?.startDate == startDate && source?.endDate == endDate
+            let source = plan.phases.first { $0.startDate == startDate && $0.endDate == endDate }
+            let weeks = plan.weeks.filter { display.startWeek <= $0.weekIndex && $0.weekIndex <= display.endWeek }
+            let targets = weeks.flatMap { [$0.targetWeeklyKmLow, $0.targetWeeklyKmHigh].compactMap { $0 } }
+            let keySessionTypes = weeks.flatMap { $0.keySessions ?? [] }.map(\.type)
             return MasterPlanPhase(
                 id: display.id, name: display.name, startDate: startDate, endDate: endDate, focus: display.focus,
-                weeklyDistanceKmLow: source?.weeklyDistanceKmLow ?? 0, weeklyDistanceKmHigh: source?.weeklyDistanceKmHigh ?? 0,
-                keySessionTypes: source?.keySessionTypes, phaseType: display.id, rhythm: source?.rhythm,
+                weeklyDistanceKmLow: source?.weeklyDistanceKmLow ?? targets.min() ?? 0,
+                weeklyDistanceKmHigh: source?.weeklyDistanceKmHigh ?? targets.max() ?? 0,
+                keySessionTypes: source?.keySessionTypes ?? Array(Set(keySessionTypes)).sorted(), phaseType: display.id, rhythm: source?.rhythm,
                 keyWorkouts: source?.keyWorkouts, monitoringTriggers: source?.monitoringTriggers, coachNote: source?.coachNote,
-                isCompleted: sameRange ? source?.isCompleted : nil, summary: sameRange ? source?.summary : nil
+                isCompleted: source?.isCompleted, summary: source?.summary
             )
         }
     }
@@ -331,10 +326,11 @@ public enum TrainingPlanBuilder {
         return week.actualDistanceKm.map { $0 * dosePerKmActual }
     }
 
-    static func plannedKmText(week: MasterPlanWeek?, phase: MasterPlanPhase) -> String {
+    static func plannedKmText(week: MasterPlanWeek?, phase: MasterPlanPhase, usesDisplayPhases: Bool = false) -> String {
         if let low = week?.targetWeeklyKmLow, let high = week?.targetWeeklyKmHigh {
             return "\(fmtKm(low))-\(fmtKm(high)) km"
         }
+        if usesDisplayPhases && phase.weeklyDistanceKmLow == 0 && phase.weeklyDistanceKmHigh == 0 { return "—" }
         return "\(fmtKm(phase.weeklyDistanceKmLow))-\(fmtKm(phase.weeklyDistanceKmHigh)) km"
     }
 
@@ -458,7 +454,7 @@ public enum TrainingPlanBuilder {
                 parts.append("实际负荷 \(fmtKm(ad)) dose\(state == .current ? "（截至目前）" : "")")
             }
         } else {
-            parts.append("计划 \(plannedKmText(week: week, phase: phase).replacingOccurrences(of: " km", with: "")) km")
+            parts.append("计划 \(plannedKmText(week: week, phase: phase, usesDisplayPhases: usesDisplayPhases))")
             if let actualKm {
                 parts.append("实际 \(fmtKm(actualKm)) km\(state == .current ? "（截至目前）" : "")")
                 var sub: [String] = []
@@ -572,7 +568,7 @@ public enum TrainingPlanBuilder {
                 weeksLabel: String(format: "W%02d-W%02d", span.from, span.to),
                 weekCount: span.to - span.from + 1,
                 dateRange: phaseDateRange,
-                kmRange: "\(fmtKm(p.weeklyDistanceKmLow))-\(fmtKm(p.weeklyDistanceKmHigh)) km/w",
+                kmRange: usesDisplayPhases && p.weeklyDistanceKmLow == 0 && p.weeklyDistanceKmHigh == 0 ? "" : "\(fmtKm(p.weeklyDistanceKmLow))-\(fmtKm(p.weeklyDistanceKmHigh)) km/w",
                 focus: p.focus,
                 rhythm: p.rhythm ?? "",
                 keyWorkouts: p.keyWorkouts ?? "",
@@ -604,13 +600,13 @@ public enum TrainingPlanBuilder {
                 if let hr = week?.actualAvgHr { sub.append("\(Int(hr)) bpm") }
                 var tag = ""
                 if w == totalWeeks { tag = "比赛周" }
-                else if (usesDisplayPhases && pvm.id == "taper") || week?.isTaperWeek == true { tag = "减量周" }
+                else if (usesDisplayPhases ? pvm.id == "taper" : week?.isTaperWeek == true) { tag = "减量周" }
                 else if week?.isRecoveryWeek == true { tag = "调整周" }
                 timeline.append(.week(PlanWeekRowVM(
                     weekIndex: w,
                     phaseId: pvm.id,
                     dateRange: dateRange,
-                    planKm: plannedKmText(week: week, phase: phases[idx]),
+                    planKm: plannedKmText(week: week, phase: phases[idx], usesDisplayPhases: usesDisplayPhases),
                     actualKm: week?.actualDistanceKm != nil ? "\(fmtKm(week!.actualDistanceKm!)) km" : "",
                     actualSub: sub.isEmpty ? "" : sub.joined(separator: " · "),
                     tag: tag,
