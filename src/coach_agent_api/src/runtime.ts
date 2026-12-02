@@ -68,17 +68,18 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
     planJobPublisher = await RabbitPublisher.create(planJobQueue, apiConfig.planJobs.queues);
     const planJobStore = new GoJobClient(apiConfig.goApi.baseUrl, apiConfig.goApi.internalToken);
     const enqueuer = new PlanJobEnqueuer(planJobStore, planJobPublisher);
+    const enqueuePlanJob = ({ userId, jobType, inputJson, idempotencyKey }: Parameters<PlanJobsService["enqueue"]>[0]) =>
+      enqueuer.enqueue(
+        {
+          jobType,
+          userId,
+          inputJson,
+          ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+        },
+        PLAN_JOB_ESTIMATED_DURATIONS_SECONDS[jobType as PlanJobType],
+      );
     const planJobs: PlanJobsService = {
-      enqueue: ({ userId, jobType, inputJson, idempotencyKey }) =>
-        enqueuer.enqueue(
-          {
-            jobType,
-            userId,
-            inputJson,
-            ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
-          },
-          PLAN_JOB_ESTIMATED_DURATIONS_SECONDS[jobType as PlanJobType],
-        ),
+      enqueue: enqueuePlanJob,
       // The row is Go's, so the ownership check is ours: a job id alone must not
       // let one athlete read another's job through this route.
       get: async (userId, jobId) => {
@@ -102,7 +103,13 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
             scan: createRollingScanRunner({
               store: dataProvider,
               weeklyPlans: new GoWeeklyPlanClient(apiConfig.goApi.baseUrl, apiConfig.goApi.internalToken),
-              enqueue: planJobs.enqueue,
+              enqueue: async (input) => {
+                const receipt = await enqueuePlanJob(input);
+                if (receipt.published) return "published";
+                const existing = await planJobStore.get(receipt.jobId);
+                if (existing === null || existing.errorCode === "publish_failed") throw new Error("rolling scan job was not published");
+                return "existing";
+              },
             }),
             internalToken: apiConfig.internal.token,
           }

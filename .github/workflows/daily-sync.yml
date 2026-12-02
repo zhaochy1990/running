@@ -170,9 +170,13 @@ jobs:
           COACH_INTERNAL_TOKEN: ${{ secrets.STRIDE_COACH_INTERNAL_TOKEN }}
         run: |
           set -euo pipefail
-          if [ -z "$STRIDE_GO_API_URL" ] || [ -z "$COACH_INTERNAL_TOKEN" ]; then
-            echo "::error::Nightly rolling-scan configuration missing (STRIDE_GO_API_URL or STRIDE_COACH_INTERNAL_TOKEN)"
+          scan_failure() {
+            printf '## Nightly rolling-scan\n\nrolling-scan: status=%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::$2"
             exit 1
+          }
+          if [ -z "$STRIDE_GO_API_URL" ] || [ -z "$COACH_INTERNAL_TOKEN" ]; then
+            scan_failure configuration_missing "Nightly rolling-scan configuration missing (STRIDE_GO_API_URL or STRIDE_COACH_INTERNAL_TOKEN)"
           fi
 
           scan_body=$(mktemp)
@@ -197,8 +201,7 @@ jobs:
               ;;
           esac
           if [ "$http" != "200" ]; then
-            echo "::error::Nightly rolling-scan failed (HTTP $http)"
-            exit 1
+            scan_failure "scan_failed http=$http" "Nightly rolling-scan failed (HTTP $http)"
           fi
 
           python3 - "$scan_body" <<'PYTHON'
@@ -211,6 +214,7 @@ jobs:
                   result = json.load(response)
               counts = {name: result[name] for name in
                         ("scanned", "rolling_enqueued", "adjust_enqueued", "maintenance_enqueued")}
+              counts["already_enqueued"] = result.get("already_enqueued", 0)
               if not isinstance(result["skipped"], list):
                   raise ValueError
               failures = len(result["skipped"])
@@ -220,14 +224,20 @@ jobs:
                       or failures > counts["scanned"]):
                   raise ValueError
           except (KeyError, OSError, TypeError, ValueError):
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  summary.write("## Nightly rolling-scan\n\nrolling-scan: status=invalid_response\n")
               sys.exit("::error::Invalid nightly rolling-scan response")
 
           counts["scan_failed"] = failures - enqueue_failed
           counts["enqueue_failed"] = enqueue_failed
           if failures:
               status = "partial_failure"
+          elif counts["rolling_enqueued"]:
+              status = "dispatched"
+          elif counts["already_enqueued"]:
+              status = "replayed"
           else:
-              status = "dispatched" if counts["rolling_enqueued"] else "no_eligible_users"
+              status = "no_eligible_users"
           line = f"rolling-scan: status={status} " + " ".join(f"{name}={value}" for name, value in counts.items())
           print(line)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
@@ -235,3 +245,10 @@ jobs:
           if failures:
               sys.exit("::error::Nightly rolling-scan had user failures. See the Coach API logs.")
           PYTHON
+
+      # Side-channel to the WeCom group; the action never fails this job.
+      - name: Notify WeCom
+        if: always()
+        uses: zhaochy1990/configurations/notify-wecom@v1
+        with:
+          webhook_url: ${{ secrets.WECOM_WEBHOOK_URL }}

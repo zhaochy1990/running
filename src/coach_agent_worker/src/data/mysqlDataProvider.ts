@@ -216,7 +216,9 @@ export class MySqlDataProvider implements DataProvider {
    * 含 policy 段（滚动内核可跑的 v3 形状）才算——老 v2 行没有滚动可用性段，
    * 扫描对它们无事可做。每用户至多一行 active（master_plan 单 active 不变量）。
    */
-  async listActiveMasterPlans(): Promise<Array<{ userId: string; planId: string; content: Record<string, unknown> }>> {
+  async listActiveMasterPlans(
+    onInvalidContent?: (plan: { userId: string; planId: string }) => void,
+  ): Promise<Array<{ userId: string; planId: string; content: Record<string, unknown> }>> {
     const [rows] = await this.pool.query<RowDataPacket[]>(
       `SELECT user_id, plan_id, content
          FROM master_plan
@@ -225,9 +227,18 @@ export class MySqlDataProvider implements DataProvider {
     );
     const active: Array<{ userId: string; planId: string; content: Record<string, unknown> }> = [];
     for (const row of rows) {
-      const content = parsePlanContent(row.content, "master_plan");
+      const userId = row.user_id as string;
+      const planId = row.plan_id as string;
+      let content: Record<string, unknown>;
+      try {
+        content = parsePlanContent(row.content, "master_plan");
+      } catch (error) {
+        if (onInvalidContent === undefined) throw error;
+        onInvalidContent({ userId, planId });
+        continue;
+      }
       if (content.policy === undefined || content.policy === null || typeof content.policy !== "object") continue;
-      active.push({ userId: row.user_id as string, planId: row.plan_id as string, content });
+      active.push({ userId, planId, content });
     }
     return active;
   }

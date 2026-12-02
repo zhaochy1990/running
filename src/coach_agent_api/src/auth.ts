@@ -74,10 +74,10 @@ export function createAdminMiddleware(): MiddlewareHandler<AuthEnv> {
  * 时不该被挂载（route 注册前判空）；防御性地拒绝一切请求。
  */
 export function createInternalTokenMiddleware(internalToken: string): MiddlewareHandler<AuthEnv> {
+  const expected = Buffer.from(internalToken, "utf8");
   return async (context, next) => {
-    const provided = context.req.header("x-internal-token") ?? "";
-    const expected = internalToken;
-    const matches = provided.length === expected.length && timingSafeEqual(Buffer.from(provided, "utf8"), Buffer.from(expected, "utf8"));
+    const provided = Buffer.from(context.req.header("x-internal-token") ?? "", "utf8");
+    const matches = expected.length > 0 && provided.length === expected.length && timingSafeEqual(provided, expected);
     if (!matches) {
       context.header("WWW-Authenticate", "Internal-Token");
       return context.json({ error: "unauthorized" }, 401);

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import subprocess
+from itertools import takewhile
 from pathlib import Path
 from textwrap import dedent
 
@@ -235,16 +236,20 @@ def test_daily_sync_uses_and_waits_for_go_pipeline() -> None:
     assert "retrying" in workflow
 
 
-def test_nightly_rolling_scan_fails_when_the_dedicated_token_is_missing() -> None:
+def test_nightly_rolling_scan_fails_when_the_dedicated_token_is_missing(tmp_path: Path) -> None:
     workflow = DAILY_SYNC_PATH.read_text(encoding="utf-8")
     step = workflow.split("- name: Trigger coach rolling-scan (nightly)", 1)[1]
     assert "${{ secrets.STRIDE_COACH_INTERNAL_TOKEN }}" in step
+    script_lines = step.split("        run: |\n", 1)[1].splitlines()
+    script = "\n".join(takewhile(lambda line: not line.strip() or line.startswith("          "), script_lines))
+    summary = tmp_path / "summary.md"
     result = subprocess.run(
-        ["bash", "-c", dedent(step.split("run: |\n", 1)[1])],
-        env={"STRIDE_GO_API_URL": "https://api.example.test", "COACH_INTERNAL_TOKEN": ""},
+        ["bash", "-c", dedent(script) + "\n"],
+        env={"STRIDE_GO_API_URL": "https://api.example.test", "COACH_INTERNAL_TOKEN": "", "GITHUB_STEP_SUMMARY": str(summary)},
         capture_output=True,
         text=True,
     )
     assert result.returncode != 0
     assert "::error::Nightly rolling-scan configuration missing" in result.stdout
+    assert "status=configuration_missing" in summary.read_text(encoding="utf-8")
 

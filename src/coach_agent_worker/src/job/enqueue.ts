@@ -15,6 +15,7 @@ export interface EnqueueSpec {
 export interface EnqueueResult {
   jobId: string;
   estimatedDurationSeconds: number;
+  published: boolean;
 }
 
 /**
@@ -54,14 +55,14 @@ export class PlanJobEnqueuer {
     if (!created.created) {
       // A repeated idempotency key already has a row and, in the normal case, a
       // pointer in flight or done: publishing again would double-run the kernel.
-      return { jobId: created.jobId, estimatedDurationSeconds };
+      return { jobId: created.jobId, estimatedDurationSeconds, published: false };
     }
     try {
       await this.publisher.publishWork({ jobId: created.jobId, userId: spec.userId });
     } catch (error) {
       await this.failClosed(created.jobId, error);
     }
-    return { jobId: created.jobId, estimatedDurationSeconds };
+    return { jobId: created.jobId, estimatedDurationSeconds, published: true };
   }
 
   /** Publish failure: durably mark the row failed so the pointer cannot execute. */
