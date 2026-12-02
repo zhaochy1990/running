@@ -438,10 +438,10 @@ test("编排：dispatch=false dry-run 只判定不投", async () => {
 
 // ── 端点（internal-token 鉴权 + 未配置不挂载）────────────────────────────────
 
-function scanApp(internalToken: string) {
+function scanApp(internalToken: string, store = fakeStore([scanPlan()], [], createTestWeeklyPlanDoc(5))) {
   const enqueuer = fakeEnqueuer();
   const runner = createRollingScanRunner({
-    store: fakeStore([scanPlan()], [], createTestWeeklyPlanDoc(5)),
+    store,
     weeklyPlans: fakeWeeklyChannel(),
     enqueue: enqueuer.enqueue,
   });
@@ -504,4 +504,19 @@ test("端点：相同字符数但不同 UTF-8 长度的 token 返回 401", async
     headers: { "x-internal-token": "scán-secret" },
   });
   assert.equal(response.status, 401);
+});
+
+test("端点：扫描级故障返回稳定错误码", async () => {
+  const { app } = scanApp("scan-secret", {
+    ...fakeStore([]),
+    async listActiveMasterPlans() {
+      throw new Error("private database error detail");
+    },
+  });
+  const response = await app.request("/api/internal/coach/rolling-scan", {
+    method: "POST",
+    headers: { "x-internal-token": "scan-secret" },
+  });
+  assert.equal(response.status, 500);
+  assert.deepEqual(await response.json(), { error: "rolling_scan_failed" });
 });

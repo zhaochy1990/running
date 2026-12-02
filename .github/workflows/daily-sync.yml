@@ -232,7 +232,7 @@ jobs:
           counts["enqueue_failed"] = enqueue_failed
           if failures:
               status = "partial_failure"
-          elif counts["rolling_enqueued"]:
+          elif any(counts[name] for name in ("rolling_enqueued", "adjust_enqueued", "maintenance_enqueued")):
               status = "dispatched"
           elif counts["already_enqueued"]:
               status = "replayed"
