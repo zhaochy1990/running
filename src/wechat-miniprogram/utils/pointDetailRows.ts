@@ -9,6 +9,9 @@ import { fmtShanghaiMdHm } from './format';
 /** 交易类型 → 中文文案（expire 为保留位；adjust 按方向分流，见下）。 */
 const TYPE_LABELS: Record<string, string> = {
   earn_checkin: '签到所得',
+  earn_register: '注册奖励',
+  earn_watch_bind: '首次绑表奖励',
+  earn_invite: '邀请好友奖励',
   redeem: '兑换扣除',
   expire: '过期扣除',
 };
@@ -48,6 +51,6 @@ export function toPointDetailRows(txs: PointTransaction[]): PointDetailRow[] {
     delta: `${t.amount >= 0 ? '+' : ''}${t.amount}`,
     positive: t.amount >= 0,
     ref: t.type === 'redeem' && t.ref ? `订单号 R-${t.ref}` : '',
-    remark: t.remark ?? '',
+    remark: t.type.startsWith('earn_') && t.type !== 'earn_checkin' && t.remark === TYPE_LABELS[t.type] ? '' : (t.remark ?? ''),
   }));
 }

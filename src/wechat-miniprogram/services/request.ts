@@ -33,6 +33,7 @@ const REDACT_KEYS = [
   'access_token',
   'refresh_token',
   'subject_token',
+  'invitation_token',
   'token',
 ];
 

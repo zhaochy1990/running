@@ -5,10 +5,11 @@
 //
 // redirect 语义与登录页 onLoad 的 sanitizeRedirect 一致：登录成功后 reLaunch 回目标页
 // （tab 页也可以，reLaunch 支持），不带则走登录页默认落点（新注册 onboarding / 老用户教练首页）。
-export function openLogin(redirect?: string): void {
-  const url = redirect
-    ? `/pages/login/login?redirect=${encodeURIComponent(redirect)}`
-    : '/pages/login/login';
+export function openLogin(redirect?: string, options?: { skipInvitation?: boolean }): void {
+  const params: string[] = [];
+  if (redirect) params.push(`redirect=${encodeURIComponent(redirect)}`);
+  if (options?.skipInvitation) params.push('skipInvitation=1');
+  const url = `/pages/login/login${params.length ? `?${params.join('&')}` : ''}`;
   wx.navigateTo({
     url,
     // 页面栈满（上限 10 层）等极端情况兜底 reLaunch

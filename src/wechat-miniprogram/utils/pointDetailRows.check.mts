@@ -23,6 +23,9 @@ const tx = (over: Partial<PointTransaction>): PointTransaction => ({
 
 // ── type → 文案映射（expire/adjust 留位）──
 eq(toPointDetailRows([tx({})])[0].label, '签到所得', 'earn_checkin label');
+eq(toPointDetailRows([tx({ type: 'earn_register', amount: 5 })])[0].label, '注册奖励', 'registration reward label');
+eq(toPointDetailRows([tx({ type: 'earn_watch_bind', amount: 5 })])[0].label, '首次绑表奖励', 'first watch reward label');
+eq(toPointDetailRows([tx({ type: 'earn_invite', amount: 10 })])[0].label, '邀请好友奖励', 'inviter reward label');
 eq(toPointDetailRows([tx({ type: 'redeem' })])[0].label, '兑换扣除', 'redeem label');
 eq(toPointDetailRows([tx({ type: 'expire' })])[0].label, '过期扣除', 'expire reserved slot');
 eq(toPointDetailRows([tx({ type: 'adjust', amount: 5 })])[0].label, '系统增加', 'adjust positive label');

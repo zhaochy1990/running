@@ -186,11 +186,15 @@ export async function wechatBindAccount(
 // 手机号 + 验证码绑定登录（wechat_phone_bind grant，ADR 0011）：手机号已注册
 // 则登录，未注册则自动创建手机号账号并绑定微信。成功后已登录并返回用户信息；
 // registered=true 表示本次新注册（上层进入手表绑定引导页）。失败抛中文错误。
-export async function wechatBindPhone(phone: string, code: string): Promise<PhoneBindResult> {
+export async function wechatBindPhone(phone: string, code: string, invitationToken?: string): Promise<PhoneBindResult> {
   // 入口日志：确认这一步真的发出去了（表格校验失败是根本不发请求的）
   console.log(`[auth] 手机号登录/注册 wechat_phone_bind phone=${phone} code=${code.length} 位`);
   try {
-    const tokens = await exchangeWechatCode('wechat_phone_bind', { phone, code });
+    const tokens = await exchangeWechatCode('wechat_phone_bind', {
+      phone,
+      code,
+      ...(invitationToken ? { invitation_token: invitationToken } : {}),
+    });
     console.log(
       `[auth] token 换取成功 registered=${tokens.registered === true}（下一步拉 /api/users/me）`,
     );

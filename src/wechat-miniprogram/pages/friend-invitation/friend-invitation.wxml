@@ -1,0 +1,48 @@
+<view class="invitation-page">
+  <view class="invitation-card friend-hero">
+    <image class="friend-hero__icon" src="/assets/branding/friend-invitation.png" mode="aspectFit" />
+    <view class="invitation-title">砺跑AI教练</view>
+    <view class="invitation-copy">连接跑表，查看训练与恢复。和 AI 教练聊训练目标，制定适合你的跑步计划。</view>
+  </view>
+
+  <view wx:if="{{account === 'loading'}}" class="invitation-card">
+    <view class="invitation-copy">正在加载…</view>
+  </view>
+
+  <view wx:elif="{{account === 'guest'}}" class="invitation-card">
+    <view class="invitation-heading">新人奖励</view>
+    <view class="invitation-copy">首次注册得 5 积分，首次成功绑定手表再得 5 积分。</view>
+    <view wx:if="{{invitation === 'accepted'}}" class="invitation-copy">已接受邀请，请在凭证有效期内完成首次注册。</view>
+    <view wx:elif="{{invitation === 'invalid'}}" class="invitation-copy">这份邀请已失效，你可以照常注册并获得新人奖励。</view>
+    <view wx:elif="{{invitation === 'unavailable'}}" class="invitation-copy">暂时无法确认邀请，可以重试或直接注册。</view>
+    <button wx:if="{{invitation === 'valid' || invitation === 'accepted'}}" class="invitation-button" loading="{{accepting}}" disabled="{{accepting}}" bindtap="onAccept">{{invitation === 'accepted' ? '继续注册或登录' : '接受邀请'}}</button>
+    <button wx:elif="{{invitation === 'checking'}}" class="invitation-button" loading disabled>正在检查邀请</button>
+    <button wx:elif="{{invitation === 'unavailable'}}" class="invitation-button invitation-button--secondary" bindtap="onReload">重试邀请</button>
+    <button wx:else class="invitation-button" bindtap="onOrdinaryLogin">注册或登录</button>
+    <view wx:if="{{invitation === 'valid' || invitation === 'checking' || invitation === 'accepted' || invitation === 'unavailable'}}" class="invitation-link" bindtap="onOrdinaryLogin" aria-role="button">直接注册或登录</view>
+  </view>
+
+  <view wx:else class="invitation-card">
+    <view class="invitation-heading">我的新人奖励</view>
+    <view wx:if="{{rewards === 'ready'}}">
+      <view class="reward-row">
+        <text>注册奖励</text>
+        <text class="{{registeredPoints ? 'reward-earned' : 'reward-pending'}}">{{registeredPoints ? '+' + registeredPoints + ' 积分 · 已到账' : '暂未到账'}}</text>
+      </view>
+      <view class="reward-row">
+        <text>首次绑表奖励</text>
+        <text class="{{watchPoints ? 'reward-earned' : 'reward-pending'}}">{{watchPoints ? '+' + watchPoints + ' 积分 · 已到账' : (watchReady ? '暂未到账' : '待首次绑表')}}</text>
+      </view>
+      <button wx:if="{{!watchReady && !watchPoints}}" class="invitation-button" bindtap="onBindWatch">去绑定手表</button>
+      <view wx:if="{{!registeredPoints || (watchReady && !watchPoints)}}" class="invitation-link" bindtap="onReload" aria-role="button">刷新到账状态</view>
+    </view>
+    <view wx:elif="{{rewards === 'loading'}}" class="invitation-copy">正在查询积分到账状态…</view>
+    <view wx:else>
+      <view class="invitation-copy">暂时无法查询积分到账状态。</view>
+      <view class="invitation-link" bindtap="onReload" aria-role="button">重新查询</view>
+    </view>
+    <view class="invitation-link" bindtap="onPoints" aria-role="button">查看积分明细</view>
+  </view>
+
+  <button class="invitation-button invitation-button--secondary" bindtap="onHome">{{account === 'member' ? '进入砺跑' : '先看看砺跑'}}</button>
+</view>

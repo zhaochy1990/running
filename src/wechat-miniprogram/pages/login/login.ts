@@ -1,5 +1,6 @@
 import { sendBindPhoneCode, wechatBindAccount, wechatBindPhone } from '../../services/auth';
 import { userStore } from '../../store/index';
+import { clearPendingInvitation, FRIEND_INVITATION_PATH, friendInvitationPath, getPendingInvitation } from '../../utils/friendInvitation';
 import { friendlyApiError } from '../../utils/friendlyError';
 import { sanitizeRedirect } from '../../utils/redirect';
 import { defaultShareAppMessage, defaultShareTimeline } from '../../utils/share';
@@ -59,6 +60,9 @@ interface LoginPageHandlers {
   navigateAfterLogin(registered: boolean): void;
   /** 登录回跳目标（sanitizeRedirect 校验过的完整 path+query），空串 = 无回跳 */
   _redirect?: string;
+  _pendingInvitation?: ReturnType<typeof getPendingInvitation>;
+  _fromFriendCard?: boolean;
+  _skipInvitation?: boolean;
 }
 
 // 倒计时 timer（页面实例卸载时清理，避免残留定时器）
@@ -96,7 +100,12 @@ Page<LoginPageData, LoginPageHandlers>({
 
   onLoad(options: Record<string, string | undefined>) {
     this._redirect = sanitizeRedirect(options.redirect);
-    if (this._redirect) console.log(`[login] 带回跳参数：${this._redirect}`);
+    this._skipInvitation = options.skipInvitation === '1';
+    this._fromFriendCard = this._redirect.startsWith(`${FRIEND_INVITATION_PATH}?`);
+    if (this._fromFriendCard && !this._skipInvitation) {
+      const pending = getPendingInvitation();
+      if (pending && this._redirect === friendInvitationPath(pending.code)) this._pendingInvitation = pending;
+    }
   },
 
   // 登录成功后的统一落点（issue #702）：新注册一律先进 onboarding（资料必填，
@@ -255,12 +264,14 @@ Page<LoginPageData, LoginPageHandlers>({
     this.setData({ loading: true, errorMsg: '' });
     console.log(`[login] 点「立即登录」(邮箱 tab) email=${email}`);
     try {
+      const pendingInvitation = getPendingInvitation();
       const result = await wechatBindAccount(email, password);
       if (!result.ok) {
         console.warn('[login] 邮箱绑定返回 ok=false（未进入已登录态）');
         return;
       }
       userStore.setUser(result.user);
+      if (pendingInvitation) clearPendingInvitation(pendingInvitation.token);
       console.log('[login] 邮箱绑定登录成功');
       wx.showToast({ title: '登录成功', icon: 'success' });
       setTimeout(() => this.navigateAfterLogin(false), 1000);
@@ -299,7 +310,11 @@ Page<LoginPageData, LoginPageHandlers>({
 
     this.setData({ loading: true, errorMsg: '' });
     try {
-      const result = await wechatBindPhone(phone, code);
+      const pending = this._fromFriendCard && !this._skipInvitation ? this._pendingInvitation : getPendingInvitation();
+      const invitation = !this._skipInvitation && pending && pending.expiresAt > Date.now() ? pending : undefined;
+      const result = await wechatBindPhone(phone, code, invitation?.token);
+      if (pending) clearPendingInvitation(pending.token);
+      if (result.registered && invitation) this._redirect = friendInvitationPath(invitation.code);
       userStore.setUser(result.user);
       console.log(
         `[login] 登录成功 registered=${result.registered}` +

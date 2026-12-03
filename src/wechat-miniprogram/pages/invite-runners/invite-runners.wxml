@@ -1,0 +1,47 @@
+<view class="invitation-page">
+  <view class="invitation-card invite-hero">
+    <view class="invite-hero__header">
+      <view class="invitation-title">我的邀请</view>
+      <button class="invite-rules-button" aria-label="邀请规则" hover-class="none" bindtap="onRulesOpen">？</button>
+    </view>
+    <view wx:if="{{status === 'ready'}}" class="invite-stats">
+      <view class="invite-stat">
+        <view class="invite-stat__value">{{successfulInvites}}</view>
+        <view class="invite-stat__label">成功邀请人数</view>
+      </view>
+      <view class="invite-stat">
+        <view class="invite-stat__value">{{rewardPoints}}</view>
+        <view class="invite-stat__label">累计奖励积分</view>
+      </view>
+    </view>
+    <view wx:elif="{{status === 'loading'}}" class="invitation-copy">正在加载邀请记录…</view>
+    <view wx:elif="{{status === 'guest'}}" class="invitation-copy">登录后查看你的邀请记录。</view>
+    <view wx:else class="invitation-copy">邀请记录暂时无法加载。</view>
+  </view>
+
+  <view class="invitation-card">
+    <view class="invitation-heading">微信好友邀请</view>
+    <view class="invitation-copy">好友首次注册，你得 10 积分。新用户注册得 5 积分，首次绑表再得 5 积分。</view>
+    <button wx:if="{{status === 'guest'}}" class="invitation-button" bindtap="onLogin">登录后邀请</button>
+    <button wx:elif="{{status === 'error' || codeError}}" class="invitation-button invitation-button--secondary" bindtap="load">重新加载</button>
+    <button wx:elif="{{code}}" class="invitation-button" open-type="share">邀请微信好友</button>
+    <button wx:else class="invitation-button" loading disabled>正在准备邀请卡</button>
+  </view>
+
+  <view wx:if="{{rulesVisible}}" class="invite-rules-mask" bindtap="onRulesClose">
+    <view class="invite-rules" catchtap="noop">
+      <view class="invitation-heading">邀请跑友规则</view>
+      <scroll-view class="invite-rules__body" scroll-y>
+        <view class="invite-rules__section">怎么邀请</view>
+        <view class="invitation-copy">登录后即可发送微信好友卡，邀请人数不限。好友可先了解砺跑，主动接受后会在原设备保留 7 天。换设备或超过 7 天，可重新打开原卡继续。</view>
+        <view class="invite-rules__section">怎么算成功</view>
+        <view class="invitation-copy">好友在有效期内通过邀请首次注册，你得 10 积分。转发原卡仍归属原邀请人。每位新用户只归属一位邀请人，已有账号登录、邀请自己或使用无效邀请均不发邀请奖励。</view>
+        <view class="invite-rules__section">新人能得多少</view>
+        <view class="invitation-copy">每个账号首次注册得 5 积分，首次成功绑定手表再得 5 积分。可稍后绑表，解绑、重绑或绑定第二块手表不会重复发奖。邀请失效也可照常注册并获得新人奖励。</view>
+        <view class="invite-rules__section">积分在哪里看</view>
+        <view class="invitation-copy">积分自动入账，在「每日签到 → 我的积分 → 明细」查看。到账有延迟时可稍后刷新。积分可在积分商城兑换指定商品，无现金价值。</view>
+      </scroll-view>
+      <button class="invitation-button" hover-class="none" catchtap="onRulesClose">知道了</button>
+    </view>
+  </view>
+</view>

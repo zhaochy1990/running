@@ -13,6 +13,8 @@
     "pages/profile/profile",
     "pages/pace-calculator/pace-calculator",
     "pages/checkin/checkin",
+    "pages/invite-runners/invite-runners",
+    "pages/friend-invitation/friend-invitation",
     "pages/profile-edit/profile-edit",
     "pages/training-status/training-status",
     "pages/training-plan/training-plan",
