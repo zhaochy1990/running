@@ -14,6 +14,7 @@ func (s *Store) applyNewcomerBackfill(ctx context.Context, report *NewcomerBackf
 	if err != nil {
 		return err
 	}
+	eligibleAccountQuery := report.Options.authAccountsQuery() + " AND u.id = ? FOR SHARE OF u"
 	for _, id := range ids {
 		row := excludedNewcomerBackfillRow(id)
 		err := db.Transaction(func(tx *gorm.DB) error {
@@ -23,7 +24,7 @@ func (s *Store) applyNewcomerBackfill(ctx context.Context, report *NewcomerBackf
 			}
 
 			var eligibleID string
-			if err := tx.Raw(backfillAuthAccounts+" AND u.id = ?", report.Options.Before, id).Scan(&eligibleID).Error; err != nil {
+			if err := tx.Raw(eligibleAccountQuery, report.Options.Before, id).Scan(&eligibleID).Error; err != nil {
 				return err
 			}
 			if eligibleID == "" {
@@ -57,7 +58,7 @@ func (s *Store) applyNewcomerBackfill(ctx context.Context, report *NewcomerBackf
 				reward.tier.Status = "awarded"
 				reward.tier.LedgerID, reward.tier.Ref = ledger.ID, ledger.Ref
 			}
-			return nil
+			return row.readBalance(tx)
 		})
 		if err != nil {
 			report.HasMore = true

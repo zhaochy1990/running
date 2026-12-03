@@ -48,6 +48,7 @@ func newPointsBackfillCmd() *cobra.Command {
 		},
 	}
 	flags := cmd.Flags()
+	flags.StringVar(&options.AuthSchema, "auth-schema", "", "Auth schema on the same MySQL instance, for example auth_testing")
 	flags.StringVar(&before, "before", "", "include accounts registered strictly before this RFC3339 timestamp")
 	flags.StringVar(&options.FromUser, "from-user", "", "first account UUID to include")
 	flags.StringVar(&options.ThroughUser, "through-user", "", "last account UUID to include")

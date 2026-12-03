@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"regexp"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,6 +17,7 @@ const (
 )
 
 type NewcomerBackfillOptions struct {
+	AuthSchema  string    `json:"auth_schema"`
 	Before      time.Time `json:"before"`
 	FromUser    string    `json:"from_user,omitempty"`
 	ThroughUser string    `json:"through_user,omitempty"`
@@ -41,6 +43,7 @@ type NewcomerBackfillTier struct {
 
 type NewcomerBackfillRow struct {
 	UserID   string               `json:"user_id"`
+	Balance  *int                 `json:"balance,omitempty"`
 	Register NewcomerBackfillTier `json:"register"`
 	Watch    NewcomerBackfillTier `json:"watch"`
 }
@@ -57,12 +60,17 @@ type NewcomerBackfillReport struct {
 	HasMore       bool                    `json:"has_more"`
 }
 
-const backfillAuthAccounts = `SELECT u.id FROM auth.auth_users u
-	WHERE u.is_active = TRUE AND u.user_type = 'regular' AND u.created_at < ?
-	AND REGEXP_LIKE(u.id, '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', 'c')
-	AND u.id <> '00000000-0000-0000-0000-000000000000'
-	AND (EXISTS (SELECT 1 FROM auth.auth_accounts a WHERE a.user_id = u.id)
-		OR EXISTS (SELECT 1 FROM auth.auth_user_wechat_links w WHERE w.user_id = u.id))`
+var mysqlSchemaIdentifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
+
+func (o NewcomerBackfillOptions) authAccountsQuery() string {
+	return fmt.Sprintf(`SELECT u.id FROM %[1]s.auth_users u
+		WHERE u.is_active = TRUE AND u.user_type = 'regular' AND u.created_at < ?
+		AND REGEXP_LIKE(u.id, '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', 'c')
+		AND u.id <> '00000000-0000-0000-0000-000000000000'
+		AND (EXISTS (SELECT 1 FROM %[1]s.auth_accounts a WHERE a.user_id = u.id)
+			OR EXISTS (SELECT 1 FROM %[1]s.auth_user_wechat_links w WHERE w.user_id = u.id))`,
+		"`"+o.AuthSchema+"`")
+}
 
 func (s *Store) BackfillNewcomerPoints(ctx context.Context, options NewcomerBackfillOptions) (*NewcomerBackfillReport, error) {
 	options.Before = options.Before.UTC()
@@ -101,6 +109,9 @@ func (s *Store) BackfillNewcomerPoints(ctx context.Context, options NewcomerBack
 }
 
 func (o NewcomerBackfillOptions) validate() error {
+	if !mysqlSchemaIdentifier.MatchString(o.AuthSchema) {
+		return fmt.Errorf("a valid Auth MySQL schema name is required")
+	}
 	if o.Before.IsZero() || o.Before.After(time.Now()) {
 		return fmt.Errorf("a historical registration cutoff is required")
 	}
@@ -126,7 +137,7 @@ func (o NewcomerBackfillOptions) validate() error {
 
 func (r *NewcomerBackfillReport) candidates(tx *gorm.DB) ([]string, error) {
 	o := r.Options
-	query := backfillAuthAccounts
+	query := o.authAccountsQuery()
 	args := []any{o.Before}
 	if o.FromUser != "" {
 		query += " AND u.id >= ?"
@@ -152,13 +163,27 @@ func (r *NewcomerBackfillReport) candidates(tx *gorm.DB) ([]string, error) {
 }
 
 func previewNewcomerBackfillRow(tx *gorm.DB, userID string) (NewcomerBackfillRow, error) {
-	var erased bool
-	err := tx.Raw("SELECT EXISTS (SELECT 1 FROM manual_strength_write_fences WHERE subject_digest = ? AND erased)",
-		accountWriteOwnerDigest(userID)).Scan(&erased).Error
-	if err != nil || erased {
+	var erased int64
+	err := tx.Model(&accountWriteFence{}).Where("subject_digest = ? AND erased = TRUE",
+		accountWriteOwnerDigest(userID)).Count(&erased).Error
+	if err != nil || erased > 0 {
 		return excludedNewcomerBackfillRow(userID), err
 	}
-	return readNewcomerBackfillRow(tx, userID)
+	row, err := readNewcomerBackfillRow(tx, userID)
+	if err != nil {
+		return row, err
+	}
+	err = row.readBalance(tx)
+	return row, err
+}
+
+func (row *NewcomerBackfillRow) readBalance(tx *gorm.DB) error {
+	balance, err := readBalance(tx, row.UserID)
+	if err != nil {
+		return err
+	}
+	row.Balance = &balance
+	return nil
 }
 
 func readNewcomerBackfillRow(tx *gorm.DB, userID string) (NewcomerBackfillRow, error) {
@@ -167,28 +192,57 @@ func readNewcomerBackfillRow(tx *gorm.DB, userID string) (NewcomerBackfillRow, e
 		Register: NewcomerBackfillTier{Status: "eligible", Evidence: "auth_account", Points: registrationRewardPoints},
 		Watch:    NewcomerBackfillTier{Status: "eligible", Points: firstWatchBindingRewardPoints},
 	}
+	var evidence struct {
+		WatchEvidence string
+		LastSync      *string
+	}
 	err := tx.Raw(`SELECT CASE
-		WHEN EXISTS (SELECT 1 FROM provider_credentials WHERE user_id = ? AND provider IN ('coros', 'garmin') AND LENGTH(secret) > 0)
-			THEN 'current_credential'
+		WHEN EXISTS (
+			SELECT 1 FROM provider_credentials pc
+			WHERE pc.user_id = ? AND CASE WHEN JSON_VALID(CONVERT(pc.secret USING utf8mb4)) THEN
+				CASE pc.provider
+					WHEN 'coros' THEN JSON_SCHEMA_VALID(
+						'{"type":"object","required":["access_token"],"properties":{"access_token":{"type":"string","minLength":1}}}',
+						CONVERT(pc.secret USING utf8mb4))
+					WHEN 'garmin' THEN JSON_SCHEMA_VALID(
+						'{"type":"object","required":["oauth1"],"properties":{"oauth1":{"type":"object","required":["oauth_token","oauth_token_secret"],"properties":{"oauth_token":{"type":"string","minLength":1},"oauth_token_secret":{"type":"string","minLength":1}}}}}',
+						CONVERT(pc.secret USING utf8mb4))
+					ELSE FALSE END
+				ELSE FALSE END
+		) THEN 'current_credential'
 		WHEN EXISTS (SELECT 1 FROM first_watch_bindings WHERE user_id = ?)
 			THEN 'first_binding'
-		WHEN EXISTS (SELECT 1 FROM watch_binding_state WHERE user_id = ?
-			AND provider IN ('coros', 'garmin') AND provider_account_id <> '')
+		WHEN EXISTS (SELECT 1 FROM watch_binding_state b WHERE b.user_id = ?
+			AND b.provider IN ('coros', 'garmin') AND b.provider_account_id <> ''
+			AND NOT EXISTS (SELECT 1 FROM provider_credentials pc WHERE pc.user_id = b.user_id))
 			THEN 'stored_binding_identity'
 		WHEN EXISTS (
 			SELECT 1 FROM onboarding_sync_sessions s JOIN onboarding_sync_work_items i ON i.session_id = s.session_id
 			WHERE s.user_id = ? AND s.provider IN ('coros', 'garmin') AND s.binding_revision > 0
-			AND i.kind IN ('activities', 'health', 'dashboard') AND i.status = 'done'
+			AND i.kind IN ('activities', 'health', 'dashboard')
 			AND i.fetch_credential LIKE CONCAT(s.provider, ':v1:range:', i.kind, ':%')
+			AND (i.status = 'done' OR (i.stage = 'recent' AND i.kind = 'activities' AND i.status = 'gap'
+				AND REGEXP_LIKE(i.fetch_credential, ':n=[1-9][0-9]*$')))
 		) THEN 'completed_provider_fetch'
 		WHEN EXISTS (SELECT 1 FROM watch_binding_state WHERE user_id = ?)
 			OR EXISTS (SELECT 1 FROM provider_credentials WHERE user_id = ?)
 			OR EXISTS (SELECT 1 FROM onboarding_sync_sessions WHERE user_id = ?)
 			OR EXISTS (SELECT 1 FROM user_onboarding WHERE user_id = ? AND watch_ready = TRUE)
 			THEN 'unverified_hint'
-		ELSE 'none' END`, userID, userID, userID, userID, userID, userID, userID, userID).Scan(&row.Watch.Evidence).Error
+		ELSE 'none' END AS watch_evidence,
+		(SELECT value FROM sync_meta WHERE user_id = ? AND meta_key = ?) AS last_sync`,
+		userID, userID, userID, userID, userID, userID, userID, userID, userID, MetaKeyLastSyncTime).Scan(&evidence).Error
 	if err != nil {
 		return row, err
+	}
+	row.Watch.Evidence = evidence.WatchEvidence
+	if evidence.LastSync != nil && (row.Watch.Evidence == "none" || row.Watch.Evidence == "unverified_hint") {
+		syncedAt, err := time.Parse(time.RFC3339, *evidence.LastSync)
+		if err == nil && syncedAt.UTC().Format(time.RFC3339) == *evidence.LastSync {
+			row.Watch.Evidence = "last_successful_watch_sync"
+		} else {
+			row.Watch.Evidence = "unverified_hint"
+		}
 	}
 	switch row.Watch.Evidence {
 	case "unverified_hint":
