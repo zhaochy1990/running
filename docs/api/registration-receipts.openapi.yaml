@@ -1,0 +1,62 @@
+openapi: 3.0.3
+info:
+  title: 砺跑注册回执
+  version: 1.0.0
+paths:
+  /api/internal/registration-receipts:
+    post:
+      operationId: settleRegistrationReceipt
+      summary: 结算首次注册奖励
+      description: >-
+        Auth 在实际创建账号及初始身份关联成功后，通过内部链路发送回执。
+        running 按账号将注册奖励 5 分、积分流水与回执在同一事务中入账。
+        重试使用相同的回执。已结算或已注销的账号返回 204。
+      security:
+        - internalToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegistrationReceipt'
+      responses:
+        '204':
+          description: 已结算、已接收或账号已注销
+        '400':
+          description: 回执格式错误
+        '401':
+          description: 缺少有效凭据
+        '403':
+          description: 仅允许内部服务调用
+        '409':
+          description: 该事件标识已用于另一个账号
+        '500':
+          description: 结算失败，Auth 可重试
+        '503':
+          description: 结算服务未就绪，Auth 可重试
+components:
+  securitySchemes:
+    internalToken:
+      type: apiKey
+      in: header
+      name: X-Internal-Token
+  schemas:
+    RegistrationReceipt:
+      type: object
+      required: [event_id, user_id, registered_at]
+      properties:
+        event_id:
+          type: string
+          format: uuid
+          description: Auth 持久化的稳定事件标识。同一回执的每次投递使用同一个标识。
+        user_id:
+          type: string
+          format: uuid
+          description: Auth 创建的砺跑账号 ID。
+        registered_at:
+          type: string
+          format: date-time
+          description: 实际注册时间，Auth 使用 UTC 发送。
+        invitation_token:
+          type: string
+          description: 原样透传的可选好友邀请凭证，未提供时省略。该字段独立于 Auth 的 invite_code。

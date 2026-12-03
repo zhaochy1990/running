@@ -622,6 +622,7 @@ func TestDeleteUserData_CoversSensitiveTables(t *testing.T) {
 		st.AutoMigrateHomeCity,
 		st.AutoMigratePlanAdjustment,
 		st.AutoMigratePlanInjury,
+		st.AutoMigratePoints,
 		st.AutoMigrateOnboardingSync, // first-sync tables (devops#1006/#1009)
 	} {
 		if err := migrate(ctx); err != nil {
@@ -789,8 +790,22 @@ func TestDeleteUserData_CoversSensitiveTables(t *testing.T) {
 		}
 	}
 
+	receipt := RegistrationReceipt{
+		UserID: deletedUID, EventID: uuid.NewString(), RegisteredAt: now, InvitationToken: "registration-invitation",
+	}
+	if err := st.SettleRegistrationReceipt(ctx, receipt); err != nil {
+		t.Fatalf("settle registration receipt: %v", err)
+	}
 	if err := st.DeleteUserData(ctx, deletedUID); err != nil {
 		t.Fatalf("DeleteUserData: %v", err)
+	}
+
+	if err := st.SettleRegistrationReceipt(ctx, receipt); err != nil {
+		t.Fatalf("acknowledge delayed receipt for erased account: %v", err)
+	}
+	page, err := st.ListPointTransactions(ctx, deletedUID, "", 10)
+	if err != nil || page.Balance != 0 || len(page.Items) != 0 {
+		t.Fatalf("delayed receipt recreated points for erased account: %+v, %v", page, err)
 	}
 
 	count := func(model any, query string, args ...any) int64 {
@@ -801,6 +816,10 @@ func TestDeleteUserData_CoversSensitiveTables(t *testing.T) {
 		}
 		return n
 	}
+	if got := count(&RegistrationReceipt{}, "user_id = ?", deletedUID); got != 0 {
+		t.Fatalf("registration receipt survived erasure: %d rows", got)
+	}
+
 	if n := count(&AbilitySnapshot{}, "user_id = ?", deletedUID); n != 0 {
 		t.Errorf("ability_snapshot rows survived: %d", n)
 	}

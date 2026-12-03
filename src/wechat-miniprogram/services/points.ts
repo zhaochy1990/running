@@ -142,8 +142,7 @@ export function listRedemptions(cursor?: string): Promise<RedemptionsResponse> {
   return http.get<RedemptionsResponse>(`/api/users/me/points/redemptions${qs}`);
 }
 
-/** 流水类型（storage/point_models.go：earn_checkin/redeem V1 产生，expire/adjust 留位）。 */
-export type PointTransactionType = 'earn_checkin' | 'redeem' | 'expire' | 'adjust';
+export type PointTransactionType = 'earn_checkin' | 'earn_register' | 'redeem' | 'expire' | 'adjust';
 
 /** GET /api/users/me/points 流水单项（#883 契约）。 */
 export interface PointTransaction {
@@ -151,7 +150,6 @@ export interface PointTransaction {
   type: PointTransactionType;
   /** 已带符号：earn_checkin 正 / redeem 负（storage/points.go 写入时定号）。 */
   amount: number;
-  /** redeem = 订单号（UUID，页面渲染 R- 前缀）；其余为空。 */
   ref: string;
   remark?: string | null;
   created_at: string;

@@ -274,11 +274,7 @@ func (s *Store) AdminAdjustPointBalance(ctx context.Context, userID string, amou
 		// ON DUPLICATE KEY UPDATE, and it bootstraps the row for a user who
 		// never earned (first insert lands at balance=amount). No balance
 		// guard by design — this is the欠账 write (see package doc).
-		if err := tx.Exec(
-			"INSERT INTO user_points (user_id, balance, updated_at) VALUES (?, ?, ?) "+
-				"ON DUPLICATE KEY UPDATE balance = balance + VALUES(balance), updated_at = VALUES(updated_at)",
-			uid, amount, nowUTC,
-		).Error; err != nil {
+		if err := addPointBalance(tx, uid, amount, nowUTC); err != nil {
 			return err
 		}
 		ledger := &PointTransaction{
