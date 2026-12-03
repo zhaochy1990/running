@@ -27,6 +27,7 @@ func (PointTransaction) TableName() string { return "point_transactions" }
 const (
 	PointTypeEarnRegister  = "earn_register"
 	PointTypeEarnWatchBind = "earn_watch_bind"
+	PointTypeEarnInvite    = "earn_invite"
 	PointTypeEarnCheckin   = "earn_checkin"
 	PointTypeRedeem        = "redeem"
 	PointTypeExpire        = "expire" // reserved, V1 never produces it

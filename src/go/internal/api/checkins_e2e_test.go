@@ -68,6 +68,7 @@ func newCheckInE2EServerWithConfig(t *testing.T, configure func(*Config, *storag
 		UserStore:            store,
 		CheckInStore:         store,
 		RegistrationReceipts: store,
+		FriendInvitations:    store,
 	}
 	if configure != nil {
 		configure(&cfg, store)

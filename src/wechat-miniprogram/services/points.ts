@@ -142,7 +142,7 @@ export function listRedemptions(cursor?: string): Promise<RedemptionsResponse> {
   return http.get<RedemptionsResponse>(`/api/users/me/points/redemptions${qs}`);
 }
 
-export type PointTransactionType = 'earn_checkin' | 'earn_register' | 'earn_watch_bind' | 'redeem' | 'expire' | 'adjust';
+export type PointTransactionType = 'earn_checkin' | 'earn_register' | 'earn_watch_bind' | 'earn_invite' | 'redeem' | 'expire' | 'adjust';
 
 /** GET /api/users/me/points 流水单项（#883 契约）。 */
 export interface PointTransaction {

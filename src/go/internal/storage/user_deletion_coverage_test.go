@@ -52,8 +52,10 @@ func TestDeleteUserData_CoversEveryUserOwnedTable(t *testing.T) {
 	// DeleteUserData's per-user sweep.
 	intentional := map[string]string{
 		// Provenance tables are removed by `user_id = ? OR created_by = ?`.
-		"jobs":          "created_by provenance",
-		"pipeline_runs": "created_by provenance",
+		"jobs":                           "created_by provenance",
+		"pipeline_runs":                  "created_by provenance",
+		"friend_invitation_attributions": "deletion on either side of the invitation",
+		"friend_invitation_codes":        "deleted when account writes are revoked",
 		// The audit trail is the record OF the deletion and must survive it.
 		"user_deletion_audit": "deletion audit trail",
 		// The explicit historical-recompute run rows are deleted by a

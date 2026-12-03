@@ -73,7 +73,7 @@ type checkInStatusResponse struct {
 
 type pointTransactionResponse struct {
 	ID        string  `json:"id"`
-	Type      string  `json:"type" enums:"earn_checkin,redeem,expire,adjust,earn_register,earn_watch_bind"`
+	Type      string  `json:"type" enums:"earn_checkin,redeem,expire,adjust,earn_register,earn_watch_bind,earn_invite"`
 	Amount    int     `json:"amount"`
 	Ref       string  `json:"ref"`
 	Remark    *string `json:"remark"`

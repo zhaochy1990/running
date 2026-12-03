@@ -37,6 +37,8 @@ type fakeUserStore struct {
 	deleteErr     error
 	deletedUser   string
 	finalizeCalls int
+
+	erasureStartedFor string
 }
 
 func newFakeUserStore() *fakeUserStore {
@@ -175,6 +177,11 @@ func (f *fakeUserStore) FinalizeOnboardingRun(_ context.Context, uid string) (bo
 	now := time.Now().UTC()
 	o.CompletedAt = &now
 	return true, nil
+}
+
+func (f *fakeUserStore) StartUserDataErasure(_ context.Context, uid string) error {
+	f.erasureStartedFor = uid
+	return nil
 }
 
 func (f *fakeUserStore) DeleteUserData(_ context.Context, uid string) error {
@@ -391,6 +398,26 @@ func TestDeleteAccount_AlreadyMissingInAuthStillDeletesData(t *testing.T) {
 	w := h.do(http.MethodDelete, "/api/users/me", "", h.bearer(t, testSub))
 	if w.Code != http.StatusNoContent || h.store.deletedUser != testSub {
 		t.Fatalf("code/deleted = %d/%q, want 204/%q", w.Code, h.store.deletedUser, testSub)
+	}
+}
+
+func TestDeleteAccount_DistinguishesExpiredAuthTokenFromDeletedIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		code   string
+		status int
+		erased bool
+	}{
+		{code: "invalid_token", status: http.StatusUnauthorized},
+		{code: "unauthorized", status: http.StatusNoContent, erased: true},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			h := newUserHarness(t, FeatureConfig{})
+			h.accountAuth.err = codedHTTPError{status: http.StatusUnauthorized, code: tc.code}
+			w := h.do(http.MethodDelete, "/api/users/me", "", h.bearer(t, testSub))
+			if w.Code != tc.status || (h.store.erasureStartedFor == testSub) != tc.erased || (h.store.deletedUser == testSub) != tc.erased {
+				t.Fatalf("code = %d, erasure started for %q, data deleted for %q", w.Code, h.store.erasureStartedFor, h.store.deletedUser)
+			}
+		})
 	}
 }
 

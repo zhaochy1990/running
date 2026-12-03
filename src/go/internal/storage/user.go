@@ -323,6 +323,26 @@ func deletionTableName(model any) string {
 	return fmt.Sprintf("%T", model)
 }
 
+func (s *Store) StartUserDataErasure(ctx context.Context, userID string) error {
+	uid, err := canonicalUserID(userID)
+	if err != nil {
+		return err
+	}
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return startUserDataErasure(tx, uid)
+	})
+}
+
+func startUserDataErasure(tx *gorm.DB, userID string) error {
+	if err := revokeAccountWrites(tx, userID); err != nil {
+		return fmt.Errorf("storage: revoke account writes: %w", err)
+	}
+	if err := tx.Where("user_id = ?", userID).Delete(&friendInvitationCode{}).Error; err != nil {
+		return fmt.Errorf("storage: delete friend invitation code: %w", err)
+	}
+	return nil
+}
+
 // DeleteUserData removes every row owned by userID in one transaction. The
 // explicit model list is intentional: this schema has no cross-table cascade,
 // and keeping deletion in storage makes new user-owned tables visible in review.
@@ -335,8 +355,8 @@ func (s *Store) DeleteUserData(ctx context.Context, userID string) error {
 	models := userOwnedDeletionModels
 
 	if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := revokeAccountWrites(tx, uid); err != nil {
-			return fmt.Errorf("storage: revoke account writes: %w", err)
+		if err := startUserDataErasure(tx, uid); err != nil {
+			return err
 		}
 
 		// The body-composition segment table has no user_id column, so it must be
@@ -438,6 +458,10 @@ func (s *Store) DeleteUserData(ctx context.Context, userID string) error {
 		// column keeps surfacing a deleted user's name to teammates.
 		if err := tx.Where("owner_user_id = ? OR liker_user_id = ?", uid, uid).Delete(&TeamLike{}).Error; err != nil {
 			return fmt.Errorf("storage: delete team likes: %w", err)
+		}
+
+		if err := tx.Where("user_id = ? OR inviter_user_id = ?", uid, uid).Delete(&friendInvitationAttribution{}).Error; err != nil {
+			return fmt.Errorf("storage: delete friend invitation attributions: %w", err)
 		}
 
 		for _, model := range models {

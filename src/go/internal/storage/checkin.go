@@ -59,6 +59,7 @@ func (s *Store) AutoMigrateCheckIn(ctx context.Context) error {
 // devops#909 adds point_product_skus and the products.spec_mode column).
 func (s *Store) AutoMigratePoints(ctx context.Context) error {
 	if err := s.db.WithContext(ctx).AutoMigrate(&PointTransaction{}, &UserPoint{}, &RegistrationReceipt{}, &FirstWatchBinding{}, &accountWriteFence{},
+		&friendInvitationCode{}, &friendInvitationAttribution{},
 		&PointProduct{}, &PointRedemption{}, &PointProductSku{}); err != nil {
 		return fmt.Errorf("storage: automigrate points: %w", err)
 	}
