@@ -31,7 +31,7 @@
     <symbol id="stride-icon-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
     <symbol id="stride-icon-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></symbol>
   </svg>
-<div class="viz-dotted-background" id="stride-plan-preview">
+<div class="viz-dotted-background" id="stride-plan-preview" role="dialog" aria-modal="true" aria-labelledby="stride-sheet-title" aria-describedby="stride-sheet-message">
   <div class="stride-demo" role="group" aria-label="切换演示场景">
     <button class="cursor-interaction" type="button" data-scenario="plan" aria-pressed="true">课表更新 · Q</button>
     <button class="cursor-interaction" type="button" data-scenario="long" aria-pressed="false">课表更新 · L</button>
@@ -152,7 +152,7 @@
     <span class="stride-home-indicator" aria-hidden="true"></span>
 
     <div class="stride-overlay" data-overlay>
-      <section class="stride-sheet" role="dialog" aria-modal="true" aria-labelledby="stride-sheet-title" aria-describedby="stride-sheet-message" tabindex="-1" data-sheet>
+      <section class="stride-sheet" tabindex="-1" data-sheet>
         <div class="stride-handle" data-handle aria-hidden="true"></div>
         <div class="stride-sheet-content">
           <span class="stride-coach-mark" aria-hidden="true"><svg aria-hidden="true"><use href="#stride-icon-messages-square"></use></svg></span>
@@ -237,7 +237,7 @@
     box-shadow: 0 14px 36px rgba(42, 48, 60, 0.11);
   }
   #stride-plan-preview .stride-screen { min-height: 606px; display: flex; flex-direction: column; }
-  #stride-plan-preview .stride-screen[data-screen="chat"] { min-height: 669px; }
+  #stride-plan-preview .stride-screen[data-screen="chat"] { height: 669px; min-height: 0; }
   #stride-plan-preview .stride-status { display: flex; justify-content: space-between; align-items: center; padding: 13px 22px 2px; font-size: 13px; font-weight: 700; }
   #stride-plan-preview .stride-status-icons { display: flex; gap: 5px; align-items: center; }
   #stride-plan-preview .stride-status-icons svg { width: 14px; height: 14px; }
@@ -255,7 +255,8 @@
   #stride-plan-preview .stride-nav-mark { display: grid; place-items: center; width: 44px; }
   #stride-plan-preview .stride-capsule { display: flex; align-items: center; justify-content: center; gap: 8px; height: 28px; border: 1px solid var(--stride-line); border-radius: 99px; background: var(--stride-surface); }
   #stride-plan-preview .stride-capsule svg { width: 15px; height: 15px; }
-  #stride-plan-preview .stride-chat { flex: 1; display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 14px 16px 20px; font-size: 14px; line-height: 1.55; }
+  #stride-plan-preview .stride-chat { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 14px 16px 20px; font-size: 14px; line-height: 1.55; }
+  #stride-plan-preview .stride-chat > * { flex-shrink: 0; }
   #stride-plan-preview .stride-time { align-self: center; font-size: 11px; color: var(--stride-subtle); }
   #stride-plan-preview .stride-user, #stride-plan-preview .stride-old-reply { max-width: 86%; padding: 9px 12px; border-radius: 13px; overflow-wrap: anywhere; }
   #stride-plan-preview .stride-user { align-self: flex-end; border-end-end-radius: 4px; background: var(--stride-pink); }
@@ -410,8 +411,23 @@
     let active = 'plan';
     let drag = null;
 
+    function setNoticeVisible(visible) {
+      overlay.hidden = !visible;
+      if (visible) {
+        preview.setAttribute('role', 'dialog');
+        preview.setAttribute('aria-modal', 'true');
+        preview.setAttribute('aria-labelledby', 'stride-sheet-title');
+        preview.setAttribute('aria-describedby', 'stride-sheet-message');
+      } else {
+        preview.removeAttribute('role');
+        preview.removeAttribute('aria-modal');
+        preview.removeAttribute('aria-labelledby');
+        preview.removeAttribute('aria-describedby');
+      }
+    }
+
     function closeSheet() {
-      overlay.hidden = true;
+      setNoticeVisible(false);
       chat.inert = false;
       revisit.hidden = false;
     }
@@ -503,7 +519,7 @@
       chat.hidden = false;
       chat.inert = true;
       revisit.hidden = true;
-      overlay.hidden = false;
+      setNoticeVisible(true);
       sheet.focus({ preventScroll: true });
     }
 
@@ -531,7 +547,7 @@
     revisit.addEventListener('click', openDestination);
     dismiss.addEventListener('click', dismissSheet);
     segmentLink.addEventListener('click', () => {
-      overlay.hidden = true;
+      setNoticeVisible(false);
       chat.hidden = true;
       detailPage.hidden = false;
       detailBack.focus({ preventScroll: true });
@@ -539,26 +555,27 @@
     detailBack.addEventListener('click', () => {
       detailPage.hidden = true;
       chat.hidden = false;
-      overlay.hidden = false;
+      setNoticeVisible(true);
       segmentLink.focus({ preventScroll: true });
     });
     overlay.addEventListener('click', event => {
       if (event.target === overlay) dismissSheet();
     });
 
-    sheet.addEventListener('keydown', event => {
+    preview.addEventListener('keydown', event => {
+      if (overlay.hidden) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         dismissSheet();
       }
       if (event.key !== 'Tab') return;
-      const firstAction = structure.hidden ? primary : segmentLink;
-      if (event.shiftKey && (document.activeElement === firstAction || document.activeElement === sheet)) {
+      const firstScenario = scenarioButtons[0];
+      if (event.shiftKey && document.activeElement === firstScenario) {
         event.preventDefault();
         dismiss.focus();
       } else if (!event.shiftKey && document.activeElement === dismiss) {
         event.preventDefault();
-        firstAction.focus();
+        firstScenario.focus();
       }
     });
 
@@ -604,6 +621,7 @@
         ? '最近的长跑你跑得比较稳。下周先跑 16 公里，用能轻松说话的强度跑完。'
         : '我们可以一起看看下周的安排。你想先聊哪一节课？';
       conversation.append(userReply, coachReply);
+      conversation.scrollTop = conversation.scrollHeight;
       composer.reset();
       send.disabled = true;
       message.focus({ preventScroll: true });
