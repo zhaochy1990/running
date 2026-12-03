@@ -146,7 +146,6 @@ Page({
   cardRevision: 0 as number | null,
   calendarSaveToken: '',
   calendarWorkoutId: '',
-  calendarPushUncertain: false,
 
   onLoad(options) {
     try {
@@ -265,7 +264,6 @@ Page({
     }
     this.calendarSaveToken = '';
     this.calendarWorkoutId = '';
-    this.calendarPushUncertain = false;
     this.setData({
       result: calculated.result, calculation, error: '',
       calendarSaved: false, calendarPushed: false,
@@ -399,7 +397,7 @@ Page({
     }
   },
 
-  async isCalendarWorkoutPushed(userId: string, date: string, workoutId: string): Promise<boolean> {
+  async hasCalendarWorkoutPushRecord(userId: string, date: string, workoutId: string): Promise<boolean> {
     try {
       const { sessions } = await getPlanSessions(userId, date, date);
       return sessions.some((session) => session.workout_id === workoutId && session.pushed);
@@ -410,15 +408,13 @@ Page({
 
   async pushSavedCalendarWorkout(userId: string, date: string) {
     const workoutId = this.calendarWorkoutId;
-    if (!this.calendarPushUncertain || !(await this.isCalendarWorkoutPushed(userId, date, workoutId))) {
-      this.calendarPushUncertain = true;
-      try {
-        await pushCustomWorkout(workoutId, date);
-      } catch (error) {
-        if (!(await this.isCalendarWorkoutPushed(userId, date, workoutId))) throw error;
-      }
+    try {
+      await pushCustomWorkout(workoutId, date);
+    } catch (error) {
+      if (!(await this.hasCalendarWorkoutPushRecord(userId, date, workoutId))) throw error;
+      this.setData({ calendarError: '已有推送记录，请在手表上核对训练日期' });
+      return;
     }
-    this.calendarPushUncertain = false;
     this.setData({ calendarPushed: true });
     wx.showToast({ title: '已推送到手表', icon: 'success' });
   },
