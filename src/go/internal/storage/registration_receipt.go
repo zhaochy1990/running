@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -23,10 +24,28 @@ type RegistrationReceipt struct {
 func (RegistrationReceipt) TableName() string { return "registration_receipts" }
 
 func (s *Store) SettleRegistrationReceipt(ctx context.Context, receipt RegistrationReceipt) error {
+	inviterID, err := s.registrationInviter(ctx, receipt)
+	if err != nil {
+		return err
+	}
+	receipt.InvitationToken = ""
+	subjects := []string{receipt.UserID}
+	if inviterID != "" {
+		subjects = append(subjects, inviterID)
+		slices.Sort(subjects)
+	}
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		fence, err := lockAccountWrites(tx, receipt.UserID)
-		if err != nil || fence.Erased {
-			return err
+		for _, subject := range subjects {
+			fence, err := lockAccountWrites(tx, subject)
+			if err != nil {
+				return err
+			}
+			if fence.Erased {
+				if subject == receipt.UserID {
+					return nil
+				}
+				inviterID = ""
+			}
 		}
 
 		var owners []string
@@ -58,6 +77,13 @@ func (s *Store) SettleRegistrationReceipt(ctx context.Context, receipt Registrat
 		if err := tx.Create(&ledger).Error; err != nil {
 			return err
 		}
-		return addPointBalance(tx, receipt.UserID, registrationRewardPoints, time.Now().UTC())
+		now := time.Now().UTC()
+		if err := addPointBalance(tx, receipt.UserID, registrationRewardPoints, now); err != nil {
+			return err
+		}
+		if inviterID != "" {
+			return settleFriendInvitation(tx, receipt.UserID, inviterID, receipt.RegisteredAt, now)
+		}
+		return nil
 	})
 }

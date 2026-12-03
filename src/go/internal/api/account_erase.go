@@ -136,7 +136,13 @@ func (e *accountEraser) erase(ctx context.Context, subject, actor, bearer string
 			return e.fail(ctx, auditID, storage.DeletionStepAuth, cause, nil)
 		}
 	}
+	err := e.store.StartUserDataErasure(ctx, subject)
 	e.mark(ctx, auditID, storage.DeletionStepAuth)
+	if err != nil {
+		return e.fail(ctx, auditID, storage.DeletionStepStride, &eraseError{
+			Status: http.StatusInternalServerError, Code: "delete_failed", Message: "failed to revoke account writes", Err: err,
+		}, nil)
+	}
 
 	var coachCounts map[string]int64
 	if e.coach != nil {
@@ -192,8 +198,6 @@ func (e *accountEraser) erase(ctx context.Context, subject, actor, bearer string
 	return nil
 }
 
-// deleteIdentity deletes the auth-service identity. 404 (and, for self-delete,
-// 401) mean the identity is already gone and cleanup may continue.
 func (e *accountEraser) deleteIdentity(ctx context.Context, bearer, subject string, asAdmin bool) error {
 	if asAdmin {
 		if e.adminAuth == nil {
@@ -262,23 +266,22 @@ func (e *accountEraser) finish(ctx context.Context, auditID, status, message str
 
 // classifyIdentityError maps an auth-service failure to the erasure error the
 // handler returns, or nil when the failure means the identity is already gone
-// and cleanup may continue. A 404 always means "already deleted"; a self-delete
-// 401 means the caller's token is already invalid.
 func classifyIdentityError(err error, asAdmin bool) *eraseError {
 	var statusErr httpStatusError
 	if !errors.As(err, &statusErr) {
 		return &eraseError{Status: http.StatusServiceUnavailable, Code: "auth_unavailable", Message: "auth-service unavailable", Err: err}
 	}
 	status := statusErr.HTTPStatus()
-	if status == http.StatusNotFound || (!asAdmin && status == http.StatusUnauthorized) {
+	code := "auth_rejected"
+	var coded errorCodeError
+	if errors.As(err, &coded) && coded.ErrorCode() != "" {
+		code = coded.ErrorCode()
+	}
+	if status == http.StatusNotFound || (!asAdmin && status == http.StatusUnauthorized && code == "unauthorized") {
 		return nil
 	}
 	if status >= http.StatusInternalServerError {
 		return &eraseError{Status: http.StatusServiceUnavailable, Code: "auth_unavailable", Message: "auth-service unavailable", Err: err}
-	}
-	code := "auth_rejected"
-	if coder, ok := err.(errorCodeError); ok && coder.ErrorCode() != "" {
-		code = coder.ErrorCode()
 	}
 	return &eraseError{Status: status, Code: code, Message: "auth-service rejected account deletion", Err: err}
 }

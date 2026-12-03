@@ -1,0 +1,154 @@
+openapi: 3.0.3
+info:
+  title: 砺跑微信好友邀请
+  version: 1.0.0
+paths:
+  /api/users/me/invitations:
+    get:
+      operationId: getFriendInvitationSummary
+      summary: 获取我的邀请汇总
+      security:
+        - bearerJWT: []
+      responses:
+        '200':
+          description: 本人邀请码（如已签发）、成功邀请人数及累计邀请奖励。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvitationSummary'
+        '401':
+          description: 需要用户登录
+        '403':
+          description: 当前凭据不适用于此接口
+        '500':
+          $ref: '#/components/responses/InvitationError'
+  /api/users/me/invitations/code:
+    post:
+      operationId: issueFriendInvitationCode
+      summary: 获取或签发我的微信好友邀请码
+      description: 已登录用户均可使用。重复签发返回同一码，转发仍归原邀请人。
+      security:
+        - bearerJWT: []
+      responses:
+        '200':
+          description: 可复用的邀请码
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssuedCode'
+        '401':
+          description: 需要用户登录
+        '403':
+          description: 账号已注销或当前凭据不适用于此接口
+        '500':
+          $ref: '#/components/responses/InvitationError'
+  /api/public/invitations/validate:
+    post:
+      operationId: validateFriendInvitation
+      summary: 公开校验邀请来源与邀请码
+      security: []
+      requestBody:
+        $ref: '#/components/requestBodies/Invitation'
+      responses:
+        '200':
+          description: 可用时返回 valid=true，其他情况可继续普通注册。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvitationValidation'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '500':
+          $ref: '#/components/responses/InvitationError'
+  /api/public/invitations/accept:
+    post:
+      operationId: acceptFriendInvitation
+      summary: 主动接受邀请并获取注册凭证
+      description: >-
+        凭证可随 Auth 微信手机号注册请求的 invitation_token 字段提交。
+        接受后 7 天内实际首次注册才可归因。凭证无效时仍可继续普通注册。
+      security: []
+      requestBody:
+        $ref: '#/components/requestBodies/Invitation'
+      responses:
+        '200':
+          description: 有效邀请返回注册凭证与过期时间。校验与接受不产生积分。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvitationAcceptance'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '500':
+          $ref: '#/components/responses/InvitationError'
+components:
+  securitySchemes:
+    bearerJWT:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  requestBodies:
+    Invitation:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/InvitationLink'
+  responses:
+    InvalidRequest:
+      description: 请求不是有效的邀请 JSON
+    InvitationError:
+      description: 邀请服务暂时不可用
+  schemas:
+    InvitationCode:
+      type: string
+      description: 仅随微信好友卡分享的随机码。
+      minLength: 32
+      maxLength: 32
+    IssuedCode:
+      type: object
+      required: [code]
+      properties:
+        code:
+          $ref: '#/components/schemas/InvitationCode'
+    InvitationSummary:
+      type: object
+      required: [successful_invites, reward_points]
+      properties:
+        code:
+          $ref: '#/components/schemas/InvitationCode'
+        successful_invites:
+          type: integer
+          minimum: 0
+          description: 本人获得邀请奖励的次数。
+        reward_points:
+          type: integer
+          minimum: 0
+          description: 本人邀请奖励流水的累计积分。
+    InvitationLink:
+      type: object
+      properties:
+        channel:
+          type: string
+          description: 微信好友卡使用 wechat_friend。朋友圈、社交图片及其他来源均为通用入口。
+          example: wechat_friend
+        code:
+          $ref: '#/components/schemas/InvitationCode'
+    InvitationValidation:
+      type: object
+      required: [valid]
+      properties:
+        valid:
+          type: boolean
+    InvitationAcceptance:
+      allOf:
+        - $ref: '#/components/schemas/InvitationValidation'
+        - type: object
+          properties:
+            invitation_token:
+              type: string
+              description: 仅有效时返回的注册凭证，客户端应原样提交给 Auth。
+            expires_at:
+              type: string
+              format: date-time
+              description: 仅有效时返回，UTC 过期时间。

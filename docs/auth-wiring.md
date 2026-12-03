@@ -108,4 +108,4 @@ Go team API 不拥有 team / membership 数据。它先在 Go API 边界完成�
 
 Auth 的邮箱注册、短信首次注册和微信手机号首次注册在本地 MySQL 记录账号、初始身份和注册回执。微信身份冲突时仍可按原规则用已验证的手机号登录。只有实际新建且成功关联微信身份的微信注册才产生回执。
 
-Auth 将回执发往 `REGISTRATION_RECEIPT_BASE_URL` 配置的 running Go API，使用现有的 `INTERNAL_API_TOKEN` 作为 `X-Internal-Token`。发送失败后 Auth 会持久化重试，收到 HTTP 204 后移除待投递记录。`invitation_token` 可在 `POST /api/auth/register`、`POST /api/auth/sms/verify` 和 `POST /oauth/token` 的 `wechat_phone_bind` 请求中省略。随后 running 按注册回执给账号结算 5 分。积分明细增加 `earn_register`，沿用原分页与字段格式。 [注册回执 OpenAPI](api/registration-receipts.openapi.yaml)
+Auth 将回执发往 `REGISTRATION_RECEIPT_BASE_URL` 配置的 running Go API，使用现有的 `INTERNAL_API_TOKEN` 作为 `X-Internal-Token`。发送失败后 Auth 会持久化重试，收到 HTTP 204 后移除待投递记录。`invitation_token` 可在 `POST /api/auth/register`、`POST /api/auth/sms/verify` 和 `POST /oauth/token` 的 `wechat_phone_bind` 请求中省略。running 按注册回执给新人结算 5 分，并对有效好友邀请同时给邀请人结算 10 分。积分明细使用 `earn_register` 和 `earn_invite`，沿用原分页与字段格式。Auth 删除身份后，running 立即停用邀请码并阻止该账号接收延迟回执奖励，随后清理其余数据。 [注册回执 OpenAPI](api/registration-receipts.openapi.yaml) · [好友邀请 OpenAPI](api/friend-invitations.openapi.yaml)

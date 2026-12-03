@@ -2014,6 +2014,7 @@ definitions:
         - adjust
         - earn_register
         - earn_watch_bind
+        - earn_invite
         type: string
     type: object
   api.pointsResponse:

@@ -12513,7 +12513,8 @@ const docTemplate = `{
                         "expire",
                         "adjust",
                         "earn_register",
-                        "earn_watch_bind"
+                        "earn_watch_bind",
+                        "earn_invite"
                     ]
                 }
             }

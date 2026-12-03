@@ -345,6 +345,7 @@ func runAPI() error {
 		InjuryStore:             store,
 		CheckInStore:            store,
 		RegistrationReceipts:    store,
+		FriendInvitations:       store,
 		OnboardingSyncService:   onboardingSyncSvc,
 		PointsStore:             store,
 		PointsAuth:              authClient,

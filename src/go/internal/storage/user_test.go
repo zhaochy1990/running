@@ -790,15 +790,48 @@ func TestDeleteUserData_CoversSensitiveTables(t *testing.T) {
 		}
 	}
 
-	receipt := RegistrationReceipt{
-		UserID: deletedUID, EventID: uuid.NewString(), RegisteredAt: now, InvitationToken: "registration-invitation",
+	issuedAt := time.Now().UTC()
+	invitation := func(uid string) (string, string) {
+		t.Helper()
+		code, err := st.IssueFriendInvitationCode(ctx, uid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		token, _, err := st.AcceptFriendInvitation(ctx, code, issuedAt)
+		if err != nil || token == "" {
+			t.Fatalf("accept invitation: %v", err)
+		}
+		return code, token
 	}
-	if err := st.SettleRegistrationReceipt(ctx, receipt); err != nil {
-		t.Fatalf("settle registration receipt: %v", err)
+	_, keptToken := invitation(keptUID)
+	deletedCode, deletedToken := invitation(deletedUID)
+	receipt := RegistrationReceipt{
+		UserID: deletedUID, EventID: uuid.NewString(), RegisteredAt: issuedAt, InvitationToken: keptToken,
+	}
+	invited := RegistrationReceipt{
+		UserID: uuid.NewString(), EventID: uuid.NewString(), RegisteredAt: issuedAt.Add(time.Minute), InvitationToken: deletedToken,
+	}
+	for _, item := range []RegistrationReceipt{receipt, invited} {
+		if err := st.SettleRegistrationReceipt(ctx, item); err != nil {
+			t.Fatalf("settle registration receipt: %v", err)
+		}
 	}
 	watchCredential := ProviderCredential{UserID: deletedUID, Provider: "coros", Secret: []byte("credential"), UpdatedAt: now}
 	if err := st.WatchLoginCredentials().SaveCredential(ctx, &watchCredential); err != nil {
 		t.Fatalf("settle first watch binding: %v", err)
+	}
+	if err := st.StartUserDataErasure(ctx, deletedUID); err != nil {
+		t.Fatalf("revoke writes after identity deletion: %v", err)
+	}
+	duringErasure := RegistrationReceipt{
+		UserID: uuid.NewString(), EventID: uuid.NewString(), RegisteredAt: time.Now().UTC(), InvitationToken: deletedToken,
+	}
+	if err := st.SettleRegistrationReceipt(ctx, duringErasure); err != nil {
+		t.Fatalf("receipt during erasure: %v", err)
+	}
+	duringSummary, err := st.FriendInvitationSummary(ctx, deletedUID)
+	if err != nil || duringSummary.Code != "" || duringSummary.SuccessfulInvites != 1 || duringSummary.RewardPoints != 10 {
+		t.Fatalf("the erased identity must have no active code or new award: %+v, %v", duringSummary, err)
 	}
 	if err := st.DeleteUserData(ctx, deletedUID); err != nil {
 		t.Fatalf("DeleteUserData: %v", err)
@@ -828,6 +861,36 @@ func TestDeleteUserData_CoversSensitiveTables(t *testing.T) {
 	}
 	if got := count(&RegistrationReceipt{}, "user_id = ?", deletedUID); got != 0 {
 		t.Fatalf("registration receipt survived erasure: %d rows", got)
+	}
+
+	if got := count(&friendInvitationAttribution{}, "user_id = ? OR inviter_user_id = ?", deletedUID, deletedUID); got != 0 {
+		t.Fatalf("friend invitation relationship survived erasure: %d rows", got)
+	}
+	if valid, err := st.ValidateFriendInvitation(ctx, deletedCode); err != nil || valid {
+		t.Fatalf("erased inviter's code remained valid: %t, %v", valid, err)
+	}
+	if _, err := st.IssueFriendInvitationCode(ctx, deletedUID); !errors.Is(err, ErrInvitationAccountErased) {
+		t.Fatalf("erased inviter could issue a fresh code: %v", err)
+	}
+	if summary, err := st.FriendInvitationSummary(ctx, keptUID); err != nil || summary.SuccessfulInvites != 1 || summary.RewardPoints != 10 {
+		t.Fatalf("surviving inviter's anonymous rewards: %+v, %v", summary, err)
+	}
+	for _, registeredAt := range []time.Time{issuedAt, time.Now().UTC()} {
+		late := RegistrationReceipt{
+			UserID: uuid.NewString(), EventID: uuid.NewString(), RegisteredAt: registeredAt, InvitationToken: deletedToken,
+		}
+		for range 2 {
+			if err := st.SettleRegistrationReceipt(ctx, late); err != nil {
+				t.Fatalf("settle with erased inviter: %v", err)
+			}
+		}
+		page, err := st.ListPointTransactions(ctx, late.UserID, "", 10)
+		if err != nil || page.Balance != 5 || len(page.Items) != 1 || page.Items[0].Type != PointTypeEarnRegister {
+			t.Fatalf("registration reward after inviter erasure: %+v, %v", page, err)
+		}
+	}
+	if got := count(&UserPoint{}, "user_id = ?", deletedUID); got != 0 {
+		t.Fatalf("delayed invitation recreated the erased inviter's account: %d rows", got)
 	}
 
 	if n := count(&AbilitySnapshot{}, "user_id = ?", deletedUID); n != 0 {

@@ -137,6 +137,7 @@ type Config struct {
 	InjuryStore          InjuryStore
 	CheckInStore         CheckInStore
 	RegistrationReceipts RegistrationReceiptStore
+	FriendInvitations    FriendInvitationStore
 	// OnboardingSyncService backs the first-sync session endpoints
 	// (devops#1006): POST/GET /api/users/me/onboarding/sync. Nil leaves the
 	// routes mounted but answering 503 onboarding_sync_unavailable (the
@@ -346,6 +347,7 @@ type Config struct {
 // Service holds the wired dependencies and builds the gin router.
 type Service struct {
 	registrationReceipts RegistrationReceiptStore
+	friendInvitations    friendInvitationRoutes
 
 	enq            Enqueuer
 	jobs           JobGetter
@@ -462,6 +464,7 @@ func NewService(cfg Config) *Service {
 		jobCatalog:              cfg.JobCatalog,
 		pipelineCatalog:         cfg.PipelineCatalog,
 		registrationReceipts:    cfg.RegistrationReceipts,
+		friendInvitations:       friendInvitationRoutes{store: cfg.FriendInvitations, log: log},
 		users:                   newUserRoutes(cfg.UserStore, cfg.InjuryStore, cfg.CheckInStore, cfg.ProviderLogin, cfg.ProviderInfo, cfg.AuthNameSync, eraser, cfg.Features, cfg.Runs, log),
 		onboardingSync:          newOnboardingSyncRoutes(cfg.OnboardingSyncService, cfg.UserStore, cfg.Features, log),
 		goals:                   newGoalRoutes(cfg.GoalStore, log),
@@ -533,6 +536,7 @@ func (s *Service) Router() *gin.Engine {
 	// Compliance declarations: readable before login (the app shows the
 	// agreements on the sign-up screen), and only ever the published versions.
 	s.legalDocuments.registerPublic(r)
+	s.friendInvitations.registerPublic(r)
 	// Strategy share link (#506): read-only, the UUID triple is the access
 	// boundary — the viewer may not be logged in.
 	s.raceStrategy.registerPublic(r)
@@ -601,6 +605,7 @@ func (s *Service) Router() *gin.Engine {
 	// jobs table as the single async state store through Go, never directly.
 	authed.POST("/api/internal/jobs", s.createInternalJob)
 	authed.POST("/api/internal/registration-receipts", s.settleRegistrationReceipt)
+	s.friendInvitations.registerUser(authed)
 	authed.GET("/api/internal/jobs/:job_id", s.getInternalJob)
 	authed.POST("/api/internal/jobs/:job_id/transition", s.transitionJob)
 	authed.POST("/api/internal/jobs/stale-running", s.failStaleRunningJobs)

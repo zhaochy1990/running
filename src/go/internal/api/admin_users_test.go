@@ -237,7 +237,7 @@ func TestAdminDeleteUser_AuthRejectionLeavesDataUntouched(t *testing.T) {
 	if w.Code != http.StatusConflict {
 		t.Fatalf("code = %d, want 409 (body=%s)", w.Code, w.Body.String())
 	}
-	if h.coach.called || h.store.deletedUser != "" || h.dirs.called {
+	if h.coach.called || h.store.erasureStartedFor != "" || h.store.deletedUser != "" || h.dirs.called {
 		t.Fatal("a rejected identity deletion must abort before any destructive step")
 	}
 	if h.audit.status != storage.DeletionStatusPartial || h.audit.errMessage == "" {
@@ -265,6 +265,9 @@ func TestAdminDeleteUser_CoachFailureIsPartialAndStopsBeforeStride(t *testing.T)
 	w := h.do(http.MethodDelete, "/api/admin/users/"+targetSub, h.adminToken(t))
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("code = %d, want 503 (body=%s)", w.Code, w.Body.String())
+	}
+	if h.store.erasureStartedFor != targetSub {
+		t.Fatal("identity deletion must revoke account writes even when coach cleanup fails")
 	}
 	if h.store.deletedUser != "" || h.dirs.called {
 		t.Fatal("coach failure must abort before STRIDE data and files are deleted")

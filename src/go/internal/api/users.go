@@ -62,6 +62,7 @@ type UserStore interface {
 	// It reports whether this request wrote the completion marker; neither a
 	// linked run nor a watch binding is required (ADR 0013).
 	FinalizeOnboardingRun(ctx context.Context, userID string) (bool, error)
+	StartUserDataErasure(ctx context.Context, userID string) error
 	DeleteUserData(ctx context.Context, userID string) error
 }
 
