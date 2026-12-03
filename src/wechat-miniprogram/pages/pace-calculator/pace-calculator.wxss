@@ -405,8 +405,7 @@
   height: 74vh;
 }
 
-.calendar-date,
-.calendar-heading {
+.calendar-date {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -418,12 +417,6 @@
   font-weight: 600;
 }
 
-.calendar-heading {
-  margin-top: 22rpx;
-  font-weight: 600;
-}
-
-.calendar-unit,
 .calendar-labels,
 .calendar-status {
   color: var(--color-text-secondary);
@@ -448,9 +441,31 @@
   overflow-wrap: anywhere;
 }
 
-.calendar-range .field {
-  padding: 0 6rpx;
+.calendar-target {
   text-align: center;
+}
+
+.calendar-margin {
+  display: flex;
+  align-items: center;
+  gap: 6rpx;
+  padding: 0 12rpx;
+}
+
+.calendar-margin > text {
+  flex: 0 0 auto;
+  color: var(--color-text-secondary);
+}
+
+.calendar-margin-input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  text-align: center;
+}
+
+.calendar-labels {
+  margin-top: 16rpx;
 }
 
 .calendar-labels > text:not(:first-child) {

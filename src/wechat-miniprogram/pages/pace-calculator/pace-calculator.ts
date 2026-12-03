@@ -15,7 +15,7 @@ import { openLogin } from '../../utils/authGate';
 import { shanghaiDateFromIso, shanghaiToday } from '../../utils/date';
 import { friendlyApiError } from '../../utils/friendlyError';
 import { renderPaceCard } from '../../utils/paceCard';
-import { buildPaceWorkout, workoutPaceRanges, type WorkoutPaceRange } from '../../utils/pace-workout';
+import { buildPaceWorkout, workoutPaceRanges, type WorkoutPaceDraftRange, type WorkoutPaceRange } from '../../utils/pace-workout';
 import { saveImageToAlbum } from '../../utils/saveImage';
 
 const PAGE = '/pages/pace-calculator/pace-calculator';
@@ -45,7 +45,7 @@ interface CalendarDraft {
   token: string;
   calculation: Calculation;
   date: string;
-  ranges: WorkoutPaceRange[];
+  ranges: WorkoutPaceDraftRange[];
   savedWorkout?: { id: string; userId: string };
 }
 
@@ -340,11 +340,14 @@ Page({
       if (draft?.token !== token) return false;
       if (draft.savedWorkout && draft.savedWorkout.userId !== userStore.getState().user?.id) return false;
       if (!this.restoreCalculation(draft.calculation)) return false;
+      const { result } = this.data;
+      if (!result) return false;
+      const calendarRanges = workoutPaceRanges(result, draft.ranges, !!draft.savedWorkout);
       wx.removeStorageSync(CALENDAR_DRAFT_KEY);
       this.calendarSaveToken = draft.token;
       this.calendarWorkoutId = draft.savedWorkout?.id ?? '';
       this.setData({
-        showCalendar: true, calendarDate: draft.date, calendarRanges: draft.ranges,
+        showCalendar: true, calendarDate: draft.date, calendarRanges,
         calendarSaved: !!draft.savedWorkout,
       }, () => {
         if (draft.savedWorkout) void this.submitCalendar(true);
@@ -360,7 +363,9 @@ Page({
     const { calculation, calendarDate, calendarRanges } = this.data;
     if (!calculation) return null;
     const draft: CalendarDraft = {
-      token: this.calendarSaveToken, calculation, date: calendarDate, ranges: calendarRanges, savedWorkout,
+      token: this.calendarSaveToken, calculation, date: calendarDate,
+      ranges: calendarRanges.map(({ marginSeconds, legacySavedRange }) => ({ marginSeconds, legacySavedRange })),
+      savedWorkout,
     };
     try {
       wx.setStorageSync(CALENDAR_DRAFT_KEY, draft);
@@ -380,10 +385,10 @@ Page({
     this.setData({ calendarDate: e.detail.value, calendarError: '' });
   },
 
-  onCalendarPaceInput(e: InputEvent) {
+  onCalendarMarginInput(e: InputEvent) {
     if (this.data.calendarBusy || this.data.calendarSaved) return;
-    const { index, bound } = e.currentTarget.dataset as { index: number; bound: 'fast' | 'slow' };
-    this.setData({ [`calendarRanges[${index}].${bound}`]: e.detail.value, calendarError: '' });
+    const { index } = e.currentTarget.dataset;
+    this.setData({ [`calendarRanges[${index}].marginSeconds`]: e.detail.value, calendarError: '' });
   },
 
   onSaveCalendar() {
