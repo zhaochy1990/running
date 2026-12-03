@@ -8,9 +8,9 @@ import type { RaceStrategy, RacePaceSegment } from '../services/race-strategy';
 import { typeAbbr } from './raceCenterRows';
 
 /** 配速文本 '5:40/km' → 每公里秒数；解析不了返回 null。 */
-export function parsePaceSPerKm(pace: string): number | null {
-  const m = /^(\d{1,2}):([0-5]\d)(?:\/\s*km)?$/.exec(pace.trim());
-  if (!m) return null;
+export function parsePaceSPerKm(pace: string, maxMinuteDigits = 2): number | null {
+  const m = /^(\d+):([0-5]\d)(?:\/\s*km)?$/.exec(pace.trim());
+  if (!m || m[1].length > maxMinuteDigits) return null;
   const sec = Number(m[1]) * 60 + Number(m[2]);
   return sec > 0 ? sec : null;
 }

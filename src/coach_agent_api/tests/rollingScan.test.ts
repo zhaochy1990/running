@@ -11,7 +11,6 @@ import {
   type RollingScanStore,
   type ScanPlanRef,
 } from "../src/coach/rollingScan.js";
-import type { PlanJobsService } from "../src/routes/planJobs.js";
 
 /**
  * 夜检扫描单测（#858 PR-C 下半）：判定函数（judgeUserScan，纯函数）+ 编排
@@ -272,13 +271,13 @@ function fakeStore(
   };
 }
 
-function fakeEnqueuer(): { enqueue: PlanJobsService["enqueue"]; calls: EnqueueCall[] } {
+function fakeEnqueuer(): { enqueue: Parameters<typeof createRollingScanRunner>[0]["enqueue"]; calls: EnqueueCall[] } {
   const calls: EnqueueCall[] = [];
   return {
     calls,
     enqueue: async (input) => {
       calls.push({ ...input });
-      return { jobId: `job-${calls.length}`, estimatedDurationSeconds: 300 };
+      return "published";
     },
   };
 }
@@ -385,8 +384,44 @@ test("编排：单用户失败跳过不中断（坏 content 记入 skipped，后
   assert.equal(summary.scanned, 2);
   assert.equal(summary.skipped.length, 1);
   assert.equal(summary.skipped[0]?.user_id, "user-bad");
+  assert.equal(summary.enqueue_failed, 0);
   // 好用户照常投递
   assert.equal(summary.rolling_enqueued + summary.adjust_enqueued, 2);
+});
+
+test("编排：区分投递失败，继续处理其他用户", async () => {
+  const runner = createRollingScanRunner({
+    store: fakeStore([{ ...scanPlan(), userId: "user-broker-failed" }, scanPlan()], [], createTestWeeklyPlanDoc(5)),
+    weeklyPlans: fakeWeeklyChannel(),
+    enqueue: async ({ userId }) => {
+      if (userId === "user-broker-failed") throw new Error("broker unavailable");
+      return "published";
+    },
+  });
+  const summary = await runner.runRollingScan({ asOf: AS_OF });
+  assert.equal(summary.enqueue_failed, 1);
+  assert.equal(summary.skipped[0]?.user_id, "user-broker-failed");
+  assert.equal(summary.rolling_enqueued, 1);
+});
+
+test("编排：损坏的原始计划内容计入失败，同日重放单独计数", async () => {
+  const runner = createRollingScanRunner({
+    store: {
+      ...fakeStore([scanPlan()]),
+      async listActiveMasterPlans(onInvalidContent) {
+        onInvalidContent?.({ userId: "user-invalid-json", planId: ROW_PLAN_ID });
+        return [scanPlan()];
+      },
+    },
+    weeklyPlans: fakeWeeklyChannel(),
+    enqueue: async () => "existing",
+  });
+  const summary = await runner.runRollingScan({ asOf: AS_OF });
+  assert.equal(summary.scanned, 2);
+  assert.equal(summary.skipped[0]?.user_id, "user-invalid-json");
+  assert.equal(summary.enqueue_failed, 0);
+  assert.equal(summary.rolling_enqueued, 0);
+  assert.equal(summary.already_enqueued, 1);
 });
 
 test("编排：dispatch=false dry-run 只判定不投", async () => {
@@ -403,10 +438,10 @@ test("编排：dispatch=false dry-run 只判定不投", async () => {
 
 // ── 端点（internal-token 鉴权 + 未配置不挂载）────────────────────────────────
 
-function scanApp(internalToken: string) {
+function scanApp(internalToken: string, store = fakeStore([scanPlan()], [], createTestWeeklyPlanDoc(5))) {
   const enqueuer = fakeEnqueuer();
   const runner = createRollingScanRunner({
-    store: fakeStore([scanPlan()], [], createTestWeeklyPlanDoc(5)),
+    store,
     weeklyPlans: fakeWeeklyChannel(),
     enqueue: enqueuer.enqueue,
   });
@@ -461,4 +496,27 @@ test("端点：token 未配置 → 端点不挂载（404）", async () => {
   const { app } = scanApp("");
   const response = await app.request("/api/internal/coach/rolling-scan", { method: "POST", headers: { "x-internal-token": "anything" } });
   assert.equal(response.status, 404);
+});
+
+test("端点：相同字符数但不同 UTF-8 长度的 token 返回 401", async () => {
+  const response = await scanApp("scan-secret").app.request("/api/internal/coach/rolling-scan", {
+    method: "POST",
+    headers: { "x-internal-token": "scán-secret" },
+  });
+  assert.equal(response.status, 401);
+});
+
+test("端点：扫描级故障返回稳定错误码", async () => {
+  const { app } = scanApp("scan-secret", {
+    ...fakeStore([]),
+    async listActiveMasterPlans() {
+      throw new Error("private database error detail");
+    },
+  });
+  const response = await app.request("/api/internal/coach/rolling-scan", {
+    method: "POST",
+    headers: { "x-internal-token": "scan-secret" },
+  });
+  assert.equal(response.status, 500);
+  assert.deepEqual(await response.json(), { error: "rolling_scan_failed" });
 });

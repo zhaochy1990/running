@@ -20,28 +20,6 @@
 
   <block wx:if="{{tab === 'segment'}}">
     <view class="panel">
-      <view class="section-title">赛事模板</view>
-      <view class="hint">模板按参考赛道预设地形和分段，可自行调整。赛前请核对当届路线。</view>
-      <view wx:if="{{templatesLoading}}" class="hint">正在加载赛事模板…</view>
-      <view wx:if="{{templatesError}}" class="template-error">
-        <text>正在使用内置模板</text>
-        <button class="secondary compact" bindtap="loadTemplates">重试</button>
-      </view>
-      <block wx:if="{{templates.length}}">
-        <picker mode="selector" range="{{templateOptions}}" value="{{templateIndex}}" bindchange="onTemplateChange">
-          <view class="field select">{{selectedTemplate ? selectedTemplate.name : '选择赛事'}} <text>›</text></view>
-        </picker>
-        <view wx:if="{{selectedTemplate}}" class="hint">{{selectedTemplate.difficulty}} · {{selectedTemplate.terrain}} · {{selectedTemplate.description}}</view>
-        <view class="field-label">目标用时（时:分:秒）</view>
-        <pace-value-input kind="time" value="{{targetTime}}" data-field="targetTime" bind:valuechange="onInput" />
-        <view class="chips">
-          <button wx:for="{{targetPresets}}" wx:key="*this" class="chip {{targetTime === item ? 'selected' : ''}}" data-time="{{item}}" bindtap="onTargetTap">{{item}}</button>
-        </view>
-        <button class="secondary" disabled="{{!selectedTemplate}}" bindtap="onApplyTemplate">应用模板</button>
-      </block>
-    </view>
-
-    <view class="panel">
       <view class="section-title">自定义分段</view>
       <view class="chips first-chips">
         <button class="chip" data-type="full" bindtap="onFillSegments">填充全马</button>
@@ -116,6 +94,7 @@
       <button class="secondary" open-type="share">分享</button>
       <button class="secondary" bindtap="onOpenCard">生成配速卡</button>
     </view>
+    <button class="primary calendar-entry" bindtap="onOpenCalendar">{{calendarSaved ? '查看已保存的训练课' : '保存到训练日历'}}</button>
   </view>
 
   <view class="panel favorites">
@@ -145,6 +124,52 @@
         <template wx:if="{{expandedFavoriteId === item.id}}" is="splits" data="{{rows: item.splits, label: '距离'}}" />
       </view>
     </block>
+  </view>
+</view>
+
+<view wx:if="{{showCalendar}}" class="shade">
+  <view class="card-dialog calendar-dialog {{calendarRanges.length === 1 ? 'calendar-dialog--single' : calendarRanges.length === 2 ? 'calendar-dialog--double' : calendarRanges.length > 6 ? 'calendar-dialog--tall' : ''}}" role="dialog" aria-label="保存到训练日历">
+    <view class="card-header">
+      <text class="section-title">保存到训练日历</text>
+      <button class="text-action" bindtap="onCloseCalendar" disabled="{{!!calendarBusy}}">关闭</button>
+    </view>
+    <scroll-view scroll-y class="card-scroll" enhanced bounces="{{false}}">
+      <view class="card-content">
+        <picker mode="date" value="{{calendarDate}}" disabled="{{!!calendarBusy || calendarSaved}}" bindchange="onCalendarDateChange" aria-label="选择比赛日期">
+          <view class="calendar-date field">
+            <text>比赛日期</text>
+            <text class="{{calendarSaved ? '' : 'calendar-date-value'}}">{{calendarDate}}</text>
+          </view>
+        </picker>
+        <view class="calendar-heading">
+          <text>分段配速</text>
+          <text class="calendar-unit">分:秒 / km</text>
+        </view>
+        <view class="calendar-grid calendar-labels">
+          <text>距离</text><text>快端</text><text>慢端</text>
+        </view>
+        <view wx:for="{{calendarRanges}}" wx:key="label" class="calendar-grid calendar-range">
+          <text>{{item.label}}</text>
+          <input class="field" value="{{item.fast}}" maxlength="10" disabled="{{!!calendarBusy || calendarSaved}}"
+            aria-label="{{'第 ' + (index + 1) + ' 段快端'}}" data-index="{{index}}" data-bound="fast" bindinput="onCalendarPaceInput" />
+          <input class="field" value="{{item.slow}}" maxlength="10" disabled="{{!!calendarBusy || calendarSaved}}"
+            aria-label="{{'第 ' + (index + 1) + ' 段慢端'}}" data-index="{{index}}" data-bound="slow" bindinput="onCalendarPaceInput" />
+        </view>
+      </view>
+    </scroll-view>
+    <view class="card-actions calendar-actions">
+      <view wx:if="{{calendarSaved || calendarError}}" class="calendar-feedback">
+        <text wx:if="{{calendarSaved}}" class="calendar-status" role="status">已保存到 {{calendarDate}}</text>
+        <view wx:if="{{calendarError}}" class="calendar-error" role="alert">
+          <text>{{calendarError}}</text>
+          <button wx:if="{{calendarNeedsWatch}}" class="text-action" bindtap="onBindCalendarWatch">去绑定</button>
+        </view>
+      </view>
+      <view class="actions calendar-buttons">
+        <button class="primary" bindtap="onSaveCalendar" disabled="{{!!calendarBusy || calendarSaved}}" loading="{{calendarBusy === 'save'}}">{{calendarSaved ? '已保存' : '确认保存'}}</button>
+        <button class="secondary" bindtap="onPushCalendar" disabled="{{!!calendarBusy || calendarPushed}}" loading="{{calendarBusy === 'push'}}">{{calendarPushed ? '已推送' : '推送到手表'}}</button>
+      </view>
+    </view>
   </view>
 </view>
 

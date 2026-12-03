@@ -27,6 +27,16 @@ React + Vite + TypeScript SPA 在 `frontend/`。Light theme，monospace-heavy。
 | `/coach/master/:planId/adjust` | `MasterPlanAdjustPage` | 赛季训练计划调整与整单 Diff Review；三栏布局 |
 | `/login` | `LoginPage` | Auth（Entra ID / MSAL） |
 
+## 微信小程序配速计算器
+
+计算成功后，「保存到训练日历」在「收藏」「分享」「生成配速卡」下方单独占一行。确认窗口可选择比赛日期，默认为上海时间的今天。分段计算按用户规划的距离逐段创建跑步步段，快速计算创建一个步段。快端和慢端默认取计划配速各减、加 3 秒/公里，两端均可编辑。快端最小为 1 秒/公里。
+
+游客可先编辑。提交时登录，回到确认窗口后会保留已选日期和配速明细。
+
+「确认保存」通过 `POST /api/users/me/custom-workouts` 把一节 `run-workout/v1` 自建跑步课写到所选日期。「推送到手表」先保存，再用该课的 ID 推送到同一天。绑表成功后回到原确认窗口并继续推送同一节课。推送请求失败且查到已有推送记录时，窗口提示在手表上核对日期。窗口保留已保存状态并允许重试。
+
+新建课的名称带短标识，供手表端按日期和名称识别同一节课，避免覆盖当天的另一节配速计划跑。
+
 ## API Layer (`src/stride_server/`)
 
 生产中的 `stride-app` 只服务 REST API；本地 Python backend 入口仍是 `stride_server.main:app`（跑 `uvicorn stride_server.main:app`）。以下是其三个包的组成；其旧 SPA 静态挂载不再是生产前端路径：
@@ -50,7 +60,6 @@ React + Vite + TypeScript SPA 在 `frontend/`。Light theme，monospace-heavy。
 
 - `GET /api/declarations` / `GET /api/declarations/{doc_type}`（Go `cmd/api`）—— 合规声明（用户协议 / 隐私政策 / 儿童个人信息保护规则 / 个人信息收集清单 / 第三方信息共享清单）的**当前生效版本**。**完全公开无鉴权**（登录前页面要展示协议）；列表返回 5 种类型的 `title/version/effective_at/updated_at` 元信息（未发布的 `current` 为 `null`），详情额外返回 `content_markdown` 正文。**永不返回草稿**：未发布类型与不存在的类型同样返回 `404`；非法 `doc_type` 返回 `400 invalid_doc_type`。管理端维护接口在 `/api/admin/declarations*`，仅 admin JWT（TierAdmin）。
 - `GET /api/race-calendar` / `GET /api/race-calendar/{race_id}`（Go `cmd/api`，issue #390）—— 赛事中心用户侧只读面，仅 user JWT（admin 被 default-deny 拒绝，走 `/api/admin/races`）。列表只返回 `published` 赛事，按 `race_date` 升序；筛选 `year`（默认上海当年）、`type`（项目类型，经项目行 join）、`city`（`race_calendar.city` 拼写）；`scope=upcoming`（默认）只看 `race_date ≥ 今天（上海）` 的「即将开跑」，`scope=all` 为切年看全年的口径——**查历史年份必须显式 `scope=all`**；分页 `page`/`per_page`（非法值静默归一）。每行带当前用户 `favorited` 星标态（写入 toggle 在 #391）。详情返回 event 公开字段 + 报名时间线/渠道/领物 + 项目行（含 12 项内容列，`entry_fee` 单位为分）+ 城市介绍（可空）；未发布与不存在同样 `404`，不泄露存在性。
-- `GET /api/pace-calculator/race-templates`（Go 公开只读）提供配速计算器参考模板。响应为 `{ templates: [...] }`，含距离、地形、难度及分段，其中 `pace_delta_seconds` 是相对基准配速的秒/公里偏移。模板随 API 发布，无赛事届次关联。
 - `GET /api/users/me/pace-calculator/favorites`、`POST /api/users/me/pace-calculator/favorites` 和 `DELETE /api/users/me/pace-calculator/favorites/{id}` 为小程序配速收藏接口（Go / MySQL，devops#1180）。均需用户 JWT，账号取自令牌的 `sub`。列表返回 `{ favorites: [...] }`，按创建时间从新到旧排列。每条收藏包含 `id`（字符串）、`name`、`created_at`（UTC ISO 8601）和 `calculation`。新增接收 `{ name, calculation }`，名称为 1 至 24 个字符，计算输入最多 16 KiB。分段使用 `{ mode: "segment", segments: [{ end, pace, terrain?, note? }] }`，快速计算使用 `{ mode: "pace" | "time" | "distance", distance, time, pace }`，输入值保留字符串形式。新增返回收藏与 `201`，同账号提交相同名称和计算输入时返回已有收藏与 `200`。上限为每个账号 20 条，达到上限后新增返回 `409 pace_favorite_limit`，仍可重试已有收藏。删除成功返回 `204`，不存在和属于其他账号均返回 `404`。
 - `GET /api/users/me/race-strategies/{race_id}` / `PUT /api/users/me/race-strategies/{race_id}` / `DELETE /api/users/me/race-strategies/{race_id}?target=H:MM:SS`（Go `cmd/api`，issue #396）—— 教练比赛策略的用户侧读/编辑/删除面，仅 user JWT。内容为 coach_contract `RaceStrategySchema` 的 JSON 文档（目标成绩 + 分段配速五列表 + 逐行补给 + 赛道/天气提示）；**同一场比赛按目标成绩多版本**（`content.target_finish_time` 是版本键，如 2:55:00 一版、2:50:00 一版）：`GET` 返回 `{race_id, strategies: [{target_finish_time, item_type, content, updated_at}]}`（目标最快在前，未生成返回空列表 200），`PUT` 以 content 内的目标为键覆盖该版（其它版本不动），`DELETE` 按 `?target=` 删一版；赛事不存在/未发布 `404`，非法 item_type/目标时间/内容 `422`。目标成绩只来自用户本人的表达（教练不查能力数据、不代选目标）。教练侧写入走内部端点 `POST /api/users/{user_id}/race-strategies`（X-Internal-Token，按 content 目标同口径分版）。赛事详情 `GET /api/race-calendar/{race_id}` 增带 `strategy_available`（事件级 content_source 派生布尔）：小程序策略卡入口门槛。
 - `GET /api/{user}/dashboard` / `/health` / `/pmc` / `/stats` —— fitness & health (`routes/health.py`)

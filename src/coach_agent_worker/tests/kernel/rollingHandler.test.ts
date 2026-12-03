@@ -183,6 +183,27 @@ test("completed：batch-apply 收到全量 weeklyDocs（经通道 fake 校验）
   );
 });
 
+test("滚动作业用实际执行日追赶，跨日生成会阻止过期课表落库", async () => {
+  const fake = new FakeWeeklyChannel();
+  let now = new Date("2026-09-16T10:00:00+08:00");
+  const handler = createRollingJobHandler(
+    deps({
+      weeklyPlans: fake,
+      projection: async (_deps, input) => {
+        assert.equal(input.asOf, "2026-09-16T02:00:00.000Z");
+        now = new Date("2026-09-17T00:00:00+08:00");
+        return completedOutcome();
+      },
+    }),
+    () => now,
+  );
+  await assert.rejects(
+    handler(rollingJob({ as_of: "2026-09-15T10:00:00+08:00" }), async () => {}),
+    /crossed a Shanghai calendar day/,
+  );
+  assert.equal(fake.batches.length, 0);
+});
+
 test("no_op：成功返回 decision=no_op + reason，不落库", async () => {
   const fake = new FakeWeeklyChannel();
   const handler = createRollingJobHandler(deps({ projectionOutcome: { decision: "no_op", reason: "存量课表未用尽" }, weeklyPlans: fake }));

@@ -83,7 +83,7 @@ class StageHeartbeats {
  * weeklyDocs 经 Go batch-apply 落库；no_op 成功返回；infeasible = permanent error
  * （带 failedChecks JSON，不重试）。
  */
-export function createRollingJobHandler(deps: RollingHandlerDeps): Handler {
+export function createRollingJobHandler(deps: RollingHandlerDeps, now: () => Date = () => new Date()): Handler {
   return async (job: PlanJob, hb) => {
     let request: RollingJobRequest;
     try {
@@ -91,12 +91,14 @@ export function createRollingJobHandler(deps: RollingHandlerDeps): Handler {
     } catch (error) {
       throw newPermanentError(ERROR_CODES.CONTRACT_VIOLATION, error);
     }
-    return runRollingJob(deps, request, job.userId, hb);
+    const startedAt = now().toISOString();
+    const asOf = request.as_of === undefined || shanghaiDay(request.as_of) < shanghaiDay(startedAt) ? startedAt : request.as_of;
+    return runRollingJob(deps, { ...request, as_of: asOf }, job.userId, hb, () => shanghaiDay(now().toISOString()));
   };
 }
 
 /** 生产与离线测评共用读档、周窗推导和投影；输出通道由调用方装配。 */
-export async function runRollingJob(deps: RollingHandlerDeps, request: RollingJobRequest, userId: string, hb: Heartbeat) {
+export async function runRollingJob(deps: RollingHandlerDeps, request: RollingJobRequest, userId: string, hb: Heartbeat, publicationDay?: () => string) {
   const stages = new StageHeartbeats(hb);
   const asOfDay = shanghaiDay(request.as_of ?? new Date().toISOString());
 
@@ -180,6 +182,9 @@ export async function runRollingJob(deps: RollingHandlerDeps, request: RollingJo
 
   // ④ 落库：weeklyDocs 批量进 Go（同 master_plan 周期望替换 revision+1）。
   await stages.report(STAGE_OUTPUT);
+  if (publicationDay !== undefined && publicationDay() > asOfDay) {
+    throw new Error("rolling job crossed a Shanghai calendar day before publication");
+  }
   const applied = await applyWeeklyDocs(deps.weeklyPlans, userId, rollingMasterId, outcome.weeklyDocs);
   return {
     result: JSON.stringify({

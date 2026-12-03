@@ -9,6 +9,8 @@ type PageUnderTest = {
     legacyFavoritesCount: number;
     legacyImportMessage: string;
     cardImage: string;
+    showCalendar: boolean;
+    calendarRanges: { label: string }[];
   };
   setData(data: object): void;
   onLoad(options: { share?: string; favoriteDraft?: string }): void;
@@ -21,6 +23,7 @@ type PageUnderTest = {
   onDeleteFavorite(event: { currentTarget: { dataset: { id: string } } }): Promise<void>;
   onImportLegacyFavorites(): Promise<void>;
   onOpenCard(): void;
+  onOpenCalendar(): void;
   onShareAppMessage(): { path: string };
 };
 type TestRequest = {
@@ -78,11 +81,7 @@ Object.assign(globalThis, {
       options.success({ tempFilePath: '/tmp/pace-card.png' });
     },
     request: (request: TestRequest) => {
-      if (request.url.endsWith('/race-templates')) {
-        request.success({ statusCode: 200, data: { templates: [] }, header: {} });
-      } else {
-        favoriteRequests.push(request);
-      }
+      favoriteRequests.push(request);
     },
   },
 });
@@ -255,7 +254,12 @@ respond(deletingRequest, 204);
 await successfulDelete;
 assert.equal(page.data.favorites.some(({ id }) => id === '15'), false);
 
+page.onOpenCalendar();
+assert.equal(page.data.showCalendar, true);
+assert.equal(page.data.calendarRanges.length, 2);
 userStore.clear();
+assert.equal(page.data.showCalendar, false);
+assert.deepEqual(page.data.calendarRanges, []);
 assert.deepEqual(page.data.favorites, []);
 assert.equal(page.data.result, null);
 assert.equal(page.data.cardImage, '');

@@ -1,6 +1,9 @@
+import { getLogger } from "@stride/common";
 import type { Hono, MiddlewareHandler } from "hono";
 import type { AuthEnv } from "../auth.js";
 import type { RollingScanRunner } from "../coach/rollingScan.js";
+
+const logger = getLogger("coachApi:rollingScan");
 
 /**
  * #858 PR-C 下半——夜检扫描内部端点：`POST /api/internal/coach/rolling-scan`。
@@ -23,7 +26,12 @@ export function registerRollingScanRoutes(app: Hono<AuthEnv>, dependencies: { sc
     } catch {
       // 空 body 合法（缺省=现在）
     }
-    const summary = await dependencies.scan.runRollingScan({ dispatch: true, ...(asOf !== undefined ? { asOf } : {}) });
-    return context.json(summary, 200);
+    try {
+      const summary = await dependencies.scan.runRollingScan({ dispatch: true, ...(asOf !== undefined ? { asOf } : {}) });
+      return context.json(summary, 200);
+    } catch {
+      logger.error({ requestId: context.get("requestId"), code: "rolling_scan_failed" }, "nightly rolling scan failed");
+      return context.json({ error: "rolling_scan_failed" }, 500);
+    }
   });
 }
