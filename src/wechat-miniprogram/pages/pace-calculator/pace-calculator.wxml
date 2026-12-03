@@ -112,7 +112,7 @@
     </view>
     <template is="splits" data="{{rows: result[splitView], label: splitView === 'rows' ? '分段' : '距离'}}" />
     <view class="actions">
-      <button class="secondary" bindtap="onSaveFavorite">收藏</button>
+      <button class="secondary" disabled="{{favoritesBusy || favoritesLoading}}" bindtap="onSaveFavorite">收藏</button>
       <button class="secondary" open-type="share">分享</button>
       <button class="secondary" bindtap="onOpenCard">生成配速卡</button>
     </view>
@@ -121,12 +121,25 @@
   <view class="panel favorites">
     <button class="favorites-toggle" bindtap="onToggleFavorites"><text>我的收藏（{{favorites.length}}）</text><text>{{showFavorites ? '收起' : '展开'}}</text></button>
     <block wx:if="{{showFavorites}}">
-      <view wx:if="{{!favorites.length}}" class="hint">收藏计算结果后，可在此加载方案。</view>
+      <block wx:if="{{!favoritesSignedIn}}">
+        <view class="hint">登录后可在不同设备上查看收藏。</view>
+        <button class="text-action" bindtap="onFavoriteLogin">去登录</button>
+      </block>
+      <block wx:else>
+        <view wx:if="{{favoritesLoading}}" class="hint">正在读取收藏…</view>
+        <block wx:elif="{{favoritesError}}">
+          <view class="hint">读取收藏失败。</view>
+          <button class="text-action" disabled="{{favoritesBusy}}" bindtap="onRetryFavorites">重试</button>
+        </block>
+        <view wx:elif="{{!favorites.length}}" class="hint">收藏计算结果后，可在此加载方案。</view>
+        <button wx:if="{{legacyFavoritesCount}}" class="text-action" disabled="{{favoritesBusy || favoritesLoading}}" bindtap="onImportLegacyFavorites">导入本机收藏（{{legacyFavoritesCount}}）</button>
+        <view wx:if="{{legacyImportMessage}}" class="hint">{{legacyImportMessage}}</view>
+      </block>
       <view wx:for="{{favorites}}" wx:key="id" class="favorite">
         <view class="favorite-row">
           <view class="favorite-info"><text class="favorite-name">{{item.name}}</text><text class="hint">{{item.summary}}</text><text class="hint">{{item.date}}</text></view>
           <button class="text-action" data-id="{{item.id}}" bindtap="onLoadFavorite">加载</button>
-          <button class="text-action destructive" data-id="{{item.id}}" bindtap="onDeleteFavorite">删除</button>
+          <button class="text-action destructive" disabled="{{favoritesBusy || favoritesLoading}}" data-id="{{item.id}}" bindtap="onDeleteFavorite">删除</button>
         </view>
         <button class="text-action favorite-detail" data-id="{{item.id}}" bindtap="onToggleFavoriteDetails">{{expandedFavoriteId === item.id ? '收起明细' : '查看明细'}}</button>
         <template wx:if="{{expandedFavoriteId === item.id}}" is="splits" data="{{rows: item.splits, label: '距离'}}" />

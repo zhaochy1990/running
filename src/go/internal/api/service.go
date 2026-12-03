@@ -251,6 +251,7 @@ type Config struct {
 	// surface (issue #391): 收藏 + 参赛计划. Two sibling registrars sharing the
 	// auth path. Leave zero to run without them (e.g. in tests).
 	RaceFavoriteStore RaceFavoriteStore
+	PaceFavoriteStore PaceFavoriteStore
 	RacePlanStore     RacePlanStore
 	// CustomRaceStore backs the「我的比赛」custom-race surface (#474): user-added
 	// races outside race_calendar, plus the my-races aggregate. Shares the
@@ -392,6 +393,7 @@ type Service struct {
 	legalDocuments  *legalDocumentRoutes
 	raceCalendar    *raceCalendarRoutes
 	raceFavorites   *raceFavoriteRoutes
+	paceFavorites   paceFavoriteRoutes
 	racePlans       *racePlanRoutes
 	customRaces     *customRaceRoutes
 	roadmap         *roadmapRoutes
@@ -477,6 +479,7 @@ func NewService(cfg Config) *Service {
 		legalDocuments:          newLegalDocumentRoutes(cfg.LegalDocumentStore, log),
 		raceCalendar:            newRaceCalendarRoutes(cfg.RaceCalendarStore, cfg.RaceContentStore, log, cfg.RaceItemGeocoder),
 		raceFavorites:           newRaceFavoriteRoutes(cfg.RaceFavoriteStore, log),
+		paceFavorites:           paceFavoriteRoutes{store: cfg.PaceFavoriteStore, log: log},
 		racePlans:               newRacePlanRoutes(cfg.RacePlanStore, log),
 		customRaces:             newCustomRaceRoutes(cfg.CustomRaceStore, cfg.RacePlanStore, log),
 		roadmap:                 newRoadmapRoutes(cfg.RoadmapStore, log),
@@ -641,6 +644,7 @@ func (s *Service) Router() *gin.Engine {
 	// Race engagement (收藏 + 参赛计划): user-tier "me" endpoints, same group as
 	// the sibling user surfaces.
 	s.raceFavorites.register(authed)
+	s.paceFavorites.register(authed)
 	s.racePlans.register(authed)
 	s.customRaces.register(authed)
 	// Unified workout surface (devops#586): same default-deny group as the

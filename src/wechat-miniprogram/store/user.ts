@@ -1,10 +1,12 @@
 import { getStoredUser, hasValidToken, logout } from '../services/auth';
+import { requestSessionVersion } from '../services/request';
 import type { UserProfile } from '../types/api';
 
 interface UserState {
   user: UserProfile | null;
   isAuthenticated: boolean;
   isLoading: boolean;
+  sessionVersion: number;
 }
 
 type Listener = (state: UserState) => void;
@@ -14,6 +16,7 @@ class UserStore {
     user: null,
     isAuthenticated: false,
     isLoading: true,
+    sessionVersion: requestSessionVersion,
   };
 
   private listeners = new Set<Listener>();
@@ -38,11 +41,18 @@ class UserStore {
       user,
       isAuthenticated: authed && !!user,
       isLoading: false,
+      sessionVersion: requestSessionVersion,
     };
   }
 
   getState(): UserState {
     return { ...this.state };
+  }
+
+  getAuthenticatedSession(): { userId: string; version: number } | null {
+    const { user, isAuthenticated, isLoading, sessionVersion } = this.state;
+    if (!isAuthenticated || isLoading || !user?.id || sessionVersion !== requestSessionVersion) return null;
+    return { userId: user.id, version: sessionVersion };
   }
 
   // 数据页用：等认证流程 settle 后再取 user / 发请求，避免 401（先认证后取数）。
@@ -53,6 +63,7 @@ class UserStore {
   setUser(user: UserProfile): void {
     this.state.user = user;
     this.state.isAuthenticated = hasValidToken();
+    this.state.sessionVersion = requestSessionVersion;
     this.emit();
   }
 
@@ -68,6 +79,7 @@ class UserStore {
     logout();
     this.state.user = null;
     this.state.isAuthenticated = false;
+    this.state.sessionVersion = requestSessionVersion;
     this.emit();
   }
 

@@ -635,6 +635,7 @@ func TestDeleteUserData_CoversSensitiveTables(t *testing.T) {
 	for _, table := range []string{
 		"ability_snapshot", "activity_ability", "vo2max_pb", "activity_zones",
 		"scheduled_workout", "weekly_feedback", "race_favorite", "race_plan",
+		"pace_favorite",
 		"user_home_city", "user_home_city_history", "user_body_composition_scan",
 	} {
 		addUserTableCleanup(t, st, table, deletedUID, keptUID)
@@ -693,6 +694,9 @@ func TestDeleteUserData_CoversSensitiveTables(t *testing.T) {
 		}
 		if err := st.db.Create(&RaceFavorite{UserID: uid, RaceEventID: 1, CreatedAt: now}).Error; err != nil {
 			t.Fatalf("seed race favorite: %v", err)
+		}
+		if _, created, err := st.CreatePaceFavorite(ctx, uid, "5K", []byte(`{"mode":"time","distance":"5","time":"","pace":"5:00"}`)); err != nil || !created {
+			t.Fatalf("seed pace favorite: created=%v, err=%v", created, err)
 		}
 		if err := st.db.Create(&RacePlan{UserID: uid, RaceEventID: 1, ItemType: "Marathon", State: "registered", CreatedAt: now, UpdatedAt: now}).Error; err != nil {
 			t.Fatalf("seed race plan: %v", err)
@@ -817,6 +821,15 @@ func TestDeleteUserData_CoversSensitiveTables(t *testing.T) {
 	}
 	if n := count(&RaceFavorite{}, "user_id = ?", deletedUID); n != 0 {
 		t.Errorf("race_favorite rows survived: %d", n)
+	}
+	if favorites, err := st.ListPaceFavorites(ctx, deletedUID); err != nil || len(favorites) != 0 {
+		t.Fatalf("deleted user's pace favorites: %+v, err=%v", favorites, err)
+	}
+	if favorites, err := st.ListPaceFavorites(ctx, keptUID); err != nil || len(favorites) != 1 {
+		t.Fatalf("other user's pace favorites: %+v, err=%v", favorites, err)
+	}
+	if _, _, err := st.CreatePaceFavorite(ctx, deletedUID, "5K", []byte(`{"mode":"time","distance":"5","time":"","pace":"5:00"}`)); !errors.Is(err, ErrPaceFavoriteAccountErased) {
+		t.Fatalf("write after account erasure: %v", err)
 	}
 	if n := count(&RacePlan{}, "user_id = ?", deletedUID); n != 0 {
 		t.Errorf("race_plan rows survived: %d", n)
