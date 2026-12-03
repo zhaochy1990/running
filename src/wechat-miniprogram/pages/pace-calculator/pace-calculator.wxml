@@ -83,7 +83,6 @@
       <view class="metric {{tab === 'quick' && quickMode === 'pace' ? 'emphasis' : ''}}"><text>平均配速</text><text>{{result.pace}}</text></view>
     </view>
     <view class="hint">平均速度 {{result.speed}}</view>
-    <button class="primary calendar-entry" bindtap="onOpenCalendar">{{calendarSaved ? '查看已保存的训练课' : '保存到训练日历'}}</button>
     <view wx:if="{{tab === 'segment'}}" class="tabs inner-tabs split-tabs">
       <button class="tab {{splitView === 'rows' ? 'active' : ''}}" data-split="rows" bindtap="onSplitTap">分段明细</button>
       <button class="tab {{splitView === 'checkpoints' ? 'active' : ''}}" data-split="checkpoints" bindtap="onSplitTap">关键节点</button>
@@ -95,6 +94,7 @@
       <button class="secondary" open-type="share">分享</button>
       <button class="secondary" bindtap="onOpenCard">生成配速卡</button>
     </view>
+    <button class="primary calendar-entry" bindtap="onOpenCalendar">{{calendarSaved ? '查看已保存的训练课' : '保存到训练日历'}}</button>
   </view>
 
   <view class="panel favorites">
@@ -122,9 +122,9 @@
     </view>
     <scroll-view scroll-y class="card-scroll" enhanced bounces="{{false}}">
       <view class="card-content">
-        <picker mode="date" value="{{calendarDate}}" disabled="{{!!calendarBusy || calendarSaved}}" bindchange="onCalendarDateChange" aria-label="选择训练日期">
+        <picker mode="date" value="{{calendarDate}}" disabled="{{!!calendarBusy || calendarSaved}}" bindchange="onCalendarDateChange" aria-label="选择比赛日期">
           <view class="calendar-date field">
-            <text>训练日期</text>
+            <text>比赛日期</text>
             <text class="{{calendarSaved ? '' : 'calendar-date-value'}}">{{calendarDate}}</text>
           </view>
         </picker>

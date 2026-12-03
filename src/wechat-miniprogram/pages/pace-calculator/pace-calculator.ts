@@ -412,7 +412,7 @@ Page({
       await pushCustomWorkout(workoutId, date);
     } catch (error) {
       if (!(await this.hasCalendarWorkoutPushRecord(userId, date, workoutId))) throw error;
-      this.setData({ calendarError: '已有推送记录，请在手表上核对训练日期' });
+      this.setData({ calendarError: '已有推送记录，请在手表上核对比赛日期' });
       return;
     }
     this.setData({ calendarPushed: true });
