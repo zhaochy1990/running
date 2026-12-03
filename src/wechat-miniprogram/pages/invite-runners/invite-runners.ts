@@ -14,7 +14,9 @@ interface InviteRunnersData {
 
 interface InviteRunnersHandlers {
   onShow(): void;
+  onHide(): void;
   onUnload(): void;
+  showShareMenu(code: string): void;
   load(): Promise<void>;
   onLogin(): void;
   onRulesOpen(): void;
@@ -38,6 +40,10 @@ Page<InviteRunnersData, InviteRunnersHandlers>({
     void this.load();
   },
 
+  onHide() {
+    this._loadVersion = (this._loadVersion ?? 0) + 1;
+  },
+
   onUnload() {
     this._loadVersion = (this._loadVersion ?? 0) + 1;
   },
@@ -46,6 +52,7 @@ Page<InviteRunnersData, InviteRunnersHandlers>({
     const version = (this._loadVersion ?? 0) + 1;
     this._loadVersion = version;
     this.setData({ status: 'loading', code: '', codeError: false });
+    wx.hideShareMenu({ menus: ['shareAppMessage'] });
     await userStore.waitForAuth();
     if (version !== this._loadVersion) return;
     if (!userStore.getState().isAuthenticated) {
@@ -62,18 +69,26 @@ Page<InviteRunnersData, InviteRunnersHandlers>({
         rewardPoints: summary.reward_points,
         code,
       });
-      if (code) return;
+      if (code) {
+        this.showShareMenu(code);
+        return;
+      }
       try {
         const issued = await issueFriendInvitationCode();
         if (version !== this._loadVersion) return;
         const issuedCode = friendInvitationCode(issued.code);
         this.setData({ code: issuedCode, codeError: !issuedCode });
+        this.showShareMenu(issuedCode);
       } catch {
         if (version === this._loadVersion) this.setData({ codeError: true });
       }
     } catch {
       if (version === this._loadVersion) this.setData({ status: 'error' });
     }
+  },
+
+  showShareMenu(code) {
+    if (code) wx.showShareMenu({ menus: ['shareAppMessage'] });
   },
 
   onLogin() {

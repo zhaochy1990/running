@@ -4,22 +4,22 @@
   background: linear-gradient(155deg, rgba(var(--color-accent-rgb), 0.12), var(--color-card) 75%);
 }
 
-.invite-hero__header,
-.invite-stats {
+.invite-hero__header {
+  position: relative;
   display: flex;
   align-items: center;
-}
-
-.invite-hero__header {
-  justify-content: space-between;
+  min-height: 72rpx;
+  padding-right: 88rpx;
 }
 
 .invite-rules-button {
   width: 72rpx;
   min-width: 0;
   max-width: 72rpx;
-  flex: 0 0 72rpx;
-  margin: 0 -4rpx 0 0;
+  position: absolute;
+  top: 0;
+  right: 0;
+  margin: 0;
   padding: 0;
   border-radius: 50%;
   background: var(--color-card);
@@ -34,6 +34,8 @@
 }
 
 .invite-stats {
+  display: flex;
+  align-items: center;
   gap: 28rpx;
   margin-top: 28rpx;
 }

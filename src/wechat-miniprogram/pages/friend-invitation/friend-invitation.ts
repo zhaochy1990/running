@@ -1,6 +1,7 @@
 import { acceptFriendInvitation, validateFriendInvitation } from '../../services/friend-invitations';
 import { listPointsLedger } from '../../services/points';
 import { getMyProfile } from '../../services/profile';
+import { ApiError, requestSessionVersion } from '../../services/request';
 import { userStore } from '../../store/index';
 import { openLogin } from '../../utils/authGate';
 import {
@@ -27,7 +28,8 @@ interface FriendInvitationHandlers {
   onShow(): void;
   onHide(): void;
   onUnload(): void;
-  load(): Promise<void>;
+  onReload(): void;
+  load(allowSessionRecovery?: boolean): Promise<void>;
   onAccept(): Promise<void>;
   onOrdinaryLogin(): void;
   onBindWatch(): void;
@@ -40,6 +42,8 @@ interface FriendInvitationHandlers {
   _unloaded?: boolean;
   _loadVersion?: number;
 }
+
+let latestAcceptance: symbol | undefined;
 
 Page<FriendInvitationData, FriendInvitationHandlers>({
   data: {
@@ -59,6 +63,10 @@ Page<FriendInvitationData, FriendInvitationHandlers>({
 
   onShow() {
     this._visible = true;
+    this.onReload();
+  },
+
+  onReload() {
     void this.load();
   },
 
@@ -72,12 +80,13 @@ Page<FriendInvitationData, FriendInvitationHandlers>({
     this._loadVersion = (this._loadVersion ?? 0) + 1;
   },
 
-  async load() {
+  async load(allowSessionRecovery = true) {
     const version = (this._loadVersion ?? 0) + 1;
     this._loadVersion = version;
     await userStore.waitForAuth();
     if (version !== this._loadVersion) return;
-    if (!userStore.getState().isAuthenticated) {
+    const session = userStore.getAuthenticatedSession();
+    if (!session) {
       const code = this._code;
       const pending = getPendingInvitation();
       if (pending && pending.code === code) {
@@ -102,11 +111,21 @@ Page<FriendInvitationData, FriendInvitationHandlers>({
     this.setData({ account: 'member', rewards: 'loading', registeredPoints: 0, watchPoints: 0, watchReady: false });
     try {
       const [points, profile] = await Promise.all([loadNewcomerRewards(), getMyProfile(false)]);
-      if (version === this._loadVersion) {
-        this.setData({ rewards: 'ready', watchReady: profile.onboarding?.watch_ready === true, ...points });
+      if (version !== this._loadVersion) return;
+      if (session.version !== userStore.getAuthenticatedSession()?.version) return this.load(allowSessionRecovery);
+      this.setData({ rewards: 'ready', watchReady: profile.onboarding?.watch_ready === true, ...points });
+    } catch (err) {
+      if (version !== this._loadVersion) return;
+      if (session.version !== userStore.getAuthenticatedSession()?.version) {
+        return this.load(allowSessionRecovery);
       }
-    } catch {
-      if (version === this._loadVersion) this.setData({ rewards: 'error' });
+      if (err instanceof ApiError && err.statusCode === 401) {
+        userStore.clear();
+        if (allowSessionRecovery) await getApp<IAppOption>()?.recoverSession?.();
+        if (version === this._loadVersion) return this.load(false);
+        return;
+      }
+      this.setData({ rewards: 'error' });
     }
   },
 
@@ -120,22 +139,30 @@ Page<FriendInvitationData, FriendInvitationHandlers>({
     }
     if (!code || !['valid', 'accepted'].includes(this.data.invitation)) return;
     this.setData({ accepting: true });
+    const attempt = Symbol();
+    latestAcceptance = attempt;
+    const session = requestSessionVersion;
     try {
       const result = await acceptFriendInvitation(code);
-      if (!this._visible) return;
+      if (latestAcceptance !== attempt || requestSessionVersion !== session) return;
       if (!result.valid) {
-        this.setData({ invitation: 'invalid' });
+        if (!this._unloaded) this.setData({ invitation: 'invalid' });
         return;
       }
       if (!result.invitation_token || !result.expires_at ||
           !savePendingInvitation(code, result.invitation_token, result.expires_at)) {
-        this.setData({ invitation: 'unavailable' });
+        if (!this._unloaded) this.setData({ invitation: 'unavailable' });
         return;
       }
-      this.setData({ invitation: 'accepted' });
-      openLogin(friendInvitationPath(code));
+      if (!this._unloaded) {
+        this._loadVersion = (this._loadVersion ?? 0) + 1;
+        this.setData({ invitation: 'accepted' });
+      }
+      if (this._visible) openLogin(friendInvitationPath(code));
     } catch {
-      if (this._visible) this.setData({ invitation: 'unavailable' });
+      if (!this._unloaded && latestAcceptance === attempt && requestSessionVersion === session) {
+        this.setData({ invitation: 'unavailable' });
+      }
     } finally {
       if (!this._unloaded) this.setData({ accepting: false });
     }

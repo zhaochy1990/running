@@ -7,6 +7,7 @@ import {
 } from '../services/friend-invitations.ts';
 import {
   clearPendingInvitation,
+  friendInvitationPath,
   friendInvitationShare,
   getPendingInvitation,
   savePendingInvitation,
@@ -20,6 +21,12 @@ const token = 'accepted-registration-token';
 const now = Date.parse('2026-12-03T01:00:00Z');
 const expiry = '2026-12-10T01:00:00Z';
 const realNow = Date.now;
+const onboardingRedirects: string[] = [];
+const loginRedirects: string[] = [];
+const acceptResponses = new Map<string, (res: unknown) => void>();
+let deferAcceptance = false;
+let rejectMemberReads = false;
+let recoveryAttempts = 0;
 Date.now = () => now;
 Object.assign(globalThis, {
   wx: {
@@ -27,8 +34,20 @@ Object.assign(globalThis, {
     setStorageSync: (key: string, value: unknown) => storage.set(key, value),
     removeStorageSync: (key: string) => storage.delete(key),
     login: async () => ({ code: 'wx-login-code' }),
+    showToast: () => undefined,
+    redirectTo: ({ url }: { url: string }) => onboardingRedirects.push(url),
+    navigateTo: ({ url }: { url: string }) => loginRedirects.push(url),
     request: (options: (typeof requests)[number] & { success(res: unknown): void }) => {
       requests.push(options);
+      if (rejectMemberReads && /\/(points|profile|refresh)(\?|$)/.test(options.url)) {
+        options.success({ statusCode: 401, data: {}, header: {} });
+        return;
+      }
+      if (deferAcceptance && options.url.endsWith('/invitations/accept')) {
+        const code = (options.data as { code: string }).code;
+        acceptResponses.set(code, (res) => options.success(res));
+        return;
+      }
       const data = options.url.endsWith('/invitations/accept')
         ? { valid: true, invitation_token: token, expires_at: expiry }
         : options.url.endsWith('/invitations/validate')
@@ -41,7 +60,36 @@ Object.assign(globalThis, {
       options.success({ statusCode: 200, data, header: {} });
     },
   },
+  getApp: () => ({ recoverSession: async () => { recoveryAttempts++; return false; } }),
 });
+
+async function capturePage<T extends { data: object }>(loadPage: () => Promise<unknown>): Promise<() => T> {
+  let definition: T | undefined;
+  Object.assign(globalThis, { Page: (page: T) => { definition = page; } });
+  await loadPage();
+  const page = definition;
+  if (!page) throw new Error('page registration missing');
+  return () => ({
+    ...page,
+    data: { ...page.data },
+    setData(patch: Partial<T['data']>) { Object.assign(this.data, patch); },
+  });
+}
+
+interface LoginPage {
+  data: { tab: 'phone'; agreed: boolean; phone: string; code: string };
+  onLoad(query: { redirect: string }): void;
+  onLoginTap(): Promise<void>;
+}
+
+interface LandingPage {
+  data: { account: string; invitation: string };
+  onLoad(query: { channel: string; code: string }): void;
+  load(): Promise<void>;
+  onOrdinaryLogin(): void;
+  onAccept(): Promise<void>;
+  onHide(): void;
+}
 
 try {
   assert.deepEqual(friendInvitationShare(code), {
@@ -76,8 +124,71 @@ try {
   assert.equal(getPendingInvitation(), undefined);
   await wechatBindPhone('13800138000', '123456', getPendingInvitation()?.token);
   assert.equal(Object.hasOwn(requests[5].data as object, 'invitation_token'), false);
+
+  const newLogin = await capturePage<LoginPage>(() => import('../pages/login/login.ts'));
+  const newLanding = await capturePage<LandingPage>(() => import('../pages/friend-invitation/friend-invitation.ts'));
+  const { userStore } = await import('../store/index.ts');
+  userStore.setLoading(false);
+
+  const loginA = newLogin();
+  Object.assign(loginA.data, { tab: 'phone', agreed: true, phone: '13800138000', code: '123456' });
+  savePendingInvitation(code, token, expiry);
+  loginA.onLoad({ redirect: encodeURIComponent(friendInvitationPath(code)) });
+  savePendingInvitation(secondCode, 'newer-token', expiry);
+  await loginA.onLoginTap();
+  assert.equal((requests.findLast((request) => request.url.endsWith('/oauth/token'))?.data as Record<string, unknown>).invitation_token, token);
+  assert.equal(getPendingInvitation()?.code, secondCode);
+
+  const recoveredLogin = newLogin();
+  Object.assign(recoveredLogin.data, { tab: 'phone', agreed: true, phone: '13800138000', code: '123456' });
+  recoveredLogin.onLoad({ redirect: encodeURIComponent('/pages/checkin/checkin') });
+  await recoveredLogin.onLoginTap();
+  assert.equal((requests.findLast((request) => request.url.endsWith('/oauth/token'))?.data as Record<string, unknown>).invitation_token, 'newer-token');
+  assert.equal(getPendingInvitation(), undefined);
+  await new Promise((resolve) => setTimeout(resolve, 1020));
+  assert.deepEqual(onboardingRedirects, [code, secondCode].map((value) =>
+    `/pages/onboarding/onboarding?redirect=${encodeURIComponent(friendInvitationPath(value))}`,
+  ));
+
+  rejectMemberReads = true;
+  const landing = newLanding();
+  landing.onLoad({ channel: 'wechat_friend', code });
+  await landing.load();
+  assert.equal(recoveryAttempts, 1);
+  assert.equal(landing.data.account, 'guest');
+  assert.equal(landing.data.invitation, 'valid');
+  landing.onOrdinaryLogin();
+  assert.deepEqual(loginRedirects, [`/pages/login/login?redirect=${encodeURIComponent(friendInvitationPath(code))}&skipInvitation=1`]);
+
+  deferAcceptance = true;
+  const acceptA = landing.onAccept();
+  landing.onHide();
+  finishAcceptance(code, token);
+  await acceptA;
+  assert.equal(getPendingInvitation()?.token, token);
+  assert.equal(loginRedirects.length, 1);
+  clearPendingInvitation(token);
+  await landing.load();
+
+  const lateAcceptance = landing.onAccept();
+  const otherLanding = newLanding();
+  otherLanding.onLoad({ channel: 'wechat_friend', code: secondCode });
+  await otherLanding.load();
+  const latestAcceptance = otherLanding.onAccept();
+  finishAcceptance(secondCode, 'newest-token');
+  await latestAcceptance;
+  finishAcceptance(code, token);
+  await lateAcceptance;
+  assert.equal(getPendingInvitation()?.token, 'newest-token');
 } finally {
   Date.now = realNow;
+}
+
+function finishAcceptance(code: string, invitationToken: string): void {
+  const reply = acceptResponses.get(code);
+  assert.ok(reply);
+  acceptResponses.delete(code);
+  reply({ statusCode: 200, header: {}, data: { valid: true, invitation_token: invitationToken, expires_at: expiry } });
 }
 
 console.log('friendInvitation.check: all assertions passed');

@@ -103,7 +103,7 @@
         </view>
       </view>
 
-      <view class="card invite-entry" bindtap="onInviteTap" role="button" aria-label="邀请跑友">
+      <view class="card invite-entry" bindtap="onInviteTap" aria-role="button" aria-label="邀请跑友">
         <view>
           <view class="chead__t">邀请跑友</view>
           <view class="invite-entry__desc">好友首次注册，你得 10 积分</view>
