@@ -12506,7 +12506,14 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "type": {
-                    "type": "string"
+                    "type": "string",
+                    "enum": [
+                        "earn_checkin",
+                        "redeem",
+                        "expire",
+                        "adjust",
+                        "earn_register"
+                    ]
                 }
             }
         },

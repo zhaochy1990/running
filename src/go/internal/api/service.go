@@ -133,9 +133,10 @@ type Config struct {
 
 	// User/onboarding surface (ADR 0013) — a sibling registrar sharing the auth
 	// path. Leave zero to run the job/pipeline API only (e.g. in tests).
-	UserStore    UserStore
-	InjuryStore  InjuryStore
-	CheckInStore CheckInStore
+	UserStore            UserStore
+	InjuryStore          InjuryStore
+	CheckInStore         CheckInStore
+	RegistrationReceipts RegistrationReceiptStore
 	// OnboardingSyncService backs the first-sync session endpoints
 	// (devops#1006): POST/GET /api/users/me/onboarding/sync. Nil leaves the
 	// routes mounted but answering 503 onboarding_sync_unavailable (the
@@ -344,6 +345,8 @@ type Config struct {
 
 // Service holds the wired dependencies and builds the gin router.
 type Service struct {
+	registrationReceipts RegistrationReceiptStore
+
 	enq            Enqueuer
 	jobs           JobGetter
 	jobsIdem       JobIdemLookup
@@ -458,6 +461,7 @@ func NewService(cfg Config) *Service {
 		syncPipelineIncremental: cfg.SyncPipelineIncremental,
 		jobCatalog:              cfg.JobCatalog,
 		pipelineCatalog:         cfg.PipelineCatalog,
+		registrationReceipts:    cfg.RegistrationReceipts,
 		users:                   newUserRoutes(cfg.UserStore, cfg.InjuryStore, cfg.CheckInStore, cfg.ProviderLogin, cfg.ProviderInfo, cfg.AuthNameSync, eraser, cfg.Features, cfg.Runs, log),
 		onboardingSync:          newOnboardingSyncRoutes(cfg.OnboardingSyncService, cfg.UserStore, cfg.Features, log),
 		goals:                   newGoalRoutes(cfg.GoalStore, log),
@@ -596,6 +600,7 @@ func (s *Service) Router() *gin.Engine {
 	// Internal plan-job surface (ADR 0033): the TS worker + Coach API keep the
 	// jobs table as the single async state store through Go, never directly.
 	authed.POST("/api/internal/jobs", s.createInternalJob)
+	authed.POST("/api/internal/registration-receipts", s.settleRegistrationReceipt)
 	authed.GET("/api/internal/jobs/:job_id", s.getInternalJob)
 	authed.POST("/api/internal/jobs/:job_id/transition", s.transitionJob)
 	authed.POST("/api/internal/jobs/stale-running", s.failStaleRunningJobs)

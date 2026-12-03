@@ -59,9 +59,10 @@ func newCheckInE2EServer(t *testing.T) *checkInE2EServer {
 	}
 	verifier := NewJWTVerifierFromKey(&key.PublicKey, testIssuer, testAudience)
 	svc := NewService(Config{
-		Auth:         NewAuthenticator(testToken, verifier),
-		UserStore:    store,
-		CheckInStore: store,
+		Auth:                 NewAuthenticator(testToken, verifier),
+		UserStore:            store,
+		CheckInStore:         store,
+		RegistrationReceipts: store,
 	})
 	srv := httptest.NewServer(svc.Router())
 	t.Cleanup(srv.Close)

@@ -58,7 +58,7 @@ func (s *Store) AutoMigrateCheckIn(ctx context.Context) error {
 // (devops#850 resolution extends this migration over the #883 ledger pair;
 // devops#909 adds point_product_skus and the products.spec_mode column).
 func (s *Store) AutoMigratePoints(ctx context.Context) error {
-	if err := s.db.WithContext(ctx).AutoMigrate(&PointTransaction{}, &UserPoint{},
+	if err := s.db.WithContext(ctx).AutoMigrate(&PointTransaction{}, &UserPoint{}, &RegistrationReceipt{}, &accountWriteFence{},
 		&PointProduct{}, &PointRedemption{}, &PointProductSku{}); err != nil {
 		return fmt.Errorf("storage: automigrate points: %w", err)
 	}
@@ -148,11 +148,7 @@ func (s *Store) CreateCheckIn(ctx context.Context, userID string, now time.Time)
 		}
 		// Atomic balance upsert: no explicit lock, concurrency-safe by MySQL's
 		// ON DUPLICATE KEY UPDATE (#848 resolution).
-		if err := tx.Exec(
-			"INSERT INTO user_points (user_id, balance, updated_at) VALUES (?, ?, ?) "+
-				"ON DUPLICATE KEY UPDATE balance = balance + VALUES(balance), updated_at = VALUES(updated_at)",
-			uid, points, nowUTC,
-		).Error; err != nil {
+		if err := addPointBalance(tx, uid, points, nowUTC); err != nil {
 			return err
 		}
 		balance, err := readBalance(tx, uid)
@@ -194,6 +190,14 @@ func (s *Store) idempotentCheckInResult(ctx context.Context, uid string, day tim
 		PointsEarned: 0, Balance: balance,
 		D7Completed: existing.CyclePosition == 7,
 	}, nil
+}
+
+func addPointBalance(tx *gorm.DB, uid string, amount int, at time.Time) error {
+	return tx.Exec(
+		"INSERT INTO user_points (user_id, balance, updated_at) VALUES (?, ?, ?) "+
+			"ON DUPLICATE KEY UPDATE balance = balance + VALUES(balance), updated_at = VALUES(updated_at)",
+		uid, amount, at,
+	).Error
 }
 
 // readBalance reads one user's materialized balance; an absent row means 0.

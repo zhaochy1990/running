@@ -2007,6 +2007,12 @@ definitions:
       remark:
         type: string
       type:
+        enum:
+        - earn_checkin
+        - redeem
+        - expire
+        - adjust
+        - earn_register
         type: string
     type: object
   api.pointsResponse:

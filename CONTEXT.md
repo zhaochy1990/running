@@ -420,9 +420,12 @@ _Avoid_: 前端容器、frontend app（后者只是其一部分）、BFF
 _Avoid_: 积分（单说有歧义——指余额还是流水？）、score
 
 **积分流水（Point Transaction）**：
-一次积分变动的只增不改记录：类型（签到所得 / 兑换 / 系统调整 / 过期）+ 带符号金额 +
+一次积分变动的只增不改记录：类型（签到所得 / 注册奖励 / 兑换 / 系统调整 / 过期）+ 带符号金额 +
 可空备注。余额是流水的物化汇总，流水永不回写、历史永不改。
 _Avoid_: 账单、余额修改记录
+
+**注册奖励（Registration Reward）**：
+Auth 实际创建砺跑账号且完成初始身份关联后，running 按账号结算一次的 5 分奖励。Auth 保存并重试注册回执，running 在同一事务记录回执、`earn_register` 积分流水及余额增量。流水以实际注册时间排序，`ref` 为回执事件标识，备注为「注册奖励」。 [注册回执 OpenAPI](docs/api/registration-receipts.openapi.yaml)
 
 **系统调整（Adjustment）**：
 运营在 admin 后台对单个用户余额的人工增减，必须附一句原因；在小程序积分明细中按方向
