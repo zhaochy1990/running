@@ -391,8 +391,14 @@
   font-size: 26rpx;
 }
 
-.calendar-dialog--compact {
-  height: 52vh;
+.calendar-dialog--single {
+  height: 520rpx;
+  max-height: 74vh;
+}
+
+.calendar-dialog--double {
+  height: 620rpx;
+  max-height: 74vh;
 }
 
 .calendar-dialog--tall {

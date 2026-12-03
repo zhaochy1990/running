@@ -115,7 +115,7 @@
 </view>
 
 <view wx:if="{{showCalendar}}" class="shade">
-  <view class="card-dialog calendar-dialog {{calendarRanges.length <= 2 ? 'calendar-dialog--compact' : calendarRanges.length > 6 ? 'calendar-dialog--tall' : ''}}" role="dialog" aria-label="保存到训练日历">
+  <view class="card-dialog calendar-dialog {{calendarRanges.length === 1 ? 'calendar-dialog--single' : calendarRanges.length === 2 ? 'calendar-dialog--double' : calendarRanges.length > 6 ? 'calendar-dialog--tall' : ''}}" role="dialog" aria-label="保存到训练日历">
     <view class="card-header">
       <text class="section-title">保存到训练日历</text>
       <button class="text-action" bindtap="onCloseCalendar" disabled="{{!!calendarBusy}}">关闭</button>
