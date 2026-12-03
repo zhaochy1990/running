@@ -221,8 +221,8 @@ func readNewcomerBackfillRow(tx *gorm.DB, userID string) (NewcomerBackfillRow, e
 			WHERE s.user_id = ? AND s.provider IN ('coros', 'garmin') AND s.binding_revision > 0
 			AND i.kind IN ('activities', 'health', 'dashboard')
 			AND i.fetch_credential LIKE CONCAT(s.provider, ':v1:range:', i.kind, ':%')
-			AND (i.status = 'done' OR (i.stage = 'recent' AND i.kind = 'activities' AND i.status = 'gap'
-				AND REGEXP_LIKE(i.fetch_credential, ':n=[1-9][0-9]*$')))
+			AND (i.status = ? OR (i.stage = ? AND i.kind = ? AND i.status = ?
+				AND REGEXP_LIKE(i.fetch_credential, ':n=[1-9][0-9]*(:|$)')))
 		) THEN 'completed_provider_fetch'
 		WHEN EXISTS (SELECT 1 FROM watch_binding_state WHERE user_id = ?)
 			OR EXISTS (SELECT 1 FROM provider_credentials WHERE user_id = ?)
@@ -231,7 +231,9 @@ func readNewcomerBackfillRow(tx *gorm.DB, userID string) (NewcomerBackfillRow, e
 			THEN 'unverified_hint'
 		ELSE 'none' END AS watch_evidence,
 		(SELECT value FROM sync_meta WHERE user_id = ? AND meta_key = ?) AS last_sync`,
-		userID, userID, userID, userID, userID, userID, userID, userID, userID, MetaKeyLastSyncTime).Scan(&evidence).Error
+		userID, userID, userID, userID,
+		OnboardingSyncItemDone, OnboardingSyncStageRecentRaw, OnboardingSyncItemKindActivities, OnboardingSyncItemGap,
+		userID, userID, userID, userID, userID, MetaKeyLastSyncTime).Scan(&evidence).Error
 	if err != nil {
 		return row, err
 	}

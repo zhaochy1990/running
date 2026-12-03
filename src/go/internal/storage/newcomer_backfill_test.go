@@ -158,7 +158,10 @@ func seedBackfillFetch(t *testing.T, st *Store, id, status string) {
 	session := OnboardingSyncSession{SessionID: uuid.NewString(), UserID: id, Provider: "garmin", BindingRevision: 1,
 		AnchorDay: "2026-05-01", AnchorAtUTC: time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)}
 	fetch := "garmin:v1:range:activities:2026-04-01..2026-05-01:obs=2026-04-01..2026-05-01:n=10"
-	item := OnboardingSyncWorkItem{SessionID: session.SessionID, Stage: "recent", Status: status,
+	if status == OnboardingSyncItemGap {
+		fetch += ":missing=1:reused=2"
+	}
+	item := OnboardingSyncWorkItem{SessionID: session.SessionID, Stage: OnboardingSyncStageRecentRaw, Status: status,
 		Kind: OnboardingSyncItemKindActivities, RangeFrom: "2026-04-01", RangeTo: "2026-05-01", FetchCredential: &fetch}
 	if err := st.db.Create(&session).Error; err != nil {
 		t.Fatal(err)
