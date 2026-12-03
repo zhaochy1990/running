@@ -165,11 +165,15 @@ func (s *Store) SetWatchReady(ctx context.Context, userID string) error {
 		if credentials == 0 {
 			return ErrNoProviderCredential
 		}
-		return tx.Model(&UserOnboarding{}).Where("user_id = ?", uid).Updates(map[string]interface{}{
-			"watch_ready": true,
-			"updated_at":  now,
-		}).Error
+		return markWatchReady(tx, uid, now)
 	})
+}
+
+func markWatchReady(tx *gorm.DB, uid string, now time.Time) error {
+	return tx.Model(&UserOnboarding{}).Where("user_id = ?", uid).Updates(map[string]interface{}{
+		"watch_ready": true,
+		"updated_at":  now,
+	}).Error
 }
 
 // ClearWatchReady is the compatibility flag mutation used by non-atomic stores.
@@ -293,7 +297,7 @@ var userOwnedDeletionModels = []any{
 	&ProviderEvent{},
 	// Check-in + points ledger (devops#883): plain user-owned rows, the
 	// append-only ledger included — account erasure removes the whole history.
-	&CheckInRecord{}, &PointTransaction{}, &UserPoint{}, &RegistrationReceipt{},
+	&CheckInRecord{}, &PointTransaction{}, &UserPoint{}, &RegistrationReceipt{}, &FirstWatchBinding{},
 	// Redemption orders + address book (devops#884): plain user-owned rows.
 	// point_products is deliberately absent — global content (same standing
 	// as roadmap_features) that erasure never touches.

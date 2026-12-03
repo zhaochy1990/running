@@ -18,3 +18,8 @@ The Go `cmd/api` so far only *connected* a watch (`POST /api/users/me/watch/logi
 - **Coexistence follow-up:** the frontend still calls per-provider `/coros/login`+`/garmin/login`; routing must continue to respect the `coros_ready → watch_ready` frontend compatibility tracked in ADR 0013.
 - **Capability divergence is visible:** until the Go COROS adapter implements push/delete, the WatchPage would show fewer capability chips under Go than under Python. Acceptable during coexistence; closes as adapters gain features.
 - **`Provider.Logout` remains dead code.** When a provider grows real server-side session revocation, disconnect should route through `Logout` instead of the direct store delete.
+
+
+## 首次绑定奖励（#1183）
+
+`POST /api/users/me/watch/login` 通过数据源的登录验证后，会在同一事务保存凭据和绑表状态，记录首次绑定事实，发放一次 5 分并写入 `earn_watch_bind` 流水。现有绑表响应保持原有字段，客户端通过 `GET /api/users/me/points` 查询到账。解绑、重绑以及另一数据源沿用同一砺跑账号的发放记录。凭据刷新、建档、完成 Onboarding 和后台同步各自沿用原有行为。账号注销会删除首次绑定事实及对应的积分数据。
