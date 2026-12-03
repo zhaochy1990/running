@@ -1,0 +1,88 @@
+@import '../../styles/friend-invitation.wxss';
+
+.invite-hero {
+  background: linear-gradient(155deg, rgba(var(--color-accent-rgb), 0.12), var(--color-card) 75%);
+}
+
+.invite-hero__header,
+.invite-stats {
+  display: flex;
+  align-items: center;
+}
+
+.invite-hero__header {
+  justify-content: space-between;
+}
+
+.invite-rules-button {
+  width: 72rpx;
+  min-width: 0;
+  max-width: 72rpx;
+  flex: 0 0 72rpx;
+  margin: 0 -4rpx 0 0;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--color-card);
+  color: var(--color-accent-deep);
+  font-size: 34rpx;
+  font-weight: 700;
+  line-height: 72rpx;
+}
+
+.invite-rules-button::after {
+  border: 0;
+}
+
+.invite-stats {
+  gap: 28rpx;
+  margin-top: 28rpx;
+}
+
+.invite-stat {
+  flex: 1;
+  padding: 20rpx;
+  border-radius: 24rpx;
+  background: var(--color-card);
+}
+
+.invite-stat__value {
+  color: var(--color-accent-deep);
+  font-size: 48rpx;
+  font-weight: 700;
+}
+
+.invite-stat__label {
+  margin-top: 6rpx;
+  color: var(--color-text-secondary);
+  font-size: 26rpx;
+}
+
+.invite-rules-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(20, 20, 25, 0.45);
+}
+
+.invite-rules {
+  width: 640rpx;
+  max-width: calc(100% - 56rpx);
+  box-sizing: border-box;
+  padding: 36rpx 32rpx 28rpx;
+  border-radius: 32rpx;
+  background: var(--color-card);
+}
+
+.invite-rules__body {
+  max-height: 50vh;
+  margin-top: 12rpx;
+}
+
+.invite-rules__section {
+  margin-top: 22rpx;
+  font-size: 28rpx;
+  font-weight: 600;
+}

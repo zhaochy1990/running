@@ -164,9 +164,9 @@ export interface PointsLedgerResponse {
 }
 
 /** 积分余额 + 流水倒序分页（cursor 透传即可，next_cursor=null 到底）。 */
-export function listPointsLedger(cursor?: string): Promise<PointsLedgerResponse> {
+export function listPointsLedger(cursor?: string, redirectOnSessionExpiry = true): Promise<PointsLedgerResponse> {
   const qs = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '';
-  return http.get<PointsLedgerResponse>(`/api/users/me/points${qs}`);
+  return http.get<PointsLedgerResponse>(`/api/users/me/points${qs}`, { redirectOnSessionExpiry });
 }
 
 /** 地址簿列表（服务端保证至多一条 is_default）。 */

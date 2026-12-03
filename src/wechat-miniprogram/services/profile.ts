@@ -145,8 +145,8 @@ export interface ProfileInput {
 }
 
 /** 读取当前用户数据面 profile（`profile` 可能为 null，表示尚未建立）。 */
-export function getMyProfile(): Promise<MyProfileData> {
-  return http.get<MyProfileData>(PROFILE_ENDPOINT);
+export function getMyProfile(redirectOnSessionExpiry = true): Promise<MyProfileData> {
+  return http.get<MyProfileData>(PROFILE_ENDPOINT, { redirectOnSessionExpiry });
 }
 
 /** 建立 profile（整表 POST；已存在时后端为 upsert）。 */

@@ -3,6 +3,7 @@
 // 「本月已签 N 天」在客户端算（utils/checkinCalendar，纯函数有自检）。
 import { userStore } from '../../store/index';
 import { openLogin } from '../../utils/authGate';
+import { INVITE_RUNNERS_PATH } from '../../utils/friendInvitation';
 import { createCheckIn, getCheckInStatus } from '../../services/checkin';
 import type { CheckInStatus } from '../../services/checkin';
 import { buildMonthBoard, cycleEarnedPoints, CYCLE_CUMULATIVE } from '../../utils/checkinCalendar';
@@ -57,6 +58,7 @@ interface CheckinPageHandlers {
   onRetry(): void;
   onDetailTap(): void;
   onMallTap(): void;
+  onInviteTap(): void;
   onRulesTap(): void;
   onRulesClose(): void;
   /** 阻断规则弹卡内点按冒泡到遮罩（遮罩 bindtap=关闭）。 */
@@ -271,6 +273,10 @@ Page<CheckinPageData, CheckinPageHandlers>({
       url: '/pages/points-mall/points-mall',
       fail: () => wx.redirectTo({ url: '/pages/points-mall/points-mall' }),
     });
+  },
+
+  onInviteTap() {
+    wx.navigateTo({ url: INVITE_RUNNERS_PATH });
   },
 
   onRulesTap() {

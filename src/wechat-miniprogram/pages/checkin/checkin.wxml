@@ -103,6 +103,14 @@
         </view>
       </view>
 
+      <view class="card invite-entry" bindtap="onInviteTap" role="button" aria-label="邀请跑友">
+        <view>
+          <view class="chead__t">邀请跑友</view>
+          <view class="invite-entry__desc">好友首次注册，你得 10 积分</view>
+        </view>
+        <image class="invite-entry__arrow" src="/assets/icons/chevron_right.svg" mode="aspectFit" />
+      </view>
+
       <!-- 签到成就卡：本轮里程碑 7 圆点（累计分值） -->
       <view class="card">
         <view class="chead">

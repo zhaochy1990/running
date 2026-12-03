@@ -676,3 +676,22 @@
 .guest-card__btn::after {
   border: none;
 }
+
+.invite-entry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24rpx;
+}
+
+.invite-entry__desc {
+  margin-top: 8rpx;
+  color: var(--color-text-secondary);
+  font-size: 26rpx;
+}
+
+.invite-entry__arrow {
+  width: 32rpx;
+  height: 32rpx;
+  flex: none;
+}
