@@ -10,12 +10,29 @@ export interface WorkoutPaceRange {
   distanceM: number;
   targetPace: string;
   marginSeconds: string;
+  rangeLabel: string;
   note: string | null;
   legacySavedRange?: string;
 }
 
 type WorkoutPaceMargin = Pick<WorkoutPaceRange, 'marginSeconds' | 'legacySavedRange'>;
 export type WorkoutPaceDraftRange = WorkoutPaceMargin | { fast: string; slow: string };
+
+function paceWorkoutBounds(targetPace: string, marginSeconds: string): { fast: number; slow: number } | null {
+  const pace = parsePaceSPerKm(targetPace, MAX_PACE_MINUTE_DIGITS) ?? 0;
+  const margin = Number(marginSeconds);
+  if (!/^\d+$/.test(marginSeconds) || !Number.isSafeInteger(pace + margin)) return null;
+  return { fast: Math.max(1, pace - margin), slow: Math.max(1, pace + margin) };
+}
+
+function formatPaceBounds(fast: number, slow: number): string {
+  return `${formatPace(fast).replace('/km', '')}–${formatPace(slow)}`;
+}
+
+export function paceWorkoutRangeLabel(targetPace: string, marginSeconds: string): string {
+  const bounds = paceWorkoutBounds(targetPace, marginSeconds);
+  return bounds ? formatPaceBounds(bounds.fast, bounds.slow) : '';
+}
 
 function restorePaceMargin(
   pace: number, draft: WorkoutPaceDraftRange | undefined, saved: boolean,
@@ -33,7 +50,7 @@ function restorePaceMargin(
   const margin = Math.max(Math.abs(pace - fast), Math.abs(slow - pace));
   const marginSeconds = String(margin);
   if (saved && (fast !== Math.max(1, pace - margin) || slow !== Math.max(1, pace + margin))) {
-    return { marginSeconds, legacySavedRange: `${formatPace(fast).replace('/km', '')}–${formatPace(slow)}` };
+    return { marginSeconds, legacySavedRange: formatPaceBounds(fast, slow) };
   }
   return { marginSeconds };
 }
@@ -46,11 +63,13 @@ export function workoutPaceRanges(
   return rows.map((row, index) => {
     const pace = parsePaceSPerKm(row.pace, MAX_PACE_MINUTE_DIGITS) ?? 0;
     const startKm = rows[index - 1]?.end ?? 0;
+    const margin = restorePaceMargin(pace, draftRanges[index], saved);
     return {
       label: row.label,
       distanceM: Number(((row.end - startKm) * 1000).toFixed(3)),
       targetPace: row.pace,
-      ...restorePaceMargin(pace, draftRanges[index], saved),
+      ...margin,
+      rangeLabel: margin.legacySavedRange ?? paceWorkoutRangeLabel(row.pace, margin.marginSeconds),
       note: row.note || null,
     };
   });
@@ -63,13 +82,9 @@ export function buildPaceWorkout(
   let distanceM = 0;
   let durationS = 0;
   for (const [index, range] of ranges.entries()) {
-    const pace = parsePaceSPerKm(range.targetPace, MAX_PACE_MINUTE_DIGITS) ?? 0;
-    const margin = Number(range.marginSeconds);
-    if (!/^\d+$/.test(range.marginSeconds) || !Number.isSafeInteger(pace + margin)) {
-      return { error: `第 ${index + 1} 段的分段配速偏差须为非负整数秒` };
-    }
-    const fast = Math.max(1, pace - margin);
-    const slow = Math.max(1, pace + margin);
+    const bounds = paceWorkoutBounds(range.targetPace, range.marginSeconds);
+    if (!bounds) return { error: `第 ${index + 1} 段的分段配速偏差须为非负整数秒` };
+    const { fast, slow } = bounds;
     steps.push({
       step_kind: 'work',
       duration: { kind: 'distance_m', value: range.distanceM },

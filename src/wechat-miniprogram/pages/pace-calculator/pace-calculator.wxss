@@ -387,7 +387,7 @@
 }
 
 .calendar-dialog {
-  height: 64vh;
+  height: 68vh;
   font-size: 26rpx;
 }
 
@@ -410,6 +410,20 @@
   align-items: center;
   justify-content: space-between;
   gap: 12rpx;
+  min-height: 72rpx;
+  border-bottom: 1rpx solid var(--color-border-soft);
+}
+
+.calendar-date-selection {
+  display: flex;
+  align-items: center;
+  gap: 8rpx;
+  font-variant-numeric: tabular-nums;
+}
+
+.calendar-date-chevron {
+  width: 26rpx;
+  height: 26rpx;
 }
 
 .calendar-date-value {
@@ -449,6 +463,7 @@
   display: flex;
   align-items: center;
   gap: 6rpx;
+  height: 64rpx;
   padding: 0 12rpx;
 }
 
@@ -465,7 +480,17 @@
 }
 
 .calendar-labels {
-  margin-top: 16rpx;
+  margin-top: 12rpx;
+}
+
+.calendar-range-preview {
+  display: block;
+  margin-top: 6rpx;
+  color: var(--color-text-secondary);
+  font-size: 22rpx;
+  line-height: 1.35;
+  text-align: center;
+  overflow-wrap: anywhere;
 }
 
 .calendar-labels > text:not(:first-child) {

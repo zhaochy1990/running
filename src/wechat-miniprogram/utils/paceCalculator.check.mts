@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { calculate, decodeCalculation, encodeCalculation, type Calculation } from './paceCalculator.ts';
-import { buildPaceWorkout, workoutPaceRanges } from './pace-workout.ts';
+import { buildPaceWorkout, paceWorkoutRangeLabel, workoutPaceRanges } from './pace-workout.ts';
 
 function resultFor(calculation: Calculation) {
   const outcome = calculate(calculation);
@@ -55,7 +55,9 @@ const ranges = workoutPaceRanges(segmented);
 assert.deepEqual(ranges.map(({ distanceM, targetPace, marginSeconds }) => [distanceM, targetPace, marginSeconds]), [
   [500, '4:00/km', '3'], [1695, '5:00/km', '3'],
 ]);
+assert.deepEqual(ranges.map(({ rangeLabel }) => rangeLabel), ['3:57–4:03/km', '4:57–5:03/km']);
 ranges[1].marginSeconds = '4';
+assert.equal(paceWorkoutRangeLabel(ranges[1].targetPace, ranges[1].marginSeconds), '4:56–5:04/km');
 const workout = buildPaceWorkout(ranges, courseDate, 'pace-check');
 assert.ok('card' in workout);
 assert.equal(workout.card.save_token, 'pace-check');
@@ -77,6 +79,7 @@ assert.deepEqual(workout.card.spec.blocks, [{
 }]);
 for (const marginSeconds of ['', '-1', '1.5', '9007199254740991']) {
   assert.ok('error' in buildPaceWorkout([{ ...ranges[0], marginSeconds }], courseDate, 'pace-check'));
+  assert.equal(paceWorkoutRangeLabel(ranges[0].targetPace, marginSeconds), '');
 }
 const exact = buildPaceWorkout([{ ...ranges[0], marginSeconds: '0' }], courseDate, 'pace-check');
 assert.ok('card' in exact);
@@ -87,11 +90,15 @@ const restored = workoutPaceRanges(segmented, [{ marginSeconds: '6' }, { fast: '
 assert.deepEqual(restored.map(({ marginSeconds }) => marginSeconds), ['6', '10']);
 const legacySaved = workoutPaceRanges(segmented, [{ fast: '3:57', slow: '4:03' }, { fast: '4:50', slow: '5:05' }], true);
 assert.deepEqual(legacySaved.map(({ legacySavedRange }) => legacySavedRange), [undefined, '4:50–5:05/km']);
+assert.equal(legacySaved[1].rangeLabel, '4:50–5:05/km');
 const storedSaved = workoutPaceRanges(segmented, legacySaved, true);
 assert.deepEqual(storedSaved, legacySaved);
 
 const quickRanges = workoutPaceRanges(resultFor({ mode: 'pace', distance: '42.195', time: '3:30', pace: '' }));
-assert.deepEqual(quickRanges, [{ label: '42.195 km', distanceM: 42195, targetPace: '4:59/km', marginSeconds: '3', note: null }]);
+assert.deepEqual(quickRanges, [{
+  label: '42.195 km', distanceM: 42195, targetPace: '4:59/km', marginSeconds: '3',
+  rangeLabel: '4:56–5:02/km', note: null,
+}]);
 const halfRanges = workoutPaceRanges(resultFor({ mode: 'time', distance: '21.0975', time: '', pace: '5:00' }));
 assert.equal(halfRanges[0].distanceM, 21097.5);
 const fastExtreme = workoutPaceRanges(resultFor({ mode: 'pace', distance: '9999', time: '0:00:01', pace: '' }));

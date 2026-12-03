@@ -15,7 +15,9 @@ import { openLogin } from '../../utils/authGate';
 import { shanghaiDateFromIso, shanghaiToday } from '../../utils/date';
 import { friendlyApiError } from '../../utils/friendlyError';
 import { renderPaceCard } from '../../utils/paceCard';
-import { buildPaceWorkout, workoutPaceRanges, type WorkoutPaceDraftRange, type WorkoutPaceRange } from '../../utils/pace-workout';
+import {
+  buildPaceWorkout, paceWorkoutRangeLabel, workoutPaceRanges, type WorkoutPaceDraftRange, type WorkoutPaceRange,
+} from '../../utils/pace-workout';
 import { saveImageToAlbum } from '../../utils/saveImage';
 
 const PAGE = '/pages/pace-calculator/pace-calculator';
@@ -388,7 +390,14 @@ Page({
   onCalendarMarginInput(e: InputEvent) {
     if (this.data.calendarBusy || this.data.calendarSaved) return;
     const { index } = e.currentTarget.dataset;
-    this.setData({ [`calendarRanges[${index}].marginSeconds`]: e.detail.value, calendarError: '' });
+    const range = this.data.calendarRanges[index];
+    if (!range) return;
+    const marginSeconds = e.detail.value;
+    this.setData({
+      [`calendarRanges[${index}].marginSeconds`]: marginSeconds,
+      [`calendarRanges[${index}].rangeLabel`]: paceWorkoutRangeLabel(range.targetPace, marginSeconds),
+      calendarError: '',
+    });
   },
 
   onSaveCalendar() {

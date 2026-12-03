@@ -136,9 +136,12 @@
     <scroll-view scroll-y class="card-scroll" enhanced bounces="{{false}}">
       <view class="card-content">
         <picker mode="date" value="{{calendarDate}}" disabled="{{!!calendarBusy || calendarSaved}}" bindchange="onCalendarDateChange" aria-label="选择比赛日期">
-          <view class="calendar-date field">
+          <view class="calendar-date">
             <text>比赛日期</text>
-            <text class="{{calendarSaved ? '' : 'calendar-date-value'}}">{{calendarDate}}</text>
+            <view class="calendar-date-selection {{calendarSaved ? '' : 'calendar-date-value'}}">
+              <text>{{calendarDate}}</text>
+              <image wx:if="{{!calendarSaved}}" class="calendar-date-chevron" src="/assets/icons/chevron_right.svg" mode="aspectFit" />
+            </view>
           </view>
         </picker>
         <view class="calendar-grid calendar-labels">
@@ -147,12 +150,14 @@
         <view wx:for="{{calendarRanges}}" wx:key="label" class="calendar-grid calendar-range">
           <text>{{item.label}}</text>
           <text class="calendar-target">{{item.targetPace}}</text>
-          <text wx:if="{{item.legacySavedRange}}" class="calendar-target">{{item.legacySavedRange}}</text>
-          <view wx:else class="field calendar-margin">
-            <text>±</text>
-            <input class="calendar-margin-input" type="number" value="{{item.marginSeconds}}" maxlength="9" disabled="{{!!calendarBusy || calendarSaved}}"
-              aria-label="{{'第 ' + (index + 1) + ' 段分段配速偏差（秒）'}}" data-index="{{index}}" bindinput="onCalendarMarginInput" />
-            <text>秒</text>
+          <view class="calendar-range-controls">
+            <view wx:if="{{!item.legacySavedRange}}" class="field calendar-margin">
+              <text>±</text>
+              <input class="calendar-margin-input" type="number" value="{{item.marginSeconds}}" maxlength="9" disabled="{{!!calendarBusy || calendarSaved}}"
+                aria-label="{{'第 ' + (index + 1) + ' 段分段配速偏差（秒）'}}" data-index="{{index}}" bindinput="onCalendarMarginInput" />
+              <text>秒</text>
+            </view>
+            <text class="calendar-range-preview">{{item.rangeLabel || '—'}}</text>
           </view>
         </view>
       </view>
