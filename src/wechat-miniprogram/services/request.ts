@@ -180,7 +180,7 @@ export async function refreshToken(): Promise<string> {
   const sessionVersion = requestSessionVersion;
   const promise = (async () => {
     const refreshToken = wx.getStorageSync(STORAGE_KEYS.REFRESH_TOKEN);
-    if (!refreshToken) throw new Error('no_refresh_token');
+    if (!refreshToken) throw new ApiError(401, { detail: 'Missing refresh token', code: 'session_expired' });
     const res = await wxRequest({
       url: `${AUTH_BASE_URL}/api/auth/refresh`,
       method: 'POST',
@@ -192,7 +192,12 @@ export async function refreshToken(): Promise<string> {
       timeout: REQUEST_TIMEOUT,
     });
     if (sessionVersion !== requestSessionVersion) throw sessionChangedError();
-    if (res.statusCode !== 200) throw new Error('refresh_failed');
+    if (res.statusCode !== 200) {
+      if ([400, 401, 403].includes(res.statusCode)) {
+        throw new ApiError(401, { detail: 'Refresh token rejected', code: 'session_expired' });
+      }
+      throw new ApiError(res.statusCode, (res.data as ApiErrorResponse) || { detail: 'Token refresh failed' });
+    }
 
     const { access_token, refresh_token, expires_in } = res.data as {
       access_token: string;
@@ -282,37 +287,34 @@ export async function request<TResponse, TData = unknown>(
     // 401：尝试刷新 token 后重试一次
     if (result.statusCode === 401 && auth) {
       try {
-        const newToken = await refreshToken();
-        if (sessionVersion !== requestSessionVersion) throw sessionChangedError();
-        headers.Authorization = `Bearer ${newToken}`;
-
-        const retryRes = await wxRequest({
-          url: fullUrl,
-          method,
-          data,
-          header: headers,
-          timeout,
-          privateBody,
-        });
-
-        if (sessionVersion !== requestSessionVersion) throw sessionChangedError();
-        const retryResult = retryRes as unknown as RequestResult<TResponse>;
-        if (retryResult.statusCode >= 200 && retryResult.statusCode < 300) {
-          return retryResult.data;
-        }
-
-        if (retryResult.statusCode === 401 && redirectOnSessionExpiry) handleSessionExpired();
-        throw new ApiError(
-          retryResult.statusCode,
-          (retryResult.data as ApiErrorResponse) || { detail: 'Unauthorized' },
-        );
+        headers.Authorization = `Bearer ${await refreshToken()}`;
       } catch (err) {
-        if (err instanceof ApiError) throw err;
-        // 刷新失败 → 清 token 并回登录页（会话已失效），避免停留在业务页面的空态
         if (sessionVersion !== requestSessionVersion) throw sessionChangedError();
+        if (!redirectOnSessionExpiry && (!(err instanceof ApiError) || err.statusCode !== 401)) throw err;
         if (redirectOnSessionExpiry) handleSessionExpired();
         throw new ApiError(401, { detail: 'Session expired', code: 'session_expired' });
       }
+      if (sessionVersion !== requestSessionVersion) throw sessionChangedError();
+
+      const retryRes = await wxRequest({
+        url: fullUrl,
+        method,
+        data,
+        header: headers,
+        timeout,
+        privateBody,
+      });
+
+      if (sessionVersion !== requestSessionVersion) throw sessionChangedError();
+      const retryResult = retryRes as unknown as RequestResult<TResponse>;
+      if (retryResult.statusCode >= 200 && retryResult.statusCode < 300) {
+        return retryResult.data;
+      }
+      if (retryResult.statusCode === 401 && redirectOnSessionExpiry) handleSessionExpired();
+      throw new ApiError(
+        retryResult.statusCode,
+        (retryResult.data as ApiErrorResponse) || { detail: 'Unauthorized' },
+      );
     }
 
     // 其他错误

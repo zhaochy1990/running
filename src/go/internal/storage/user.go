@@ -16,7 +16,7 @@ import (
 // AutoMigrateUsers creates/updates the user_profile and user_onboarding tables
 // (ADR 0013). Called by cmd/api at boot; the worker does not need these tables.
 func (s *Store) AutoMigrateUsers(ctx context.Context) error {
-	if err := s.db.WithContext(ctx).AutoMigrate(&UserProfile{}, &UserOnboarding{}, &InjuryRecord{}); err != nil {
+	if err := s.db.WithContext(ctx).AutoMigrate(&UserProfile{}, &UserOnboarding{}, &InjuryRecord{}, &accountWriteFence{}, &PaceFavorite{}); err != nil {
 		return fmt.Errorf("storage: automigrate users: %w", err)
 	}
 	return nil
@@ -275,6 +275,7 @@ var userOwnedDeletionModels = []any{
 	&Workout{},
 	&AbilitySnapshot{}, &ActivityAbility{}, &Vo2MaxPB{},
 	&RaceFavorite{}, &RacePlan{}, &RaceStrategy{}, &UserCustomRace{},
+	&PaceFavorite{},
 	// feedback_replies has no user_id column and is swept through the
 	// feedbacks subquery in DeleteUserData (same shape as body-composition
 	// segments).
@@ -330,8 +331,8 @@ func (s *Store) DeleteUserData(ctx context.Context, userID string) error {
 	models := userOwnedDeletionModels
 
 	if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := revokeManualStrengthWrites(tx, uid); err != nil {
-			return fmt.Errorf("storage: revoke manual strength writes: %w", err)
+		if err := revokeAccountWrites(tx, uid); err != nil {
+			return fmt.Errorf("storage: revoke account writes: %w", err)
 		}
 
 		// The body-composition segment table has no user_id column, so it must be

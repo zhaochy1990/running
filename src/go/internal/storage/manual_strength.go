@@ -61,25 +61,25 @@ func manualStrengthRecordDigest(userID, id string) string {
 
 // The fence serializes record writes with account erasure even for athletes without a
 // saved record yet. After erasure only the digest and denial bit are retained.
-type manualStrengthWriteFence struct {
+type accountWriteFence struct {
 	SubjectDigest string `gorm:"column:subject_digest;type:char(64);primaryKey"`
 	Erased        bool   `gorm:"column:erased;not null"`
 }
 
-func (manualStrengthWriteFence) TableName() string { return "manual_strength_write_fences" }
+func (accountWriteFence) TableName() string { return "manual_strength_write_fences" }
 
-func manualStrengthOwnerDigest(userID string) string {
+func accountWriteOwnerDigest(userID string) string {
 	digest := sha256.Sum256([]byte("manual-strength:" + userID))
 	return hex.EncodeToString(digest[:])
 }
 
-func revokeManualStrengthWrites(tx *gorm.DB, userID string) error {
-	fence := manualStrengthWriteFence{SubjectDigest: manualStrengthOwnerDigest(userID), Erased: true}
+func revokeAccountWrites(tx *gorm.DB, userID string) error {
+	fence := accountWriteFence{SubjectDigest: accountWriteOwnerDigest(userID), Erased: true}
 	return tx.Clauses(clause.OnConflict{DoUpdates: clause.AssignmentColumns([]string{"erased"})}).Create(&fence).Error
 }
 
-func lockManualStrengthWrites(tx *gorm.DB, userID string) (manualStrengthWriteFence, error) {
-	fence := manualStrengthWriteFence{SubjectDigest: manualStrengthOwnerDigest(userID)}
+func lockAccountWrites(tx *gorm.DB, userID string) (accountWriteFence, error) {
+	fence := accountWriteFence{SubjectDigest: accountWriteOwnerDigest(userID)}
 	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&fence).Error; err != nil {
 		return fence, err
 	}
@@ -121,7 +121,7 @@ func (s *Store) DeleteManualStrength(ctx context.Context, userID, id string) err
 		return err
 	}
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		fence, err := lockManualStrengthWrites(tx, uid)
+		fence, err := lockAccountWrites(tx, uid)
 		if err != nil || fence.Erased {
 			return err
 		}
@@ -148,7 +148,7 @@ func (s *Store) SaveManualStrength(ctx context.Context, userID, id string, write
 		endedAt = startedAt
 	}
 	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		fence, err := lockManualStrengthWrites(tx, uid)
+		fence, err := lockAccountWrites(tx, uid)
 		if err != nil {
 			return err
 		}

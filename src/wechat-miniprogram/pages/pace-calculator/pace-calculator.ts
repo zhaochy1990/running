@@ -1,4 +1,9 @@
 import {
+  createPaceFavorite, deletePaceFavorite, fetchPaceFavorites,
+  type PaceFavorite, type PaceFavoriteInput,
+} from '../../services/pace-favorites';
+import { ApiError, requestSessionVersion } from '../../services/request';
+import {
   calculate, decodeCalculation, encodeCalculation, HALF_MARATHON_KM,
   MARATHON_KM, MAX_SEGMENTS, type Calculation, type PaceResult, type PaceSegment, type QuickMode,
 } from '../../utils/paceCalculator';
@@ -14,22 +19,24 @@ import { buildPaceWorkout, workoutPaceRanges, type WorkoutPaceRange } from '../.
 import { saveImageToAlbum } from '../../utils/saveImage';
 
 const PAGE = '/pages/pace-calculator/pace-calculator';
-const FAVORITES_KEY = 'stride.pace-calculator.favorites.v1';
+const LEGACY_FAVORITES_KEY = 'stride.pace-calculator.favorites.v1';
 const CALENDAR_DRAFT_KEY = 'stride.pace-calculator.calendar-draft.v1';
-const MAX_FAVORITES = 20;
 const CARD_REFRESH_DELAY_MS = 250;
 
 function toast(title: string) {
   wx.showToast({ title, icon: 'none' });
 }
 
-interface Favorite {
+interface LegacyFavorite extends PaceFavoriteInput {
   id: string;
-  name: string;
-  calculation: Calculation;
 }
 
-type FavoriteRow = Favorite & { summary: string; date: string; splits: PaceResult['checkpoints'] };
+interface FavoriteSession {
+  userId: string;
+  version: number;
+}
+
+type FavoriteRow = PaceFavorite & { summary: string; date: string; splits: PaceResult['checkpoints'] };
 type SegmentRow = PaceSegment & { id: number };
 type SplitView = 'rows' | 'checkpoints' | 'kilometers';
 type InputEvent = WechatMiniprogram.CustomEvent<{ value: string }>;
@@ -57,6 +64,12 @@ interface PaceCalculatorPageData {
   splitView: SplitView;
   error: string;
   favorites: FavoriteRow[];
+  favoritesSignedIn: boolean;
+  favoritesLoading: boolean;
+  favoritesError: boolean;
+  favoritesBusy: boolean;
+  legacyFavoritesCount: number;
+  legacyImportMessage: string;
   showFavorites: boolean;
   expandedFavoriteId: string;
   showCard: boolean;
@@ -75,14 +88,25 @@ interface PaceCalculatorPageData {
   calendarNeedsWatch: boolean;
 }
 
-function favoriteRows(favorites: Favorite[]): FavoriteRow[] {
+let loginCalculationDraft: Calculation | null = null;
+
+function favoriteRows(favorites: PaceFavorite[]): FavoriteRow[] {
   return favorites.flatMap((favorite) => {
     const calculated = calculate(favorite.calculation);
     if ('error' in calculated) return [];
     const { distance, time, pace } = calculated.result;
-    const date = shanghaiDateFromIso(new Date(Number(favorite.id)).toISOString());
+    const date = shanghaiDateFromIso(favorite.created_at);
     return [{ ...favorite, summary: `${distance} · ${time} · ${pace}`, date, splits: calculated.result.checkpoints }];
   });
+}
+
+function readLegacyFavorites(): LegacyFavorite[] {
+  const entries = wx.getStorageSync<LegacyFavorite[]>(LEGACY_FAVORITES_KEY);
+  return Array.isArray(entries) ? entries : [];
+}
+
+function showFavoriteModal(options: WechatMiniprogram.ShowModalOption): Promise<WechatMiniprogram.ShowModalSuccessCallbackResult> {
+  return new Promise((resolve, reject) => wx.showModal({ ...options, success: resolve, fail: reject }));
 }
 
 let nextSegmentId = 0;
@@ -120,6 +144,12 @@ const initialData: PaceCalculatorPageData = {
   splitView: 'rows',
   error: '',
   favorites: [],
+  favoritesSignedIn: false,
+  favoritesLoading: false,
+  favoritesError: false,
+  favoritesBusy: false,
+  legacyFavoritesCount: 0,
+  legacyImportMessage: '',
   showFavorites: false,
   expandedFavoriteId: '',
   showCard: false,
@@ -147,15 +177,21 @@ Page({
   calendarSaveToken: '',
   calendarWorkoutId: '',
 
+  favoriteSession: null as FavoriteSession | null,
+  unsubscribeFavorites: undefined as (() => void) | undefined,
+  favoritesVisible: false,
+  favoriteRefreshPending: false,
+  favoriteRecoveryAttempted: false,
+  loadedFavoriteUserId: '',
+
   onLoad(options) {
-    try {
-      const saved = wx.getStorageSync<Favorite[]>(FAVORITES_KEY);
-      if (Array.isArray(saved)) this.setData({ favorites: favoriteRows(saved) });
-    } catch {
-      toast('读取收藏失败');
-    }
+    this.unsubscribeFavorites = userStore.subscribe(() => this.syncFavoriteSession());
+    const draft = options.favoriteDraft === '1' ? loginCalculationDraft : null;
+    loginCalculationDraft = null;
     if (options.calendar && this.restoreCalendarDraft(options.calendar)) return;
-    if (options.share) {
+    if (draft) {
+      this.restoreCalculation(draft);
+    } else if (options.share) {
       const shared = decodeCalculation(options.share);
       if (!shared || !this.restoreCalculation(shared)) {
         this.setData({ error: '分享的方案无法打开，可以重新计算' });
@@ -163,11 +199,23 @@ Page({
     }
   },
 
+  onShow() {
+    this.favoritesVisible = true;
+    this.syncFavoriteSession(true);
+  },
+
+  onHide() {
+    this.favoritesVisible = false;
+  },
+
   onReady() {
     if (this.data.result) this.scrollToResult();
   },
 
   onUnload() {
+    this.unsubscribeFavorites?.();
+    this.favoriteSession = null;
+    this.favoritesVisible = false;
     this.clearCardRefresh();
     this.cardRevision = null;
   },
@@ -423,8 +471,110 @@ Page({
     this.setData({ splitView: e.currentTarget.dataset.split as SplitView });
   },
 
+  syncFavoriteSession(refresh = false) {
+    const active = userStore.getAuthenticatedSession();
+    const userId = active?.userId;
+    const session = this.favoriteSession;
+    if (active && session?.userId === userId && session.version === active.version) {
+      if (refresh) void this.refreshFavorites();
+      return;
+    }
+
+    if (!userId && !session) return;
+
+    if (this.loadedFavoriteUserId && this.loadedFavoriteUserId !== userId) {
+      this.loadedFavoriteUserId = '';
+      this.calendarSaveToken = '';
+      this.calendarWorkoutId = '';
+      this.clearCardRefresh();
+      if (this.cardRevision !== null) this.cardRevision++;
+      this.setData({
+        segments: segmentRows(cleanSegments()),
+        distance: String(MARATHON_KM), time: '3:30:00', pace: '5:00',
+        result: null, calculation: null, showCard: false, cardImage: '', error: '',
+        showCalendar: false, calendarDate: '', calendarRanges: [], calendarSaved: false,
+        calendarPushed: false, calendarError: '', calendarNeedsWatch: false,
+      });
+    }
+    this.favoriteSession = active;
+    this.favoriteRefreshPending = false;
+    this.setData({
+      favorites: [], favoritesSignedIn: !!userId, favoritesLoading: false, favoritesError: false,
+      favoritesBusy: false, legacyFavoritesCount: 0, legacyImportMessage: '', expandedFavoriteId: '',
+    });
+    if (this.favoritesVisible && userId) void this.refreshFavorites();
+  },
+
+  isFavoriteSessionCurrent(session: FavoriteSession): boolean {
+    return this.favoriteSession === session && session.version === requestSessionVersion;
+  },
+
+  handleFavoriteAuthFailure(error: unknown, status?: string): boolean {
+    if (!(error instanceof ApiError) || error.statusCode !== 401) return false;
+    userStore.clear();
+    if (status) toast(status);
+    if (this.favoriteRecoveryAttempted) {
+      if (!status) toast('请登录后使用收藏');
+      return true;
+    }
+    this.favoriteRecoveryAttempted = true;
+    const notify = () => {
+      if (this.favoritesVisible && !this.favoriteSession && !status) toast('请登录后使用收藏');
+    };
+    const recovery = getApp<IAppOption>()?.recoverSession?.();
+    if (recovery) {
+      void recovery.then((restored) => { if (!restored) notify(); }, notify);
+    } else {
+      notify();
+    }
+    return true;
+  },
+
+  finishFavoriteRequest(session: FavoriteSession, field: 'favoritesLoading' | 'favoritesBusy') {
+    if (!this.isFavoriteSessionCurrent(session)) return;
+    this.setData({ [field]: false });
+    if (this.favoriteRefreshPending && this.favoritesVisible) void this.refreshFavorites();
+  },
+
+  onRetryFavorites() {
+    void this.refreshFavorites();
+  },
+
+  async refreshFavorites() {
+    const session = this.favoriteSession;
+    if (!session || !this.isFavoriteSessionCurrent(session)) return;
+    if (this.data.favoritesLoading || this.data.favoritesBusy) {
+      this.favoriteRefreshPending = true;
+      return;
+    }
+    this.favoriteRefreshPending = false;
+    this.setData({ favoritesLoading: true, favoritesError: false });
+    try {
+      this.setData({ legacyFavoritesCount: readLegacyFavorites().length });
+    } catch {
+      this.setData({ legacyImportMessage: '读取本机收藏失败，请重新打开收藏后重试。' });
+    }
+    try {
+      const favorites = await fetchPaceFavorites();
+      if (!this.isFavoriteSessionCurrent(session)) return;
+      const rows = favoriteRows(favorites);
+      this.setData({
+        favorites: rows,
+        expandedFavoriteId: rows.some(({ id }) => id === this.data.expandedFavoriteId) ? this.data.expandedFavoriteId : '',
+      });
+    } catch (error) {
+      if (this.isFavoriteSessionCurrent(session) && !this.handleFavoriteAuthFailure(error)) {
+        this.setData({ favoritesError: true });
+      }
+    } finally {
+      this.finishFavoriteRequest(session, 'favoritesLoading');
+    }
+  },
+
   onToggleFavorites() {
-    this.setData({ showFavorites: !this.data.showFavorites });
+    const showFavorites = !this.data.showFavorites;
+    this.setData({ showFavorites });
+    if (showFavorites) this.syncFavoriteSession(true);
   },
 
   onToggleFavoriteDetails(e: WechatMiniprogram.TouchEvent) {
@@ -432,51 +582,163 @@ Page({
     this.setData({ expandedFavoriteId: this.data.expandedFavoriteId === id ? '' : id });
   },
 
-  persistFavorites(favorites: Favorite[]) {
-    try {
-      const stored = favorites.map(({ id, name, calculation }) => ({ id, name, calculation }));
-      wx.setStorageSync(FAVORITES_KEY, stored);
-      this.setData({ favorites: favoriteRows(stored), showFavorites: true });
-    } catch {
-      toast('更新收藏失败，请重试');
-    }
+  onFavoriteLogin() {
+    if (!this.favoritesVisible || this.favoriteSession) return;
+    const { calculation } = this.data;
+    loginCalculationDraft = calculation;
+    const target = calculation ? `${PAGE}?favoriteDraft=1` : PAGE;
+    openLogin(target);
   },
 
-  onSaveFavorite() {
-    const { calculation, result } = this.data;
-    if (!calculation || !result) return;
-    if (this.data.favorites.length >= MAX_FAVORITES) {
-      toast('最多收藏 20 个方案，请先删除旧方案');
+  rememberFavorite(favorite: PaceFavorite) {
+    if (this.data.favorites.some(({ id }) => id === favorite.id)) return;
+    const favorites = [...this.data.favorites, ...favoriteRows([favorite])];
+    favorites.sort((a, b) =>
+      Date.parse(b.created_at) - Date.parse(a.created_at) || b.id.length - a.id.length || b.id.localeCompare(a.id));
+    this.setData({ favorites });
+  },
+
+  async onSaveFavorite() {
+    const { calculation, result, favoritesBusy, favoritesLoading } = this.data;
+    if (!calculation || !result || favoritesBusy || favoritesLoading) return;
+    const session = this.favoriteSession;
+    if (!session || !this.isFavoriteSessionCurrent(session)) {
+      const { isLoading, sessionVersion } = userStore.getState();
+      if (isLoading || sessionVersion !== requestSessionVersion) {
+        toast('正在检查登录状态，请稍后');
+        return;
+      }
+      const { confirm } = await showFavoriteModal({
+        title: '登录后收藏', content: '登录砺跑账号后，可以在其他设备上查看收藏。', confirmText: '去登录',
+      }).catch(() => ({ confirm: false }));
+      if (confirm) this.onFavoriteLogin();
       return;
     }
-    wx.showModal({
-      title: '收藏配速方案',
-      editable: true,
-      placeholderText: `${result.distance} · ${result.time}`,
-      confirmText: '收藏',
-      success: (res) => {
-        if (!res.confirm || this.data.favorites.length >= MAX_FAVORITES) return;
-        const name = Array.from(res.content?.trim() || `${result.distance} · ${result.time}`).slice(0, 24).join('');
-        this.persistFavorites([{ id: String(Date.now()), name, calculation }, ...this.data.favorites]);
-      },
-    });
+
+    this.setData({ favoritesBusy: true });
+    try {
+      const defaultName = `${result.distance} · ${result.time}`;
+      const { confirm, content } = await showFavoriteModal({
+        title: '收藏配速方案', editable: true, placeholderText: defaultName, confirmText: '收藏',
+      });
+      if (!confirm || !this.isFavoriteSessionCurrent(session)) return;
+      const name = Array.from(content?.trim() || defaultName).slice(0, 24).join('');
+      const saved = await createPaceFavorite({ name, calculation });
+      if (!this.isFavoriteSessionCurrent(session)) return;
+      this.rememberFavorite(saved);
+      this.setData({ showFavorites: true });
+    } catch (error) {
+      if (!this.isFavoriteSessionCurrent(session) || this.handleFavoriteAuthFailure(error)) return;
+      const full = error instanceof ApiError && error.code === 'pace_favorite_limit';
+      toast(full ? '最多收藏 20 个方案，请先删除旧方案' : '保存收藏失败，请重试');
+    } finally {
+      this.finishFavoriteRequest(session, 'favoritesBusy');
+    }
   },
 
   onLoadFavorite(e: WechatMiniprogram.TouchEvent) {
+    const session = this.favoriteSession;
+    if (!session || !this.isFavoriteSessionCurrent(session)) return;
     const favorite = this.data.favorites.find(({ id }) => id === e.currentTarget.dataset.id);
     if (favorite && this.restoreCalculation(favorite.calculation)) {
+      this.loadedFavoriteUserId = session.userId;
       this.scrollToResult();
     }
   },
 
-  onDeleteFavorite(e: WechatMiniprogram.TouchEvent) {
-    const { id } = e.currentTarget.dataset;
-    wx.showModal({
-      title: '删除这个收藏？',
-      confirmText: '删除',
-      success: ({ confirm }) => {
-        if (confirm) this.persistFavorites(this.data.favorites.filter((favorite) => favorite.id !== id));
-      },
+  async onDeleteFavorite(e: WechatMiniprogram.TouchEvent) {
+    const session = this.favoriteSession;
+    if (!session || !this.isFavoriteSessionCurrent(session) || this.data.favoritesBusy || this.data.favoritesLoading) return;
+    const id = e.currentTarget.dataset.id as string;
+    this.setData({ favoritesBusy: true });
+    try {
+      const { confirm } = await showFavoriteModal({ title: '删除这个收藏？', confirmText: '删除' });
+      if (!confirm || !this.isFavoriteSessionCurrent(session)) return;
+      await deletePaceFavorite(id);
+      if (!this.isFavoriteSessionCurrent(session)) return;
+      this.setData({
+        favorites: this.data.favorites.filter((favorite) => favorite.id !== id),
+        expandedFavoriteId: this.data.expandedFavoriteId === id ? '' : this.data.expandedFavoriteId,
+      });
+    } catch (error) {
+      if (this.isFavoriteSessionCurrent(session) && !this.handleFavoriteAuthFailure(error)) {
+        toast('删除收藏失败，请重试');
+      }
+    } finally {
+      this.finishFavoriteRequest(session, 'favoritesBusy');
+    }
+  },
+
+  async onImportLegacyFavorites() {
+    const session = this.favoriteSession;
+    if (!session || !this.isFavoriteSessionCurrent(session) || this.data.favoritesBusy || this.data.favoritesLoading) return;
+    this.setData({ favoritesBusy: true });
+    try {
+      const entries = readLegacyFavorites();
+      if (!entries.length) {
+        this.setData({ legacyFavoritesCount: 0 });
+        return;
+      }
+      const { confirm } = await showFavoriteModal({
+        title: '导入本机收藏', content: `将本机的 ${entries.length} 条配速收藏导入当前登录账号？`, confirmText: '导入',
+      });
+      if (!confirm || !this.isFavoriteSessionCurrent(session)) return;
+      this.setData({ legacyImportMessage: '' });
+      await this.importLegacyFavorites(session, entries);
+    } catch {
+      if (this.isFavoriteSessionCurrent(session)) {
+        this.setData({ legacyImportMessage: '无法读取本机收藏，请重试。' });
+      }
+    } finally {
+      this.finishFavoriteRequest(session, 'favoritesBusy');
+    }
+  },
+
+  async importLegacyFavorites(session: FavoriteSession, entries: LegacyFavorite[]) {
+    let confirmed = 0;
+    let message = '';
+    for (const entry of entries) {
+      if (!this.isFavoriteSessionCurrent(session)) return;
+      let saved: PaceFavorite;
+      try {
+        saved = await createPaceFavorite(entry);
+      } catch (error) {
+        if (!this.isFavoriteSessionCurrent(session)) return;
+        if (error instanceof ApiError && error.statusCode === 401) {
+          this.handleFavoriteAuthFailure(error, `已确认 ${confirmed} 条，剩余 ${this.data.legacyFavoritesCount} 条。登录后可继续导入。`);
+          return;
+        }
+        if (error instanceof ApiError && error.code === 'pace_favorite_limit') {
+          message = '云端收藏已满，腾出名额后可继续导入。';
+          continue;
+        }
+        if (error instanceof ApiError && (error.statusCode === 400 || error.statusCode === 422)) {
+          message ||= '有收藏未通过校验，已保留在本机。';
+          continue;
+        }
+        message = '导入中断，请重试。';
+        break;
+      }
+      if (!this.isFavoriteSessionCurrent(session)) return;
+      this.rememberFavorite(saved);
+      try {
+        const pending = readLegacyFavorites();
+        const index = pending.findIndex((item) =>
+          item?.id === entry.id && item.name === entry.name
+          && JSON.stringify(item.calculation) === JSON.stringify(entry.calculation));
+        if (index >= 0) pending.splice(index, 1);
+        wx.setStorageSync(LEGACY_FAVORITES_KEY, pending);
+        confirmed++;
+        this.setData({ legacyFavoritesCount: pending.length });
+      } catch {
+        message = '云端已保存，本机记录未能清理。重试不会重复收藏。';
+        break;
+      }
+    }
+    const remaining = this.data.legacyFavoritesCount;
+    this.setData({
+      legacyImportMessage: `已确认 ${confirmed} 条，剩余 ${remaining} 条。${message}`,
+      showFavorites: true,
     });
   },
 

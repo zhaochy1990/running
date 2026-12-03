@@ -380,6 +380,7 @@ func runAPI() error {
 		LegalDocumentStore:      store,
 		RaceCalendarStore:       store,
 		RaceFavoriteStore:       store,
+		PaceFavoriteStore:       store,
 		RacePlanStore:           store,
 		CustomRaceStore:         store,
 		WorkoutStore:            store,
