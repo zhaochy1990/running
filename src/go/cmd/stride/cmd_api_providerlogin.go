@@ -21,7 +21,7 @@ type providerLoginAdapter struct {
 func (a providerLoginAdapter) Login(
 	ctx context.Context, providerName, userID, email, password, region string,
 ) (api.WatchLoginResult, error) {
-	p, err := registry.Build(providerName, a.store, a.delay)
+	p, err := registry.BuildForWatchLogin(providerName, a.store, a.delay)
 	if err != nil {
 		return api.WatchLoginResult{}, err
 	}

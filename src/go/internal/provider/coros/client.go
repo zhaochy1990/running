@@ -262,6 +262,9 @@ func (c *Client) Login(ctx context.Context, email, password string) (Credentials
 	if err := json.Unmarshal(env.Data, &d); err != nil {
 		return Credentials{}, fmt.Errorf("coros: decode login data: %w", err)
 	}
+	if d.AccessToken == "" {
+		return Credentials{}, &AuthError{msg: "login response has no access token"}
+	}
 	region := c.detectRegion(ctx, d.AccessToken)
 	creds := Credentials{Email: email, PwdHash: hash, AccessToken: d.AccessToken, Region: region, UserID: string(d.UserID)}
 

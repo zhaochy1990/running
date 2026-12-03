@@ -110,15 +110,28 @@ func Resolve(ctx context.Context, mysql BindingReader, dataDir, user string) (st
 // Build constructs the concrete provider adapter for providerName, wired to the
 // store for both watch-data writes and the provider_credentials credential store.
 func Build(providerName string, store *storage.Store, delay time.Duration) (provider.Provider, error) {
+	return build(providerName, store, store, delay)
+}
+
+func BuildForWatchLogin(providerName string, store *storage.Store, delay time.Duration) (provider.Provider, error) {
+	return build(providerName, store, store.WatchLoginCredentials(), delay)
+}
+
+type credentialBackend interface {
+	GetCredential(ctx context.Context, userID, provider string) (*storage.ProviderCredential, error)
+	SaveCredential(ctx context.Context, credential *storage.ProviderCredential) error
+}
+
+func build(providerName string, store *storage.Store, credentials credentialBackend, delay time.Duration) (provider.Provider, error) {
 	switch providerName {
 	case "coros":
-		return coros.New(store, coros.NewStorageCredentialStore(store),
+		return coros.New(store, coros.NewStorageCredentialStore(credentials),
 			coros.WithProviderRequestDelay(delay),
 			coros.WithBaselineLoader(func(ctx context.Context, user string) (provider.Baselines, error) {
 				return LoadBaselines(ctx, store, user)
 			})), nil
 	case "garmin":
-		return garmin.New(store, garmin.NewStorageCredentialStore(store),
+		return garmin.New(store, garmin.NewStorageCredentialStore(credentials),
 			garmin.WithProviderRequestDelay(delay)), nil
 	default:
 		return nil, fmt.Errorf("registry: unknown provider %q", providerName)

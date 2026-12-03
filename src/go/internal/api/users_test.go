@@ -219,6 +219,7 @@ func (f *fakeProviderLogin) Login(_ context.Context, providerName, userID, email
 	if f.result.Success && f.store != nil {
 		f.store.provider[userID] = providerName
 		f.store.credentials[credKey(userID, providerName)] = &storage.ProviderCredential{UserID: userID, Provider: providerName, Secret: []byte("token")}
+		return f.result, f.store.SetWatchReady(context.Background(), userID)
 	}
 	return f.result, nil
 }

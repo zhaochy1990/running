@@ -118,10 +118,14 @@ func (p *Provider) Login(ctx context.Context, user string, in provider.LoginCred
 	if region == "" {
 		region = "cn"
 	}
-	client := p.newClient(Credentials{Region: region}, p.saver(user))
+	client := p.newClient(Credentials{Region: region}, nil)
 	c, err := client.Login(ctx, in.Email, in.Password)
 	if err != nil {
 		return provider.LoginResult{Success: false, Message: err.Error()}, err
+	}
+	if err := p.creds.Save(ctx, user, c); err != nil {
+		persistErr := fmt.Errorf("garmin: persist credentials: %w", err)
+		return provider.LoginResult{Success: false, Message: persistErr.Error()}, persistErr
 	}
 	return provider.LoginResult{Success: true, UserID: c.UserName, Region: c.Region}, nil
 }

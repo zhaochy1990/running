@@ -796,12 +796,19 @@ func TestDeleteUserData_CoversSensitiveTables(t *testing.T) {
 	if err := st.SettleRegistrationReceipt(ctx, receipt); err != nil {
 		t.Fatalf("settle registration receipt: %v", err)
 	}
+	watchCredential := ProviderCredential{UserID: deletedUID, Provider: "coros", Secret: []byte("credential"), UpdatedAt: now}
+	if err := st.WatchLoginCredentials().SaveCredential(ctx, &watchCredential); err != nil {
+		t.Fatalf("settle first watch binding: %v", err)
+	}
 	if err := st.DeleteUserData(ctx, deletedUID); err != nil {
 		t.Fatalf("DeleteUserData: %v", err)
 	}
 
 	if err := st.SettleRegistrationReceipt(ctx, receipt); err != nil {
 		t.Fatalf("acknowledge delayed receipt for erased account: %v", err)
+	}
+	if err := st.WatchLoginCredentials().SaveCredential(ctx, &watchCredential); !errors.Is(err, errWatchBindingAccountErased) {
+		t.Fatalf("delayed watch login for erased account: %v", err)
 	}
 	page, err := st.ListPointTransactions(ctx, deletedUID, "", 10)
 	if err != nil || page.Balance != 0 || len(page.Items) != 0 {
@@ -815,6 +822,9 @@ func TestDeleteUserData_CoversSensitiveTables(t *testing.T) {
 			t.Fatalf("count: %v", err)
 		}
 		return n
+	}
+	if got := count(&FirstWatchBinding{}, "user_id = ?", deletedUID); got != 0 {
+		t.Fatalf("first watch binding survived erasure: %d rows", got)
 	}
 	if got := count(&RegistrationReceipt{}, "user_id = ?", deletedUID); got != 0 {
 		t.Fatalf("registration receipt survived erasure: %d rows", got)

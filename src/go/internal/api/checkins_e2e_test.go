@@ -36,6 +36,11 @@ type checkInE2EServer struct {
 
 func newCheckInE2EServer(t *testing.T) *checkInE2EServer {
 	t.Helper()
+	return newCheckInE2EServerWithConfig(t, nil)
+}
+
+func newCheckInE2EServerWithConfig(t *testing.T, configure func(*Config, *storage.Store)) *checkInE2EServer {
+	t.Helper()
 	dsn := os.Getenv("STRIDE_WORKER_TEST_MYSQL_DSN")
 	if dsn == "" {
 		t.Skip("set STRIDE_WORKER_TEST_MYSQL_DSN to run the check-in E2E")
@@ -58,13 +63,16 @@ func newCheckInE2EServer(t *testing.T) *checkInE2EServer {
 		t.Fatalf("gen key: %v", err)
 	}
 	verifier := NewJWTVerifierFromKey(&key.PublicKey, testIssuer, testAudience)
-	svc := NewService(Config{
+	cfg := Config{
 		Auth:                 NewAuthenticator(testToken, verifier),
 		UserStore:            store,
 		CheckInStore:         store,
 		RegistrationReceipts: store,
-	})
-	srv := httptest.NewServer(svc.Router())
+	}
+	if configure != nil {
+		configure(&cfg, store)
+	}
+	srv := httptest.NewServer(NewService(cfg).Router())
 	t.Cleanup(srv.Close)
 	return &checkInE2EServer{base: srv.URL, key: key, userID: uuid.NewString()}
 }
@@ -84,10 +92,16 @@ func (e *checkInE2EServer) token(t *testing.T) string {
 // send performs a real HTTP request and decodes the JSON body.
 func (e *checkInE2EServer) send(t *testing.T, method, path, token string) (int, map[string]any) {
 	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), method, e.base+path, bytes.NewReader([]byte("{}")))
+	return e.sendBody(t, method, path, token, "{}")
+}
+
+func (e *checkInE2EServer) sendBody(t *testing.T, method, path, token, payload string) (int, map[string]any) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, e.base+path, bytes.NewReader([]byte(payload)))
 	if err != nil {
 		t.Fatal(err)
 	}
+	req.Header.Set("Content-Type", "application/json")
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}

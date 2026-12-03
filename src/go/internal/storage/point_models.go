@@ -25,11 +25,12 @@ func (PointTransaction) TableName() string { return "point_transactions" }
 // amount=+points with ref=order id). expire stays unused because points never
 // expire (#847 resolution).
 const (
-	PointTypeEarnRegister = "earn_register"
-	PointTypeEarnCheckin  = "earn_checkin"
-	PointTypeRedeem       = "redeem"
-	PointTypeExpire       = "expire" // reserved, V1 never produces it
-	PointTypeAdjust       = "adjust"
+	PointTypeEarnRegister  = "earn_register"
+	PointTypeEarnWatchBind = "earn_watch_bind"
+	PointTypeEarnCheckin   = "earn_checkin"
+	PointTypeRedeem        = "redeem"
+	PointTypeExpire        = "expire" // reserved, V1 never produces it
+	PointTypeAdjust        = "adjust"
 )
 
 // UserPoint is the materialized per-user balance. Updates go through the

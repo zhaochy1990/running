@@ -535,6 +535,23 @@ func (s *Store) GetMeta(ctx context.Context, userID, key string) (string, bool, 
 	return *row.Value, true, nil
 }
 
+type watchLoginCredentials struct{ store *Store }
+
+func (s *Store) WatchLoginCredentials() watchLoginCredentials {
+	return watchLoginCredentials{store: s}
+}
+
+func (s watchLoginCredentials) GetCredential(ctx context.Context, userID, provider string) (*ProviderCredential, error) {
+	return s.store.GetCredential(ctx, userID, provider)
+}
+
+func (s watchLoginCredentials) SaveCredential(ctx context.Context, credential *ProviderCredential) error {
+	if err := s.store.saveCredential(ctx, credential, true); err != nil {
+		return fmt.Errorf("%w: %w", ErrWatchBindingPersistence, err)
+	}
+	return nil
+}
+
 // SaveCredential upserts a per-user provider credential (ADR 0008) and
 // maintains the binding revision (devops#1005): the revision moves exactly on
 // the identity events — provider switch, or a different non-empty provider
@@ -542,16 +559,42 @@ func (s *Store) GetMeta(ctx context.Context, userID, key string) (string, bool, 
 // and on a NULL→value account-id backfill for credentials saved before the
 // account id was captured.
 func (s *Store) SaveCredential(ctx context.Context, c *ProviderCredential) error {
+	return s.saveCredential(ctx, c, false)
+}
+
+func (s *Store) saveCredential(ctx context.Context, c *ProviderCredential, verifiedLogin bool) error {
 	uid, err := canonicalUserID(c.UserID)
 	if err != nil {
 		return err
 	}
 	c.UserID = uid
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if verifiedLogin {
+			fence, err := lockAccountWrites(tx, uid)
+			if err != nil {
+				return err
+			}
+			if fence.Erased {
+				return errWatchBindingAccountErased
+			}
+			if _, err := ensureLockedUserOnboarding(tx, uid, time.Now().UTC()); err != nil {
+				return err
+			}
+		}
 		if err := tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(c).Error; err != nil {
 			return err
 		}
-		return maintainWatchBinding(tx, uid, c.Provider, c.ProviderUserID, time.Now().UTC())
+		now := time.Now().UTC()
+		if err := maintainWatchBinding(tx, uid, c.Provider, c.ProviderUserID, now); err != nil {
+			return err
+		}
+		if verifiedLogin {
+			if err := settleFirstWatchBinding(tx, uid, c.Provider, now); err != nil {
+				return err
+			}
+			return markWatchReady(tx, uid, now)
+		}
+		return nil
 	})
 }
 

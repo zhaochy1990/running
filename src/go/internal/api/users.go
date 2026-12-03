@@ -49,7 +49,6 @@ type UserStore interface {
 	UpsertUserProfile(ctx context.Context, p *storage.UserProfile) error
 	PatchUserProfile(ctx context.Context, userID string, patch storage.UserProfilePatch) (*storage.UserProfile, error)
 	GetUserOnboarding(ctx context.Context, userID string) (*storage.UserOnboarding, error)
-	SetWatchReady(ctx context.Context, userID string) error
 	SetProfileReady(ctx context.Context, userID string) error
 	ProviderForUser(ctx context.Context, userID string) (string, bool, error)
 
@@ -523,6 +522,11 @@ func (u *userRoutes) watchLogin(c *gin.Context) {
 	// Auth + network errors collapse to one generic 400 to avoid account
 	// enumeration; the real cause goes to the log.
 	res, err := u.providerLogin.Login(ctx, in.Provider, uid, in.Email, in.Password, region)
+	if errors.Is(err, storage.ErrWatchBindingPersistence) {
+		u.log.Error("persist watch binding failed", zapErr(err))
+		c.JSON(http.StatusInternalServerError, errorResponse{Error: "internal error"})
+		return
+	}
 	if err != nil {
 		u.log.Warn("watch login failed", zap.String("provider", in.Provider), zapErr(err))
 		c.JSON(http.StatusBadRequest, errorResponse{Error: loginFailMessage(in.Provider)})
@@ -530,11 +534,6 @@ func (u *userRoutes) watchLogin(c *gin.Context) {
 	}
 	if !res.Success {
 		c.JSON(http.StatusBadRequest, errorResponse{Error: firstNonEmpty(res.Message, loginFailMessage(in.Provider))})
-		return
-	}
-	if err := u.store.SetWatchReady(ctx, uid); err != nil {
-		u.log.Error("set watch_ready failed", zapErr(err))
-		c.JSON(http.StatusInternalServerError, errorResponse{Error: "internal error"})
 		return
 	}
 	c.JSON(http.StatusOK, watchLoginResponse{OK: true, Region: res.Region, UserID: res.UserID})
