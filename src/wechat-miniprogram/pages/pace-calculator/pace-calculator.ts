@@ -1,9 +1,7 @@
-import { fetchPaceRaceTemplates, type PaceRaceTemplate } from '../../services/pace-calculator';
 import {
-  applyRaceTemplate, calculate, decodeCalculation, encodeCalculation, HALF_MARATHON_KM,
+  calculate, decodeCalculation, encodeCalculation, HALF_MARATHON_KM,
   MARATHON_KM, MAX_SEGMENTS, type Calculation, type PaceResult, type PaceSegment, type QuickMode,
 } from '../../utils/paceCalculator';
-import { BUILTIN_PACE_RACE_TEMPLATES } from '../../services/pace-race-templates-data';
 import { shanghaiDateFromIso } from '../../utils/date';
 import { renderPaceCard } from '../../utils/paceCard';
 import { saveImageToAlbum } from '../../utils/saveImage';
@@ -46,10 +44,6 @@ function segmentRows(segments: PaceSegment[]): SegmentRow[] {
   }));
 }
 
-function templateOptions(templates: PaceRaceTemplate[]): string[] {
-  return ['请选择赛事', ...templates.map(({ name }) => name)];
-}
-
 function cleanSegments(): PaceSegment[] {
   return [{ end: '5', pace: '5:00' }, { end: '', pace: '5:00' }];
 }
@@ -73,14 +67,6 @@ Page({
     pace: '5:00',
     segments: segmentRows(cleanSegments()),
     maxSegments: MAX_SEGMENTS,
-    templates: BUILTIN_PACE_RACE_TEMPLATES,
-    templateIndex: 0,
-    templateOptions: templateOptions(BUILTIN_PACE_RACE_TEMPLATES),
-    selectedTemplate: null as PaceRaceTemplate | null,
-    templatesLoading: false,
-    templatesError: false,
-    targetTime: '3:30:00',
-    targetPresets: ['3:00:00', '3:30:00', '4:00:00', '4:30:00', '5:00:00'],
     result: null as PaceResult | null,
     calculation: null as Calculation | null,
     splitView: 'rows' as SplitView,
@@ -113,7 +99,6 @@ Page({
         this.setData({ error: '分享的方案无法打开，可以重新计算' });
       }
     }
-    void this.loadTemplates();
   },
 
   onReady() {
@@ -129,25 +114,6 @@ Page({
     wx.nextTick(() => wx.pageScrollTo({ selector: '#pace-result', duration: 200 }));
   },
 
-  async loadTemplates() {
-    if (this.data.templatesLoading) return;
-    this.setData({ templatesLoading: true, templatesError: false });
-    try {
-      const templates = await fetchPaceRaceTemplates();
-      const templateIndex = templates.findIndex(({ key }) => key === this.data.selectedTemplate?.key) + 1;
-      this.setData({
-        templates,
-        templateOptions: templateOptions(templates),
-        templateIndex,
-        selectedTemplate: templates[templateIndex - 1] ?? null,
-      });
-    } catch {
-      this.setData({ templatesError: true });
-    } finally {
-      this.setData({ templatesLoading: false });
-    }
-  },
-
   onTabTap(e: WechatMiniprogram.TouchEvent) {
     const tab = e.currentTarget.dataset.tab as 'segment' | 'quick';
     if (tab !== this.data.tab) this.setData({ tab, result: null, calculation: null, error: '' });
@@ -159,40 +125,12 @@ Page({
   },
 
   onInput(e: InputEvent) {
-    const field = e.currentTarget.dataset.field as 'distance' | 'time' | 'pace' | 'targetTime';
-    if (field === 'targetTime') {
-      this.setData({ targetTime: e.detail.value, error: '' });
-      return;
-    }
+    const field = e.currentTarget.dataset.field as 'distance' | 'time' | 'pace';
     this.setData({ [field]: e.detail.value, result: null, calculation: null, error: '' });
   },
 
   onDistanceTap(e: WechatMiniprogram.TouchEvent) {
     this.setData({ distance: e.currentTarget.dataset.km as string, result: null, calculation: null, error: '' });
-  },
-
-  onTemplateChange(e: InputEvent) {
-    const templateIndex = Number(e.detail.value);
-    this.setData({ templateIndex, selectedTemplate: this.data.templates[templateIndex - 1] ?? null, error: '' });
-  },
-
-  onTargetTap(e: WechatMiniprogram.TouchEvent) {
-    this.setData({ targetTime: e.currentTarget.dataset.time as string, error: '' });
-  },
-
-  onApplyTemplate() {
-    const { selectedTemplate, targetTime } = this.data;
-    if (!selectedTemplate) {
-      this.setData({ error: '请先选择赛事模板' });
-      return;
-    }
-    const segments = applyRaceTemplate(selectedTemplate, targetTime);
-    if (!segments) {
-      this.setData({ error: '请输入 2 至 8 小时的目标用时，例如 3:30:00' });
-      return;
-    }
-    this.updateSegments(segmentRows(segments));
-    toast('已填充分段，可以调整后计算');
   },
 
   updateSegments(segments: SegmentRow[]) {

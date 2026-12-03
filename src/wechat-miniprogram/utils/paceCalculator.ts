@@ -1,4 +1,3 @@
-import type { PaceRaceTemplate } from '../services/pace-calculator';
 import { formatDuration, formatPace, parseHourMinuteDuration, parsePaceSPerKm } from './raceStrategyRows';
 
 export const MAX_SEGMENTS = 10;
@@ -162,48 +161,6 @@ export function calculate(calc: Calculation): Result {
     return { error: '请输入有效的距离、用时或配速' };
   }
   return { result: summarize([leg], calc) };
-}
-
-const TERRAIN_LABELS: Record<string, string> = {
-  flat: '平路', uphill: '上坡', downhill: '下坡', rolling: '起伏', steep: '陡坡',
-};
-
-export function applyRaceTemplate(template: PaceRaceTemplate, target: string): PaceSegment[] | null {
-  const seconds = parseHourMinuteDuration(target);
-  if (seconds === null || seconds < 7200 || seconds > 28800) return null;
-  const weightedDelta = template.segments.reduce(
-    (sum, segment) => sum + (segment.end_km - segment.start_km) * segment.pace_delta_seconds,
-    0,
-  );
-  const basePace = (seconds - weightedDelta) / template.distance_km;
-  const options = template.segments.map((segment) => {
-    const pace = basePace + segment.pace_delta_seconds;
-    return { pace, distance: segment.end_km - segment.start_km };
-  });
-  if (options.some(({ pace }) => pace < 1 || pace > 5999)) return null;
-
-  // Each leg can round up or down to a whole second per kilometer. Choose the
-  // combination closest to the target, favoring the smallest pace changes on ties.
-  let best: number[] = [];
-  let bestTimeError = Infinity;
-  let bestPaceError = Infinity;
-  for (let mask = 0; mask < 2 ** options.length; mask++) {
-    const paces = options.map(({ pace }, i) => (mask & (1 << i)) ? Math.ceil(pace) : Math.floor(pace));
-    const total = options.reduce((sum, { distance }, i) => sum + distance * paces[i], 0);
-    const timeError = Math.abs(roundSeconds(total) - seconds);
-    const paceError = options.reduce((sum, { pace }, i) => sum + (pace - paces[i]) ** 2, 0);
-    if (timeError < bestTimeError || (timeError === bestTimeError && paceError < bestPaceError)) {
-      best = paces;
-      bestTimeError = timeError;
-      bestPaceError = paceError;
-    }
-  }
-  return template.segments.map((segment, i) => ({
-    end: String(segment.end_km),
-    pace: formatPace(best[i]).replace('/km', ''),
-    note: segment.note,
-    terrain: TERRAIN_LABELS[segment.terrain] || segment.terrain,
-  }));
 }
 
 // Share only the inputs. Receivers recompute all tables even without a network connection.

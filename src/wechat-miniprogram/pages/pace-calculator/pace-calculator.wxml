@@ -20,28 +20,6 @@
 
   <block wx:if="{{tab === 'segment'}}">
     <view class="panel">
-      <view class="section-title">赛事模板</view>
-      <view class="hint">模板按参考赛道预设地形和分段，可自行调整。赛前请核对当届路线。</view>
-      <view wx:if="{{templatesLoading}}" class="hint">正在加载赛事模板…</view>
-      <view wx:if="{{templatesError}}" class="template-error">
-        <text>正在使用内置模板</text>
-        <button class="secondary compact" bindtap="loadTemplates">重试</button>
-      </view>
-      <block wx:if="{{templates.length}}">
-        <picker mode="selector" range="{{templateOptions}}" value="{{templateIndex}}" bindchange="onTemplateChange">
-          <view class="field select">{{selectedTemplate ? selectedTemplate.name : '选择赛事'}} <text>›</text></view>
-        </picker>
-        <view wx:if="{{selectedTemplate}}" class="hint">{{selectedTemplate.difficulty}} · {{selectedTemplate.terrain}} · {{selectedTemplate.description}}</view>
-        <view class="field-label">目标用时（时:分:秒）</view>
-        <pace-value-input kind="time" value="{{targetTime}}" data-field="targetTime" bind:valuechange="onInput" />
-        <view class="chips">
-          <button wx:for="{{targetPresets}}" wx:key="*this" class="chip {{targetTime === item ? 'selected' : ''}}" data-time="{{item}}" bindtap="onTargetTap">{{item}}</button>
-        </view>
-        <button class="secondary" disabled="{{!selectedTemplate}}" bindtap="onApplyTemplate">应用模板</button>
-      </block>
-    </view>
-
-    <view class="panel">
       <view class="section-title">自定义分段</view>
       <view class="chips first-chips">
         <button class="chip" data-type="full" bindtap="onFillSegments">填充全马</button>
