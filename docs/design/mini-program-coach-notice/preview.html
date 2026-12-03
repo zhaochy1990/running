@@ -1,0 +1,666 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="砺跑小程序教练主动提醒的交互原型，使用演示训练数据。">
+  <title>砺跑 · 教练主动提醒原型</title>
+  <style>
+    body { margin: 0 auto; max-width: 760px; background: #fafbfc; }
+    .viz-dotted-background { background-image: radial-gradient(#ccd3df 1px, transparent 1px); background-size: 16px 16px; }
+    button.cursor-interaction:not(:disabled), summary.cursor-interaction { cursor: pointer; }
+    #stride-plan-preview svg { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  </style>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" width="0" height="0" style="position:absolute">
+    <symbol id="stride-icon-signal" viewBox="0 0 24 24"><path d="M2 20h.01"/><path d="M7 20v-4"/><path d="M12 20v-8"/><path d="M17 20V8"/><path d="M22 4v16"/></symbol>
+    <symbol id="stride-icon-wifi" viewBox="0 0 24 24"><path d="M12 20h.01"/><path d="M2 8.82a15 15 0 0 1 20 0"/><path d="M5 12.859a10 10 0 0 1 14 0"/><path d="M8.5 16.429a5 5 0 0 1 7 0"/></symbol>
+    <symbol id="stride-icon-battery-full" viewBox="0 0 24 24"><path d="M10 10v4"/><path d="M14 10v4"/><path d="M22 14v-4"/><path d="M6 10v4"/><rect x="2" y="6" width="16" height="12" rx="2"/></symbol>
+    <symbol id="stride-icon-menu" viewBox="0 0 24 24"><path d="M4 5h16"/><path d="M4 12h16"/><path d="M4 19h16"/></symbol>
+    <symbol id="stride-icon-ellipsis" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></symbol>
+    <symbol id="stride-icon-circle-dot" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="1"/></symbol>
+    <symbol id="stride-icon-message-circle" viewBox="0 0 24 24"><path d="M2.992 16.342a2 2 0 0 1 .094 1.167l-1.065 3.29a1 1 0 0 0 1.236 1.168l3.413-.998a2 2 0 0 1 1.099.092 10 10 0 1 0-4.777-4.719"/></symbol>
+    <symbol id="stride-icon-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+    <symbol id="stride-icon-arrow-up" viewBox="0 0 24 24"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></symbol>
+    <symbol id="stride-icon-messages-square" viewBox="0 0 24 24"><path d="M16 10a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 14.286V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/><path d="M20 9a2 2 0 0 1 2 2v10.286a.71.71 0 0 1-1.212.502l-2.202-2.202A2 2 0 0 0 17.172 19H10a2 2 0 0 1-2-2v-1"/></symbol>
+    <symbol id="stride-icon-activity" viewBox="0 0 24 24"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></symbol>
+    <symbol id="stride-icon-calendar-days" viewBox="0 0 24 24"><path d="M8 2v4"/><path d="M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18"/><path d="M8 14h.01"/><path d="M12 14h.01"/><path d="M16 14h.01"/><path d="M8 18h.01"/><path d="M12 18h.01"/><path d="M16 18h.01"/></symbol>
+    <symbol id="stride-icon-user-round" viewBox="0 0 24 24"><circle cx="12" cy="8" r="5"/><path d="M20 21a8 8 0 0 0-16 0"/></symbol>
+    <symbol id="stride-icon-chevron-left" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+    <symbol id="stride-icon-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="stride-icon-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></symbol>
+  </svg>
+<div class="viz-dotted-background" id="stride-plan-preview">
+  <div class="stride-demo" role="group" aria-label="切换演示场景">
+    <button class="cursor-interaction" type="button" data-scenario="plan" aria-pressed="true">课表更新 · Q</button>
+    <button class="cursor-interaction" type="button" data-scenario="long" aria-pressed="false">课表更新 · L</button>
+    <button class="cursor-interaction" type="button" data-scenario="review" aria-pressed="false">训练回顾</button>
+  </div>
+  <div class="stride-phone" aria-label="砺跑小程序教练主动提醒原型">
+    <div class="stride-status" aria-hidden="true">
+      <span>9:41</span>
+      <span class="stride-status-icons"><svg aria-hidden="true"><use href="#stride-icon-signal"></use></svg><svg aria-hidden="true"><use href="#stride-icon-wifi"></use></svg><svg aria-hidden="true"><use href="#stride-icon-battery-full"></use></svg></span>
+    </div>
+
+    <section class="stride-screen" data-screen="chat" aria-label="教练首页" inert>
+      <header class="stride-header">
+        <span class="stride-nav-mark" aria-hidden="true"><svg aria-hidden="true"><use href="#stride-icon-menu"></use></svg></span>
+        <div><h1>教练</h1><p>内容由 AI 生成，仅供参考</p></div>
+        <span class="stride-capsule" aria-hidden="true"><svg aria-hidden="true"><use href="#stride-icon-ellipsis"></use></svg><svg aria-hidden="true"><use href="#stride-icon-circle-dot"></use></svg></span>
+      </header>
+
+      <div class="stride-chat" role="log" aria-label="教练对话" aria-live="polite">
+        <p class="stride-time">昨天 20:14</p>
+        <p class="stride-user">这周还是按原来的安排跑吗？</p>
+        <p class="stride-old-reply">这周先照着课表跑。后面的课，我会结合你最近的训练完成情况来排。</p>
+        <button class="stride-revisit cursor-interaction" type="button" data-revisit hidden>
+          <svg aria-hidden="true"><use href="#stride-icon-message-circle"></use></svg><span data-copy="revisit">教练更新了你的课表</span><svg aria-hidden="true"><use href="#stride-icon-chevron-right"></use></svg>
+        </button>
+      </div>
+
+      <form class="stride-compose" aria-label="给教练发消息">
+        <input name="message" aria-label="和教练聊一聊" placeholder="和教练聊一聊…" autocomplete="off" maxlength="200" required>
+        <button class="stride-icon-button cursor-interaction" type="button" aria-label="发送消息" disabled><svg aria-hidden="true"><use href="#stride-icon-arrow-up"></use></svg></button>
+      </form>
+      <nav class="stride-tabs" aria-label="小程序底部导航">
+        <span aria-current="page"><svg aria-hidden="true"><use href="#stride-icon-messages-square"></use></svg>教练</span>
+        <span><svg aria-hidden="true"><use href="#stride-icon-activity"></use></svg>记录</span>
+        <span><svg aria-hidden="true"><use href="#stride-icon-calendar-days"></use></svg>训练</span>
+        <span><svg aria-hidden="true"><use href="#stride-icon-user-round"></use></svg>我</span>
+      </nav>
+    </section>
+
+    <section class="stride-screen" data-screen="plan" aria-label="训练计划" hidden>
+      <header class="stride-header">
+        <button class="stride-icon-button cursor-interaction" type="button" data-back aria-label="返回教练"><svg aria-hidden="true"><use href="#stride-icon-chevron-left"></use></svg></button>
+        <div><h1>训练计划</h1></div>
+        <span class="stride-capsule" aria-hidden="true"><svg aria-hidden="true"><use href="#stride-icon-ellipsis"></use></svg><svg aria-hidden="true"><use href="#stride-icon-circle-dot"></use></svg></span>
+      </header>
+      <div class="stride-schedule">
+        <section class="stride-plan-intro" aria-label="赛季训练计划">
+          <h2>半马训练计划</h2>
+          <p>每周安排</p>
+        </section>
+        <details class="stride-week" name="stride-weeks" data-target-week open>
+          <summary class="cursor-interaction">
+            <span><strong>第 6 周</strong><small>12 月 7 日 – 12 月 13 日</small></span><span class="stride-week-state">新课表 <svg aria-hidden="true"><use href="#stride-icon-chevron-down"></use></svg></span>
+          </summary>
+          <ul class="stride-days">
+            <li><time datetime="2026-12-07">周一</time><span class="stride-rest">休息</span></li>
+            <li><time datetime="2026-12-08">周二</time><span>轻松跑</span><span class="stride-km">7 公里</span></li>
+            <li><time datetime="2026-12-09">周三</time><span class="stride-rest">休息</span></li>
+            <li data-workout-type="T" data-value="9" data-unit="公里"><time datetime="2026-12-10">周四</time><span data-workout-name>节奏跑</span><span class="stride-km">9 公里</span></li>
+            <li><time datetime="2026-12-11">周五</time><span class="stride-rest">休息</span></li>
+            <li><time datetime="2026-12-12">周六</time><span>轻松跑</span><span class="stride-km">6 公里</span></li>
+            <li data-workout-type="LR" data-value="16" data-unit="公里"><time datetime="2026-12-13">周日</time><span data-workout-name>长距离跑</span><span class="stride-km">16 公里</span></li>
+          </ul>
+        </details>
+        <details class="stride-week" name="stride-weeks">
+          <summary class="cursor-interaction"><span><strong>第 7 周</strong><small>12 月 14 日 – 12 月 20 日</small></span><svg aria-hidden="true"><use href="#stride-icon-chevron-down"></use></svg></summary>
+          <ul class="stride-days">
+            <li><span>周二</span><span>轻松跑</span><span class="stride-km">8 公里</span></li>
+            <li data-workout-type="T" data-value="9" data-unit="公里"><time datetime="2026-12-17">周四</time><span data-workout-name>节奏跑</span><span class="stride-km">9 公里</span></li>
+            <li><span>周六</span><span>轻松跑</span><span class="stride-km">6 公里</span></li>
+            <li data-workout-type="LR" data-value="17" data-unit="公里"><time datetime="2026-12-20">周日</time><span data-workout-name>长距离跑</span><span class="stride-km">17 公里</span></li>
+          </ul>
+        </details>
+        <details class="stride-week" name="stride-weeks">
+          <summary class="cursor-interaction"><span><strong>第 8 周</strong><small>12 月 21 日 – 12 月 27 日</small></span><svg aria-hidden="true"><use href="#stride-icon-chevron-down"></use></svg></summary>
+          <ul class="stride-days">
+            <li><span>周二</span><span>轻松跑</span><span class="stride-km">7 公里</span></li>
+            <li data-workout-type="T" data-value="8" data-unit="公里"><time datetime="2026-12-24">周四</time><span data-workout-name>节奏跑</span><span class="stride-km">8 公里</span></li>
+            <li><span>周六</span><span>轻松跑</span><span class="stride-km">5 公里</span></li>
+            <li data-workout-type="LR" data-value="14" data-unit="公里"><time datetime="2026-12-27">周日</time><span data-workout-name>长距离跑</span><span class="stride-km">14 公里</span></li>
+          </ul>
+        </details>
+      </div>
+    </section>
+    <section class="stride-screen" data-screen="review" aria-label="每周训练回顾" hidden>
+      <header class="stride-header">
+        <button class="stride-icon-button cursor-interaction" type="button" data-back aria-label="返回教练"><svg aria-hidden="true"><use href="#stride-icon-chevron-left"></use></svg></button>
+        <div><h1>训练回顾</h1></div>
+        <span class="stride-capsule" aria-hidden="true"><svg aria-hidden="true"><use href="#stride-icon-ellipsis"></use></svg><svg aria-hidden="true"><use href="#stride-icon-circle-dot"></use></svg></span>
+      </header>
+      <div class="stride-review">
+        <p class="stride-review-period">11 月 23 日 – 11 月 29 日</p>
+        <h2>上周跑了 34 公里</h2>
+        <p>计划的 4 次跑步都完成了。两次轻松跑、一次节奏跑、一次长距离跑。</p>
+        <dl>
+          <div><dt>周二 · 轻松跑</dt><dd>7 公里</dd></div>
+          <div><dt>周四 · 节奏跑</dt><dd>8 公里</dd></div>
+          <div><dt>周六 · 轻松跑</dt><dd>5 公里</dd></div>
+          <div><dt>周日 · 长距离跑</dt><dd>14 公里</dd></div>
+        </dl>
+      </div>
+    </section>
+    <section class="stride-screen" data-screen="workout" aria-label="课表详情" hidden>
+      <header class="stride-header">
+        <button class="stride-icon-button cursor-interaction" type="button" data-back-to-notice aria-label="返回课表提醒"><svg aria-hidden="true"><use href="#stride-icon-chevron-left"></use></svg></button>
+        <div><h1>课表详情</h1></div>
+        <span class="stride-capsule" aria-hidden="true"><svg aria-hidden="true"><use href="#stride-icon-ellipsis"></use></svg><svg aria-hidden="true"><use href="#stride-icon-circle-dot"></use></svg></span>
+      </header>
+      <div class="stride-review stride-workout-detail">
+        <p class="stride-review-period" data-copy="detail"></p>
+        <h2 data-copy="highlight"></h2>
+        <div class="stride-detail-segments">
+          <h3>分段结构</h3>
+          <div data-segments></div>
+        </div>
+      </div>
+    </section>
+    <span class="stride-home-indicator" aria-hidden="true"></span>
+
+    <div class="stride-overlay" data-overlay>
+      <section class="stride-sheet" role="dialog" aria-modal="true" aria-labelledby="stride-sheet-title" aria-describedby="stride-sheet-message" tabindex="-1" data-sheet>
+        <div class="stride-handle" data-handle aria-hidden="true"></div>
+        <div class="stride-sheet-content">
+          <span class="stride-coach-mark" aria-hidden="true"><svg aria-hidden="true"><use href="#stride-icon-messages-square"></use></svg></span>
+          <h2 id="stride-sheet-title" data-copy="title">我把新课表排好了</h2>
+          <p id="stride-sheet-message" data-copy="message">根据你最近的训练状态，我调整了你后面几周的训练计划，来看看新课表吧</p>
+          <div class="stride-summary" data-summary>
+            <div class="stride-summary-caption">
+              <svg aria-hidden="true"><use href="#stride-icon-calendar-days"></use></svg><span data-copy="caption">下一次关键训练</span><span class="stride-qualifier" data-copy="qualifier" data-qualifier>Q · 质量课</span>
+            </div>
+            <div class="stride-summary-row">
+              <div><strong data-copy="highlight">节奏跑</strong><small data-copy="detail">12 月 10 日 · 周四</small></div>
+              <div class="stride-value"><strong data-copy="value">9</strong><span data-copy="unit">公里</span></div>
+            </div>
+            <div class="stride-structure" data-structure-preview hidden>
+              <div class="stride-chart-header">
+                <h3>训练结构</h3>
+                <button class="stride-segment-link cursor-interaction" type="button" data-open-segments>查看分段详情 <svg aria-hidden="true"><use href="#stride-icon-chevron-right"></use></svg></button>
+              </div>
+              <div class="stride-chart" data-chart role="img" aria-label="训练分段强度"></div>
+            </div>
+          </div>
+        </div>
+        <div class="stride-sheet-actions">
+          <button class="stride-primary cursor-interaction" type="button" data-primary><span data-copy="action">查看新课表</span><svg aria-hidden="true"><use href="#stride-icon-arrow-right"></use></svg></button>
+          <button class="stride-later cursor-interaction" type="button" data-dismiss>稍后再看</button>
+        </div>
+        <span class="stride-home-indicator" aria-hidden="true"></span>
+      </section>
+    </div>
+  </div>
+</div>
+
+<script type="application/json" id="stride-workout-previews">
+{
+  "2026-12-10": {"bars":[[35,700],[83,420],[0,180],[83,420],[0,180],[83,420],[0,180],[25,360]],"groups":[[1,[["热身","2 km · 5:40–6:00/km"]]],[3,[["跑步","1.5 km · 4:35–4:45/km"],["恢复","500 m · 5:50–6:10/km"]]],[1,[["冷身","1 km · 5:50–6:10/km"]]]]},
+  "2026-12-13": {"bars":[[35,700],[70,4020],[25,720]],"groups":[[1,[["热身","2 km · 5:40–6:00/km"]]],[1,[["跑步","12 km · 5:25–5:45/km"]]],[1,[["冷身","2 km · 5:50–6:10/km"]]]]},
+  "2026-12-17": {"bars":[[35,700],[83,420],[0,180],[83,420],[0,180],[83,420],[0,180],[25,360]],"groups":[[1,[["热身","2 km · 5:40–6:00/km"]]],[3,[["跑步","1.5 km · 4:35–4:45/km"],["恢复","500 m · 5:50–6:10/km"]]],[1,[["冷身","1 km · 5:50–6:10/km"]]]]},
+  "2026-12-20": {"bars":[[35,700],[70,4355],[25,720]],"groups":[[1,[["热身","2 km · 5:40–6:00/km"]]],[1,[["跑步","13 km · 5:25–5:45/km"]]],[1,[["冷身","2 km · 5:50–6:10/km"]]]]},
+  "2026-12-24": {"bars":[[35,700],[83,560],[0,180],[83,560],[0,180],[25,360]],"groups":[[1,[["热身","2 km · 5:40–6:00/km"]]],[2,[["跑步","2 km · 4:35–4:45/km"],["恢复","500 m · 5:50–6:10/km"]]],[1,[["冷身","1 km · 5:50–6:10/km"]]]]},
+  "2026-12-27": {"bars":[[35,700],[70,3350],[25,720]],"groups":[[1,[["热身","2 km · 5:40–6:00/km"]]],[1,[["跑步","10 km · 5:25–5:45/km"]]],[1,[["冷身","2 km · 5:50–6:10/km"]]]]}
+}
+</script>
+
+<style>
+  #stride-plan-preview {
+    --stride-bg: #f7f9fb;
+    --stride-surface: #fff;
+    --stride-ink: #2c3340;
+    --stride-subtle: #596374;
+    --stride-line: #e1e6ed;
+    --stride-accent: #ad3a3a;
+    --stride-pink: #ffecec;
+    --stride-pink-light: #fff4f3;
+    --stride-pink-line: #f2d4d3;
+    --stride-info: #4c8dff;
+    color-scheme: light;
+    display: grid;
+    justify-items: center;
+    gap: 12px;
+    padding: clamp(8px, 2.3vw, 20px);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+    color: var(--stride-ink);
+  }
+  #stride-plan-preview *, #stride-plan-preview *::before, #stride-plan-preview *::after { box-sizing: border-box; }
+  #stride-plan-preview p, #stride-plan-preview h1, #stride-plan-preview h2 { margin: 0; }
+  #stride-plan-preview [hidden] { display: none !important; }
+  #stride-plan-preview button, #stride-plan-preview input { font: inherit; color: inherit; }
+  #stride-plan-preview button { border: 0; }
+  #stride-plan-preview :focus-visible { outline: 2px solid var(--stride-accent); outline-offset: 2px; }
+  #stride-plan-preview svg { width: 18px; height: 18px; flex: none; }
+  #stride-plan-preview .stride-demo { display: flex; gap: 3px; padding: 3px; border: 1px solid var(--stride-line); border-radius: 12px; background: var(--stride-bg); }
+  #stride-plan-preview .stride-demo button { min-height: 42px; padding: 4px 9px; border-radius: 8px; background: transparent; color: var(--stride-subtle); font-size: 13px; }
+  #stride-plan-preview .stride-demo button[aria-pressed="true"] { background: var(--stride-surface); box-shadow: 0 1px 3px #27252f19; color: var(--stride-accent); font-weight: 650; }
+  #stride-plan-preview .stride-phone {
+    position: relative;
+    width: min(100%, 388px);
+    min-width: 0;
+    overflow: clip;
+    border: 1px solid var(--stride-line);
+    border-radius: 34px;
+    background: var(--stride-bg);
+    box-shadow: 0 14px 36px rgba(42, 48, 60, 0.11);
+  }
+  #stride-plan-preview .stride-screen { min-height: 606px; display: flex; flex-direction: column; }
+  #stride-plan-preview .stride-screen[data-screen="chat"] { min-height: 669px; }
+  #stride-plan-preview .stride-status { display: flex; justify-content: space-between; align-items: center; padding: 13px 22px 2px; font-size: 13px; font-weight: 700; }
+  #stride-plan-preview .stride-status-icons { display: flex; gap: 5px; align-items: center; }
+  #stride-plan-preview .stride-status-icons svg { width: 14px; height: 14px; }
+  #stride-plan-preview .stride-header {
+    display: grid;
+    grid-template-columns: 65px minmax(0, 1fr) 65px;
+    align-items: center;
+    min-height: 57px;
+    padding: 4px 14px 7px;
+    text-align: center;
+    border-bottom: 1px solid var(--stride-line);
+  }
+  #stride-plan-preview .stride-header h1 { font-size: 17px; font-weight: 720; color: var(--stride-accent); }
+  #stride-plan-preview .stride-header p { margin-top: 3px; font-size: 11px; color: var(--stride-subtle); white-space: nowrap; }
+  #stride-plan-preview .stride-nav-mark { display: grid; place-items: center; width: 44px; }
+  #stride-plan-preview .stride-capsule { display: flex; align-items: center; justify-content: center; gap: 8px; height: 28px; border: 1px solid var(--stride-line); border-radius: 99px; background: var(--stride-surface); }
+  #stride-plan-preview .stride-capsule svg { width: 15px; height: 15px; }
+  #stride-plan-preview .stride-chat { flex: 1; display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 14px 16px 20px; font-size: 14px; line-height: 1.55; }
+  #stride-plan-preview .stride-time { align-self: center; font-size: 11px; color: var(--stride-subtle); }
+  #stride-plan-preview .stride-user, #stride-plan-preview .stride-old-reply { max-width: 86%; padding: 9px 12px; border-radius: 13px; overflow-wrap: anywhere; }
+  #stride-plan-preview .stride-user { align-self: flex-end; border-end-end-radius: 4px; background: var(--stride-pink); }
+  #stride-plan-preview .stride-old-reply { border-end-start-radius: 4px; background: var(--stride-surface); border: 1px solid var(--stride-line); }
+  #stride-plan-preview .stride-revisit { display: flex; min-height: 44px; align-items: center; gap: 8px; margin-top: 7px; padding: 7px 10px; border-radius: 10px; background: var(--stride-pink); color: var(--stride-accent); font-size: 13px; text-align: start; }
+  #stride-plan-preview .stride-compose { display: flex; align-items: center; gap: 5px; padding: 3px 6px 3px 13px; border: 1px solid var(--stride-line); border-radius: 17px; margin: 0 13px 9px; background: var(--stride-surface); }
+  #stride-plan-preview .stride-compose input { flex: 1; min-width: 0; min-height: 40px; border: none; background: transparent; font-size: 16px; }
+  #stride-plan-preview .stride-compose input::placeholder { color: var(--stride-subtle); font-size: 14px; }
+  #stride-plan-preview .stride-icon-button { display: grid; place-items: center; justify-self: start; width: 44px; height: 44px; background: transparent; border-radius: 11px; }
+  #stride-plan-preview .stride-compose .stride-icon-button { color: var(--stride-accent); background: var(--stride-pink); }
+  #stride-plan-preview .stride-compose .stride-icon-button:disabled { color: var(--stride-subtle); background: var(--stride-bg); }
+  #stride-plan-preview .stride-tabs { display: grid; grid-template-columns: repeat(4, 1fr); padding: 8px 0 3px; border-top: 1px solid var(--stride-line); color: var(--stride-subtle); background: var(--stride-surface); }
+  #stride-plan-preview .stride-tabs span { display: grid; justify-items: center; gap: 3px; font-size: 11px; }
+  #stride-plan-preview .stride-tabs [aria-current] { color: var(--stride-accent); font-weight: 650; }
+  #stride-plan-preview .stride-home-indicator { display: block; height: 14px; background: var(--stride-surface); padding: 6px 0 4px; }
+  #stride-plan-preview .stride-home-indicator::after { content: ""; display: block; width: 89px; height: 4px; margin: auto; border-radius: 99px; background: var(--stride-ink); }
+  #stride-plan-preview .stride-schedule { display: grid; align-content: start; gap: 8px; padding: 15px 15px 11px; }
+  #stride-plan-preview .stride-plan-intro { display: grid; gap: 6px; margin-bottom: 2px; }
+  #stride-plan-preview .stride-plan-intro h2 { font-size: 20px; font-weight: 720; }
+  #stride-plan-preview .stride-plan-intro p { font-size: 12px; color: var(--stride-subtle); }
+  #stride-plan-preview .stride-week { border: 1px solid var(--stride-line); background: var(--stride-surface); border-radius: 13px; }
+  #stride-plan-preview .stride-week[open] { border-color: var(--stride-pink-line); }
+  #stride-plan-preview .stride-week summary { display: flex; align-items: center; justify-content: space-between; min-height: 47px; gap: 4px; list-style: none; padding: 6px 11px; border-radius: 13px; font-size: 14px; }
+  #stride-plan-preview .stride-week summary::-webkit-details-marker { display: none; }
+  #stride-plan-preview .stride-week summary small { display: block; margin-top: 2px; font-size: 11px; color: var(--stride-subtle); }
+  #stride-plan-preview .stride-week-state { display: flex; align-items: center; gap: 4px; color: var(--stride-accent); font-size: 11px; font-weight: 650; white-space: nowrap; }
+  #stride-plan-preview .stride-week[open] summary svg { transform: rotate(180deg); }
+  #stride-plan-preview .stride-days { list-style: none; padding: 0 10px 6px; margin: 0; }
+  #stride-plan-preview .stride-days li { display: grid; grid-template-columns: 40px 1fr auto; align-items: center; gap: 6px; min-height: 35px; padding: 5px 5px; border-top: 1px solid var(--stride-line); font-size: 13px; }
+  #stride-plan-preview .stride-days li > :first-child, #stride-plan-preview .stride-rest { color: var(--stride-subtle); }
+  #stride-plan-preview .stride-days [data-up-next] { color: var(--stride-accent); border-top-color: transparent; padding-inline: 7px; border-radius: 7px; background: var(--stride-pink); }
+  #stride-plan-preview .stride-days [data-up-next] time { color: inherit; }
+  #stride-plan-preview .stride-km { white-space: nowrap; }
+  #stride-plan-preview .stride-review { display: grid; gap: 15px; padding: 22px 18px; }
+  #stride-plan-preview .stride-review .stride-review-period { font-size: 13px; color: var(--stride-subtle); }
+  #stride-plan-preview .stride-review h2 { font-size: 24px; }
+  #stride-plan-preview .stride-review p { font-size: 14px; line-height: 1.65; }
+  #stride-plan-preview .stride-review dl { margin: 0; }
+  #stride-plan-preview .stride-review dl div { display: flex; justify-content: space-between; gap: 6px; padding: 12px 0; border-top: 1px solid var(--stride-line); font-size: 14px; }
+  #stride-plan-preview .stride-review dd { margin: 0; white-space: nowrap; }
+
+  #stride-plan-preview .stride-overlay { position: absolute; z-index: 2; inset: 0; display: grid; align-items: end; background: rgba(34, 29, 42, 0.57); }
+  #stride-plan-preview .stride-sheet { width: 100%; border-radius: 26px 26px 0 0; background: var(--stride-surface); box-shadow: 0 -8px 35px #21132626; animation: stride-sheet-rise 290ms cubic-bezier(.18,.8,.3,1) both; }
+  #stride-plan-preview .stride-sheet:focus { outline: none; }
+  #stride-plan-preview .stride-sheet[data-dragging] { translate: 0 var(--sheet-drag, 0px); }
+  @keyframes stride-sheet-rise { from { transform: translateY(100%); } to { transform: translateY(0); } }
+  #stride-plan-preview .stride-handle { display: grid; place-items: start center; height: 37px; padding-top: 9px; touch-action: none; }
+  #stride-plan-preview .stride-handle::before { content: ""; width: 38px; height: 4px; border-radius: 10px; background: #a8a2ae; }
+  #stride-plan-preview .stride-sheet-content { display: grid; gap: 11px; padding: 0 23px; }
+  #stride-plan-preview .stride-coach-mark { display: grid; place-items: center; width: 44px; height: 44px; margin-bottom: 3px; border-radius: 14px; color: var(--stride-accent); background: var(--stride-pink); }
+  #stride-plan-preview .stride-coach-mark svg { width: 23px; height: 23px; }
+  #stride-plan-preview .stride-sheet h2 { font-size: clamp(24px, 7vw, 30px); line-height: 1.23; font-weight: 760; letter-spacing: -0.025em; text-wrap: balance; }
+  #stride-plan-preview .stride-sheet-content > p { color: var(--stride-subtle); font-size: 15px; line-height: 1.62; }
+  #stride-plan-preview .stride-summary { margin-top: 5px; padding: 12px 13px; background: var(--stride-pink-light); border: 1px solid var(--stride-pink-line); border-radius: 15px; }
+  #stride-plan-preview .stride-summary-caption { display: flex; align-items: center; gap: 6px; padding-bottom: 9px; border-bottom: 1px solid var(--stride-pink-line); color: #853b47; font-size: 12px; }
+  #stride-plan-preview .stride-summary-caption svg { width: 14px; height: 14px; }
+  #stride-plan-preview .stride-qualifier { margin-left: auto; padding: 2px 7px; border-radius: 5px; background: var(--stride-pink); font-weight: 650; white-space: nowrap; }
+  #stride-plan-preview .stride-summary-row { display: flex; justify-content: space-between; align-items: center; gap: 7px; padding-top: 9px; font-size: 14px; }
+  #stride-plan-preview .stride-summary-row small { display: block; margin-top: 3px; font-size: 12px; color: var(--stride-subtle); }
+  #stride-plan-preview .stride-value { flex: none; display: flex; align-items: baseline; gap: 4px; color: var(--stride-accent); white-space: nowrap; }
+  #stride-plan-preview .stride-value strong { font-size: 29px; font-variant-numeric: tabular-nums; letter-spacing: -0.03em; }
+  #stride-plan-preview .stride-value span { font-size: 12px; }
+  #stride-plan-preview .stride-structure { margin-top: 9px; border-top: 1px solid var(--stride-pink-line); }
+  #stride-plan-preview .stride-chart-header { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  #stride-plan-preview .stride-chart-header h3 { margin: 0; font-size: 12px; font-weight: 650; }
+  #stride-plan-preview .stride-segment-link { display: inline-flex; align-items: center; gap: 2px; min-height: 44px; padding: 0; color: var(--stride-accent); background: transparent; font-size: 12px; }
+  #stride-plan-preview .stride-segment-link svg { width: 12px; height: 12px; }
+  #stride-plan-preview .stride-chart { display: flex; align-items: end; gap: 3px; height: 60px; padding-bottom: 4px; border-bottom: 1px solid var(--stride-line); }
+  #stride-plan-preview .stride-chart .stride-bar { flex: 1 1 0px; min-width: 0; border-radius: 2px 2px 0 0; background: var(--stride-info); }
+  #stride-plan-preview .stride-chart .stride-bar:first-child { opacity: 0.6; }
+  #stride-plan-preview .stride-detail-segments { padding: 15px; border: 1px solid var(--stride-line); border-radius: 13px; background: var(--stride-surface); }
+  #stride-plan-preview .stride-detail-segments h3 { margin: 0 0 8px; font-size: 15px; }
+  #stride-plan-preview .stride-detail-rows { display: grid; margin: 0; padding: 0; list-style: none; }
+  #stride-plan-preview .stride-detail-rows li { display: grid; grid-template-columns: 3em 1fr; align-items: baseline; gap: 5px; padding: 8px 0; color: var(--stride-subtle); font-size: 12px; }
+  #stride-plan-preview .stride-detail-rows strong { color: var(--stride-ink); font-weight: 580; }
+  #stride-plan-preview .stride-repeat { position: relative; margin: 7px 0; padding: 2px 0 2px 9px; border-left: 1px solid var(--stride-pink-line); }
+  #stride-plan-preview .stride-repeat-label { color: var(--stride-accent); font-size: 12px; font-weight: 700; }
+  #stride-plan-preview .stride-sheet-actions { display: grid; gap: 4px; padding: 17px 23px 5px; }
+  #stride-plan-preview .stride-primary { display: grid; grid-template-columns: 20px 1fr 20px; place-items: center; min-height: 49px; padding: 7px 13px; border-radius: 13px; color: #fff; background: #b93342; font-size: 15px; font-weight: 680; }
+  #stride-plan-preview .stride-primary span { grid-column: 2; }
+  #stride-plan-preview .stride-primary:hover { background: #a42f3c; }
+  #stride-plan-preview .stride-later { min-height: 44px; border-radius: 10px; color: var(--stride-subtle); background: transparent; font-size: 14px; }
+  #stride-plan-preview .stride-later:hover { background: var(--stride-bg); }
+  @media (max-width: 360px) {
+    #stride-plan-preview .stride-header { grid-template-columns: 50px minmax(0, 1fr) 50px; }
+    #stride-plan-preview .stride-capsule { gap: 5px; }
+    #stride-plan-preview .stride-sheet-content, #stride-plan-preview .stride-sheet-actions { padding-inline: 17px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #stride-plan-preview .stride-sheet { animation: none; }
+  }
+</style>
+
+<script>
+  (() => {
+    const preview = document.getElementById('stride-plan-preview');
+    const chat = preview.querySelector('[data-screen="chat"]');
+    const destinations = [...preview.querySelectorAll('[data-back]')].map(back => ({
+      back,
+      screen: back.closest('[data-screen]'),
+    }));
+    const firstWeek = preview.querySelector('[data-target-week]');
+    const workoutRows = [...preview.querySelectorAll('[data-workout-type]')];
+    const scenarioButtons = [...preview.querySelectorAll('[data-scenario]')];
+    const copy = [...preview.querySelectorAll('[data-copy]')];
+    const summary = preview.querySelector('[data-summary]');
+    const qualifier = preview.querySelector('[data-qualifier]');
+    const structure = preview.querySelector('[data-structure-preview]');
+    const chart = preview.querySelector('[data-chart]');
+    const segmentLink = preview.querySelector('[data-open-segments]');
+    const detailPage = preview.querySelector('[data-screen="workout"]');
+    const detailBack = preview.querySelector('[data-back-to-notice]');
+    const segmentList = preview.querySelector('[data-segments]');
+    const workoutPreviews = JSON.parse(document.getElementById('stride-workout-previews').textContent);
+    const overlay = preview.querySelector('[data-overlay]');
+    const sheet = preview.querySelector('[data-sheet]');
+    const handle = preview.querySelector('[data-handle]');
+    const primary = preview.querySelector('[data-primary]');
+    const dismiss = preview.querySelector('[data-dismiss]');
+    const revisit = preview.querySelector('[data-revisit]');
+    const conversation = preview.querySelector('[role="log"]');
+    const composer = preview.querySelector('.stride-compose');
+    const message = composer.elements.namedItem('message');
+    const send = composer.querySelector('button');
+    const planNotice = {
+      destination: 'plan',
+      title: '我把新课表排好了',
+      message: '根据你最近的训练状态，我调整了你后面几周的训练计划，来看看新课表吧',
+      action: '查看新课表',
+      revisit: '教练更新了你的课表',
+    };
+    const scenarios = {
+      plan: { ...planNotice, asOf: '2026-12-03' },
+      long: { ...planNotice, asOf: '2026-12-11' },
+      review: {
+        destination: 'review',
+        title: '上周的训练，我帮你回顾了',
+        message: '上周计划的四次跑步，你都完成了。我把每次跑了多少整理好了，来看看这一周跑得怎么样。',
+        summary: {
+          caption: '11 月 23 日 – 11 月 29 日',
+          highlight: '跑步总距离',
+          detail: '完成 4 次跑步',
+          value: '34',
+          unit: '公里',
+        },
+        action: '查看训练回顾',
+        revisit: '教练整理了上周的训练回顾',
+      },
+    };
+    const keyTypes = new Set(['M', 'T', 'I', 'R', 'LR']);
+    const weekday = new Intl.DateTimeFormat('zh-CN', { weekday: 'short', timeZone: 'Asia/Shanghai' });
+    let active = 'plan';
+    let drag = null;
+
+    function closeSheet() {
+      overlay.hidden = true;
+      chat.inert = false;
+      revisit.hidden = false;
+    }
+
+    function dismissSheet() {
+      closeSheet();
+      revisit.focus({ preventScroll: true });
+    }
+
+    function planSummary(asOf) {
+      const next = workoutRows
+        .map(row => ({ row, date: row.querySelector('time').dateTime }))
+        .filter(({ row, date }) => date >= asOf && keyTypes.has(row.dataset.workoutType))
+        .sort((a, b) => a.date.localeCompare(b.date) ||
+          Number(a.row.dataset.sessionIndex || 0) - Number(b.row.dataset.sessionIndex || 0))[0];
+      for (const row of workoutRows) row.toggleAttribute('data-up-next', row === next?.row);
+      if (!next) return null;
+
+      const { row, date } = next;
+      const [, month, day] = date.split('-').map(Number);
+      return {
+        caption: '下一次关键训练',
+        qualifier: row.dataset.workoutType === 'LR' ? 'L · 长距离' : 'Q · 质量课',
+        highlight: row.querySelector('[data-workout-name]').textContent,
+        detail: month + ' 月 ' + day + ' 日 · ' + weekday.format(new Date(date + 'T00:00:00+08:00')),
+        value: row.dataset.value,
+        unit: row.dataset.unit,
+        workout: workoutPreviews[date],
+      };
+    }
+
+    function renderWorkout(workout) {
+      const bars = workout?.bars ?? [];
+      structure.hidden = bars.length === 0;
+      chart.replaceChildren(...bars.map(([height, weight]) => {
+        const bar = document.createElement('span');
+        bar.className = 'stride-bar';
+        bar.style.height = height + '%';
+        bar.style.flexGrow = weight;
+        return bar;
+      }));
+      const groups = workout?.groups ?? [];
+      const description = groups.map(([repeat, rows]) => {
+        const detail = rows.map(([name, target]) => name + ' ' + target).join('，');
+        return repeat > 1 ? repeat + ' 组，每组 ' + detail : detail;
+      }).join('；');
+      chart.setAttribute('aria-label', '训练结构。柱高表示强度，柱宽表示预计用时。' + description);
+      segmentList.replaceChildren(...groups.map(([repeat, rows]) => {
+        const group = document.createElement('div');
+        if (repeat > 1) {
+          group.className = 'stride-repeat';
+          const repeatLabel = document.createElement('span');
+          repeatLabel.className = 'stride-repeat-label';
+          repeatLabel.textContent = repeat + ' 组';
+          group.append(repeatLabel);
+        }
+        const list = document.createElement('ul');
+        list.className = 'stride-detail-rows';
+        for (const [name, target] of rows) {
+          const row = document.createElement('li');
+          const label = document.createElement('span');
+          const value = document.createElement('strong');
+          label.textContent = name;
+          value.textContent = target;
+          row.append(label, value);
+          list.append(row);
+        }
+        group.append(list);
+        return group;
+      }));
+    }
+
+    function renderNotice(key) {
+      const scenario = scenarios[key];
+      const card = scenario.asOf ? planSummary(scenario.asOf) : scenario.summary;
+      const content = { ...scenario, ...card };
+      for (const element of copy) element.textContent = content[element.dataset.copy] ?? '';
+      summary.hidden = !card;
+      qualifier.hidden = !card?.qualifier;
+      renderWorkout(card?.workout);
+    }
+
+    function showScenario(key) {
+      active = key;
+      renderNotice(key);
+      for (const button of scenarioButtons) button.setAttribute('aria-pressed', String(button.dataset.scenario === key));
+      for (const { screen } of destinations) screen.hidden = true;
+      detailPage.hidden = true;
+      chat.hidden = false;
+      chat.inert = true;
+      revisit.hidden = true;
+      overlay.hidden = false;
+      sheet.focus({ preventScroll: true });
+    }
+
+    function openDestination() {
+      const target = scenarios[active].destination;
+      const destination = destinations.find(({ screen }) => screen.dataset.screen === target);
+      if (target === 'plan') firstWeek.open = true;
+      closeSheet();
+      chat.hidden = true;
+      destination.screen.hidden = false;
+      destination.back.focus({ preventScroll: true });
+    }
+
+    for (const button of scenarioButtons) {
+      button.addEventListener('click', () => showScenario(button.dataset.scenario));
+    }
+    for (const { back, screen } of destinations) {
+      back.addEventListener('click', () => {
+        screen.hidden = true;
+        chat.hidden = false;
+        revisit.focus({ preventScroll: true });
+      });
+    }
+    primary.addEventListener('click', openDestination);
+    revisit.addEventListener('click', openDestination);
+    dismiss.addEventListener('click', dismissSheet);
+    segmentLink.addEventListener('click', () => {
+      overlay.hidden = true;
+      chat.hidden = true;
+      detailPage.hidden = false;
+      detailBack.focus({ preventScroll: true });
+    });
+    detailBack.addEventListener('click', () => {
+      detailPage.hidden = true;
+      chat.hidden = false;
+      overlay.hidden = false;
+      segmentLink.focus({ preventScroll: true });
+    });
+    overlay.addEventListener('click', event => {
+      if (event.target === overlay) dismissSheet();
+    });
+
+    sheet.addEventListener('keydown', event => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        dismissSheet();
+      }
+      if (event.key !== 'Tab') return;
+      const firstAction = structure.hidden ? primary : segmentLink;
+      if (event.shiftKey && (document.activeElement === firstAction || document.activeElement === sheet)) {
+        event.preventDefault();
+        dismiss.focus();
+      } else if (!event.shiftKey && document.activeElement === dismiss) {
+        event.preventDefault();
+        firstAction.focus();
+      }
+    });
+
+    handle.addEventListener('pointerdown', event => {
+      if (!event.isPrimary || event.button !== 0) return;
+      drag = { pointer: event.pointerId, start: event.clientY };
+      handle.setPointerCapture(event.pointerId);
+      sheet.setAttribute('data-dragging', '');
+    });
+    handle.addEventListener('pointermove', event => {
+      if (drag?.pointer !== event.pointerId) return;
+      sheet.style.setProperty('--sheet-drag', Math.max(0, event.clientY - drag.start) + 'px');
+    });
+    function clearDrag() {
+      drag = null;
+      sheet.removeAttribute('data-dragging');
+      sheet.style.removeProperty('--sheet-drag');
+    }
+    handle.addEventListener('pointerup', event => {
+      if (drag?.pointer !== event.pointerId) return;
+      const shouldDismiss = event.clientY - drag.start > 52;
+      clearDrag();
+      if (shouldDismiss) dismissSheet();
+    });
+    handle.addEventListener('lostpointercapture', clearDrag);
+    renderNotice(active);
+    sheet.focus({ preventScroll: true });
+
+    message.addEventListener('input', () => {
+      send.disabled = !message.value.trim();
+    });
+
+    function sendMessage() {
+      const question = message.value.trim();
+      if (!question) return;
+
+      const userReply = document.createElement('p');
+      userReply.className = 'stride-user';
+      userReply.textContent = question;
+      const coachReply = document.createElement('p');
+      coachReply.className = 'stride-old-reply';
+      coachReply.textContent = /长跑|长距离|16|为什么/.test(question)
+        ? '最近的长跑你跑得比较稳。下周先跑 16 公里，用能轻松说话的强度跑完。'
+        : '我们可以一起看看下周的安排。你想先聊哪一节课？';
+      conversation.append(userReply, coachReply);
+      composer.reset();
+      send.disabled = true;
+      message.focus({ preventScroll: true });
+    }
+
+    send.addEventListener('click', sendMessage);
+    message.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' || event.isComposing) return;
+      event.preventDefault();
+      sendMessage();
+    });
+  })();
+</script>
+<template id="lucide-license"><pre>
+ISC License
+
+Copyright (c) 2026 Lucide Icons and Contributors
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED &quot;AS IS&quot; AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+---
+
+The following Lucide icons are derived from the Feather project:
+
+airplay, alert-circle, alert-octagon, alert-triangle, aperture, arrow-down-circle, arrow-down-left, arrow-down-right, arrow-down, arrow-left-circle, arrow-left, arrow-right-circle, arrow-right, arrow-up-circle, arrow-up-left, arrow-up-right, arrow-up, at-sign, calendar, cast, check, chevron-down, chevron-left, chevron-right, chevron-up, chevrons-down, chevrons-left, chevrons-right, chevrons-up, circle, clipboard, clock, code, columns, command, compass, corner-down-left, corner-down-right, corner-left-down, corner-left-up, corner-right-down, corner-right-up, corner-up-left, corner-up-right, crosshair, database, divide-circle, divide-square, dollar-sign, download, external-link, feather, frown, hash, headphones, help-circle, info, italic, key, layout, life-buoy, link-2, link, loader, lock, log-in, log-out, maximize, meh, minimize, minimize-2, minus-circle, minus-square, minus, monitor, moon, more-horizontal, more-vertical, move, music, navigation-2, navigation, octagon, pause-circle, percent, plus-circle, plus-square, plus, power, radio, rss, search, server, share, shopping-bag, sidebar, smartphone, smile, square, table-2, tablet, target, terminal, trash-2, trash, triangle, tv, type, upload, x-circle, x-octagon, x-square, x, zoom-in, zoom-out
+
+The MIT License (MIT) (for the icons listed above)
+
+Copyright (c) 2013-present Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the &quot;Software&quot;), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+</pre></template>
+</body>
+</html>
