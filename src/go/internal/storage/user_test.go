@@ -816,6 +816,10 @@ func TestDeleteUserData_CoversSensitiveTables(t *testing.T) {
 			t.Fatalf("settle registration receipt: %v", err)
 		}
 	}
+	watchCredential := ProviderCredential{UserID: deletedUID, Provider: "coros", Secret: []byte("credential"), UpdatedAt: now}
+	if err := st.WatchLoginCredentials().SaveCredential(ctx, &watchCredential); err != nil {
+		t.Fatalf("settle first watch binding: %v", err)
+	}
 	if err := st.StartUserDataErasure(ctx, deletedUID); err != nil {
 		t.Fatalf("revoke writes after identity deletion: %v", err)
 	}
@@ -828,10 +832,6 @@ func TestDeleteUserData_CoversSensitiveTables(t *testing.T) {
 	duringSummary, err := st.FriendInvitationSummary(ctx, deletedUID)
 	if err != nil || duringSummary.Code != "" || duringSummary.SuccessfulInvites != 1 || duringSummary.RewardPoints != 10 {
 		t.Fatalf("the erased identity must have no active code or new award: %+v, %v", duringSummary, err)
-	}
-	watchCredential := ProviderCredential{UserID: deletedUID, Provider: "coros", Secret: []byte("credential"), UpdatedAt: now}
-	if err := st.WatchLoginCredentials().SaveCredential(ctx, &watchCredential); err != nil {
-		t.Fatalf("settle first watch binding: %v", err)
 	}
 	if err := st.DeleteUserData(ctx, deletedUID); err != nil {
 		t.Fatalf("DeleteUserData: %v", err)
