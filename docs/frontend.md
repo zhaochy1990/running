@@ -27,6 +27,14 @@ React + Vite + TypeScript SPA 在 `frontend/`。Light theme，monospace-heavy。
 | `/coach/master/:planId/adjust` | `MasterPlanAdjustPage` | 赛季训练计划调整与整单 Diff Review；三栏布局 |
 | `/login` | `LoginPage` | Auth（Entra ID / MSAL） |
 
+## 微信小程序配速计算器
+
+计算成功后可打开「保存到训练日历」，默认日期为上海时间的今天。分段计算按用户规划的距离逐段创建跑步步段，快速计算创建一个步段。快端和慢端默认取计划配速各减、加 3 秒/公里，两端均可编辑。快端最小为 1 秒/公里。
+
+「确认保存」通过 `POST /api/users/me/custom-workouts` 把一节 `run-workout/v1` 自建跑步课写到所选日期。「推送到手表」先保存，再用该课的 ID 推送到同一天，复用已有绑表和推送能力。保存后推送失败时，窗口保留已保存状态，可继续重试同一节课。
+
+新建课的名称带短标识，供手表端按日期和名称识别同一节课，避免覆盖当天的另一节配速计划跑。
+
 ## API Layer (`src/stride_server/`)
 
 生产中的 `stride-app` 只服务 REST API；本地 Python backend 入口仍是 `stride_server.main:app`（跑 `uvicorn stride_server.main:app`）。以下是其三个包的组成；其旧 SPA 静态挂载不再是生产前端路径：
