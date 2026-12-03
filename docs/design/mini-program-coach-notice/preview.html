@@ -434,7 +434,7 @@
 
     function dismissSheet() {
       closeSheet();
-      revisit.focus({ preventScroll: true });
+      revisit.focus();
     }
 
     function planSummary(asOf) {
@@ -540,7 +540,7 @@
       back.addEventListener('click', () => {
         screen.hidden = true;
         chat.hidden = false;
-        revisit.focus({ preventScroll: true });
+        revisit.focus();
       });
     }
     primary.addEventListener('click', openDestination);
