@@ -2,12 +2,20 @@ import {
   calculate, decodeCalculation, encodeCalculation, HALF_MARATHON_KM,
   MARATHON_KM, MAX_SEGMENTS, type Calculation, type PaceResult, type PaceSegment, type QuickMode,
 } from '../../utils/paceCalculator';
-import { shanghaiDateFromIso } from '../../utils/date';
+import { getPlanSessions, pushCustomWorkout, upsertCustomWorkout } from '../../services/plan';
+import { randomRequestId } from '../../services/plan-jobs';
+import { getWatchInfo } from '../../services/watch';
+import { userStore } from '../../store/user';
+import { openLogin } from '../../utils/authGate';
+import { shanghaiDateFromIso, shanghaiToday } from '../../utils/date';
+import { friendlyApiError } from '../../utils/friendlyError';
 import { renderPaceCard } from '../../utils/paceCard';
+import { buildPaceWorkout, workoutPaceRanges, type WorkoutPaceRange } from '../../utils/pace-workout';
 import { saveImageToAlbum } from '../../utils/saveImage';
 
 const PAGE = '/pages/pace-calculator/pace-calculator';
 const FAVORITES_KEY = 'stride.pace-calculator.favorites.v1';
+const CALENDAR_DRAFT_KEY = 'stride.pace-calculator.calendar-draft.v1';
 const MAX_FAVORITES = 20;
 const CARD_REFRESH_DELAY_MS = 250;
 
@@ -25,6 +33,47 @@ type FavoriteRow = Favorite & { summary: string; date: string; splits: PaceResul
 type SegmentRow = PaceSegment & { id: number };
 type SplitView = 'rows' | 'checkpoints' | 'kilometers';
 type InputEvent = WechatMiniprogram.CustomEvent<{ value: string }>;
+
+interface CalendarDraft {
+  token: string;
+  calculation: Calculation;
+  date: string;
+  ranges: WorkoutPaceRange[];
+  savedWorkout?: { id: string; userId: string };
+}
+
+interface PaceCalculatorPageData {
+  tab: 'segment' | 'quick';
+  modes: Array<{ key: QuickMode; label: string }>;
+  quickMode: QuickMode;
+  presets: Array<{ label: string; km: string }>;
+  distance: string;
+  time: string;
+  pace: string;
+  segments: SegmentRow[];
+  maxSegments: number;
+  result: PaceResult | null;
+  calculation: Calculation | null;
+  splitView: SplitView;
+  error: string;
+  favorites: FavoriteRow[];
+  showFavorites: boolean;
+  expandedFavoriteId: string;
+  showCard: boolean;
+  cardTitle: string;
+  cardMessage: string;
+  cardImage: string;
+  cardBusy: boolean;
+  cardFailed: boolean;
+  showCalendar: boolean;
+  calendarDate: string;
+  calendarRanges: WorkoutPaceRange[];
+  calendarSaved: boolean;
+  calendarPushed: boolean;
+  calendarBusy: '' | 'save' | 'push';
+  calendarError: string;
+  calendarNeedsWatch: boolean;
+}
 
 function favoriteRows(favorites: Favorite[]): FavoriteRow[] {
   return favorites.flatMap((favorite) => {
@@ -53,38 +102,50 @@ function presetSegments(distance: number): PaceSegment[] {
   return [...points, distance].map((end) => ({ end: String(end), pace: '5:00' }));
 }
 
+const initialData: PaceCalculatorPageData = {
+  tab: 'segment',
+  modes: [{ key: 'pace', label: '求配速' }, { key: 'time', label: '求用时' }, { key: 'distance', label: '求距离' }],
+  quickMode: 'pace',
+  presets: [
+    { label: '全马', km: '42.195' }, { label: '半马', km: '21.0975' }, { label: '10K', km: '10' },
+    { label: '5K', km: '5' }, { label: '1 英里', km: '1.609344' }, { label: '800 米', km: '0.8' },
+  ],
+  distance: String(MARATHON_KM),
+  time: '3:30:00',
+  pace: '5:00',
+  segments: segmentRows(cleanSegments()),
+  maxSegments: MAX_SEGMENTS,
+  result: null,
+  calculation: null,
+  splitView: 'rows',
+  error: '',
+  favorites: [],
+  showFavorites: false,
+  expandedFavoriteId: '',
+  showCard: false,
+  cardTitle: '',
+  cardMessage: '',
+  cardImage: '',
+  cardBusy: false,
+  cardFailed: false,
+  showCalendar: false,
+  calendarDate: '',
+  calendarRanges: [],
+  calendarSaved: false,
+  calendarPushed: false,
+  calendarBusy: '',
+  calendarError: '',
+  calendarNeedsWatch: false,
+};
+
 Page({
-  data: {
-    tab: 'segment' as 'segment' | 'quick',
-    modes: [{ key: 'pace', label: '求配速' }, { key: 'time', label: '求用时' }, { key: 'distance', label: '求距离' }],
-    quickMode: 'pace' as QuickMode,
-    presets: [
-      { label: '全马', km: '42.195' }, { label: '半马', km: '21.0975' }, { label: '10K', km: '10' },
-      { label: '5K', km: '5' }, { label: '1 英里', km: '1.609344' }, { label: '800 米', km: '0.8' },
-    ],
-    distance: String(MARATHON_KM),
-    time: '3:30:00',
-    pace: '5:00',
-    segments: segmentRows(cleanSegments()),
-    maxSegments: MAX_SEGMENTS,
-    result: null as PaceResult | null,
-    calculation: null as Calculation | null,
-    splitView: 'rows' as SplitView,
-    error: '',
-    favorites: [] as FavoriteRow[],
-    showFavorites: false,
-    expandedFavoriteId: '',
-    showCard: false,
-    cardTitle: '',
-    cardMessage: '',
-    cardImage: '',
-    cardBusy: false,
-    cardFailed: false,
-  },
+  data: initialData,
 
   cardRefreshTimer: undefined as ReturnType<typeof setTimeout> | undefined,
   cardRendering: false,
   cardRevision: 0 as number | null,
+  calendarSaveToken: '',
+  calendarWorkoutId: '',
 
   onLoad(options) {
     try {
@@ -93,6 +154,7 @@ Page({
     } catch {
       toast('读取收藏失败');
     }
+    if (options.calendar && this.restoreCalendarDraft(options.calendar)) return;
     if (options.share) {
       const shared = decodeCalculation(options.share);
       if (!shared || !this.restoreCalculation(shared)) {
@@ -200,8 +262,161 @@ Page({
         pace: calculation.pace || this.data.pace,
       });
     }
-    this.setData({ result: calculated.result, calculation, error: '' });
+    this.calendarSaveToken = '';
+    this.calendarWorkoutId = '';
+    this.setData({
+      result: calculated.result, calculation, error: '',
+      calendarSaved: false, calendarPushed: false,
+    });
     return true;
+  },
+
+  onOpenCalendar() {
+    const { result } = this.data;
+    if (!result) return;
+    if (!this.calendarSaveToken) {
+      this.calendarSaveToken = randomRequestId('mp-pace');
+      this.setData({
+        calendarDate: shanghaiToday(),
+        calendarRanges: workoutPaceRanges(result),
+        calendarNeedsWatch: false,
+        calendarError: '',
+      });
+    }
+    this.setData({ showCalendar: true });
+  },
+
+  restoreCalendarDraft(token: string): boolean {
+    try {
+      const draft = wx.getStorageSync<CalendarDraft>(CALENDAR_DRAFT_KEY);
+      if (draft?.token !== token) return false;
+      if (draft.savedWorkout && draft.savedWorkout.userId !== userStore.getState().user?.id) return false;
+      if (!this.restoreCalculation(draft.calculation)) return false;
+      wx.removeStorageSync(CALENDAR_DRAFT_KEY);
+      this.calendarSaveToken = draft.token;
+      this.calendarWorkoutId = draft.savedWorkout?.id ?? '';
+      this.setData({
+        showCalendar: true, calendarDate: draft.date, calendarRanges: draft.ranges,
+        calendarSaved: !!draft.savedWorkout,
+      }, () => {
+        if (draft.savedWorkout) void this.submitCalendar(true);
+      });
+      return true;
+    } catch {
+      toast('未能恢复训练课，请重新计算');
+      return false;
+    }
+  },
+
+  stashCalendarDraft(savedWorkout?: CalendarDraft['savedWorkout']): string | null {
+    const { calculation, calendarDate, calendarRanges } = this.data;
+    if (!calculation) return null;
+    const draft: CalendarDraft = {
+      token: this.calendarSaveToken, calculation, date: calendarDate, ranges: calendarRanges, savedWorkout,
+    };
+    try {
+      wx.setStorageSync(CALENDAR_DRAFT_KEY, draft);
+      return `${PAGE}?calendar=${draft.token}`;
+    } catch {
+      this.setData({ calendarError: '暂存训练课失败，请重试' });
+      return null;
+    }
+  },
+
+  onCloseCalendar() {
+    if (!this.data.calendarBusy) this.setData({ showCalendar: false });
+  },
+
+  onCalendarDateChange(e: InputEvent) {
+    if (this.data.calendarBusy || this.data.calendarSaved) return;
+    this.setData({ calendarDate: e.detail.value, calendarError: '' });
+  },
+
+  onCalendarPaceInput(e: InputEvent) {
+    if (this.data.calendarBusy || this.data.calendarSaved) return;
+    const { index, bound } = e.currentTarget.dataset as { index: number; bound: 'fast' | 'slow' };
+    this.setData({ [`calendarRanges[${index}].${bound}`]: e.detail.value, calendarError: '' });
+  },
+
+  onSaveCalendar() {
+    return this.submitCalendar(false);
+  },
+
+  onPushCalendar() {
+    return this.submitCalendar(true);
+  },
+
+  onBindCalendarWatch() {
+    const userId = userStore.getState().user?.id;
+    if (this.data.calendarBusy || !this.calendarWorkoutId || !userId) return;
+    const redirect = this.stashCalendarDraft({ id: this.calendarWorkoutId, userId });
+    if (redirect) wx.navigateTo({ url: `/pages/watch/watch?redirect=${encodeURIComponent(redirect)}` });
+  },
+
+  async submitCalendar(push: boolean) {
+    const { showCalendar, calendarBusy, calendarSaved, calendarPushed, calendarRanges, calendarDate } = this.data;
+    if (!showCalendar || calendarBusy || (push ? calendarPushed : calendarSaved)) return;
+
+    const { isAuthenticated, user } = userStore.getState();
+    if (!isAuthenticated || !user) {
+      const redirect = this.stashCalendarDraft();
+      if (redirect) openLogin(redirect);
+      return;
+    }
+    this.setData({ calendarBusy: push ? 'push' : 'save', calendarError: '', calendarNeedsWatch: false });
+    try {
+      if (!this.calendarWorkoutId) {
+        const draft = buildPaceWorkout(calendarRanges, calendarDate, this.calendarSaveToken);
+        if ('error' in draft) {
+          this.setData({ calendarError: draft.error });
+          return;
+        }
+        const saved = await upsertCustomWorkout(draft.card);
+        this.calendarWorkoutId = saved.workout_id;
+        this.setData({ calendarSaved: true });
+      }
+      if (!push) {
+        wx.showToast({ title: '已保存到训练日历', icon: 'success' });
+        return;
+      }
+      const watch = await getWatchInfo();
+      if (!watch.provider || !watch.logged_in) {
+        this.setData({ calendarNeedsWatch: true, calendarError: '绑定手表后即可推送这节课' });
+        return;
+      }
+      if (!watch.capabilities.includes('push_run_workout')) {
+        this.setData({ calendarError: '当前手表账号不支持推送跑步课' });
+        return;
+      }
+      await this.pushSavedCalendarWorkout(user.id, calendarDate);
+    } catch (error) {
+      const fallback = this.calendarWorkoutId ? '推送失败，请重试' : '保存失败，请重试';
+      this.setData({ calendarError: friendlyApiError(error, fallback) });
+    } finally {
+      this.setData({ calendarBusy: '' });
+    }
+  },
+
+  async hasCalendarWorkoutPushRecord(userId: string, date: string, workoutId: string): Promise<boolean> {
+    try {
+      const { sessions } = await getPlanSessions(userId, date, date);
+      return sessions.some((session) => session.workout_id === workoutId && session.pushed);
+    } catch {
+      return false;
+    }
+  },
+
+  async pushSavedCalendarWorkout(userId: string, date: string) {
+    const workoutId = this.calendarWorkoutId;
+    try {
+      await pushCustomWorkout(workoutId, date);
+    } catch (error) {
+      if (!(await this.hasCalendarWorkoutPushRecord(userId, date, workoutId))) throw error;
+      this.setData({ calendarError: '已有推送记录，请在手表上核对训练日期' });
+      return;
+    }
+    this.setData({ calendarPushed: true });
+    wx.showToast({ title: '已推送到手表', icon: 'success' });
   },
 
   onSplitTap(e: WechatMiniprogram.TouchEvent) {
