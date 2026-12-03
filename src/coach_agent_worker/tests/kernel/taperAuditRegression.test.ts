@@ -71,42 +71,48 @@ for (const [totalWeeks, startWeek] of [
 ] as const) {
   test(`W${startWeek}–${totalWeeks} 滚动真实内核 → 多 taper 审计 → worker completed（非永久失败）、全量周文档交给隔离通道`, async () => {
     const data = scenario(totalWeeks, startWeek);
+    const asOf = `${data.asOf}T10:00:00+08:00`;
     let applied: WeeklyPlan[] = [];
-    const handler = createRollingJobHandler({
-      contextProvider: data.contextProvider,
-      models: data.models,
-      masterPlans: { getMasterPlanMetadataForDate: async () => ({ planId: "plan-test", revision: 1, status: "active", content: data.content }) },
-      weeklyDocs: { getWeeklyPlan: async () => null },
-      weeklyPlans: {
-        listWeeklyPlanWeeks: async () => [{ week_start: addDays(data.master.planStartMonday, (startWeek - 2) * 7), master_plan_id: "plan-test", revision: 1 }],
-        batchApplyWeeklyPlans: async (_user, _plan, docs) => {
-          applied = docs.map((doc) => WeeklyPlanSchema.parse(doc));
-          return [];
+    const handler = createRollingJobHandler(
+      {
+        contextProvider: data.contextProvider,
+        models: data.models,
+        masterPlans: { getMasterPlanMetadataForDate: async () => ({ planId: "plan-test", revision: 1, status: "active", content: data.content }) },
+        weeklyDocs: { getWeeklyPlan: async () => null },
+        weeklyPlans: {
+          listWeeklyPlanWeeks: async () => [
+            { week_start: addDays(data.master.planStartMonday, (startWeek - 2) * 7), master_plan_id: "plan-test", revision: 1 },
+          ],
+          batchApplyWeeklyPlans: async (_user, _plan, docs) => {
+            applied = docs.map((doc) => WeeklyPlanSchema.parse(doc));
+            return [];
+          },
+        },
+        projection: async (deps, input) => {
+          const outcome = await runRollingProjection(deps, input);
+          assert.equal(outcome.decision, "completed", JSON.stringify(outcome));
+          if (outcome.decision !== "completed") throw new Error("未返回 completed");
+          assert.deepEqual(
+            outcome.skeletonNew.weeks.filter((w) => w.role === "taper").map((w) => w.week),
+            [totalWeeks - 2, totalWeeks - 1],
+          );
+          const arcs = outcome.audit.items.filter((item) => item.item.includes("周量弧"));
+          assert.equal(arcs.length, 1);
+          assert.equal(arcs[0]?.verdict, "pass");
+          assert.match(arcs[0]?.actual ?? "", new RegExp(`W${totalWeeks - 2} .* → W${totalWeeks - 1} `));
+          assert.equal(outcome.audit.summary.fail, 0);
+          assert.ok(outcome.scheduled.checks.flat().every((c) => c.pass));
+          assert.ok(outcome.scheduled.scheduleChecks.flat().every((c) => c.pass));
+          return outcome;
         },
       },
-      projection: async (deps, input) => {
-        const outcome = await runRollingProjection(deps, input);
-        assert.equal(outcome.decision, "completed", JSON.stringify(outcome));
-        if (outcome.decision !== "completed") throw new Error("未返回 completed");
-        assert.deepEqual(
-          outcome.skeletonNew.weeks.filter((w) => w.role === "taper").map((w) => w.week),
-          [totalWeeks - 2, totalWeeks - 1],
-        );
-        const arcs = outcome.audit.items.filter((item) => item.item.includes("周量弧"));
-        assert.equal(arcs.length, 1);
-        assert.equal(arcs[0]?.verdict, "pass");
-        assert.match(arcs[0]?.actual ?? "", new RegExp(`W${totalWeeks - 2} .* → W${totalWeeks - 1} `));
-        assert.equal(outcome.audit.summary.fail, 0);
-        assert.ok(outcome.scheduled.checks.flat().every((c) => c.pass));
-        assert.ok(outcome.scheduled.scheduleChecks.flat().every((c) => c.pass));
-        return outcome;
-      },
-    });
+      () => new Date(asOf),
+    );
     const result = await handler(
       FakePlanJobStore.fixture({
         userId: "athlete-test",
         jobType: "generate_rolling_block",
-        inputJson: JSON.stringify({ request_id: "956-test", as_of: `${data.asOf}T10:00:00+08:00` }),
+        inputJson: JSON.stringify({ request_id: "956-test", as_of: asOf }),
       }),
       async () => {},
     );

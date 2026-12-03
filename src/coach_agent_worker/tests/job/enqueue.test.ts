@@ -31,6 +31,8 @@ test("duplicate idempotency key returns the existing job id without publishing a
   const second = await enqueuer.enqueue({ jobType: "generate_master_plan", userId: "user-1", inputJson: "{}", idempotencyKey: "dup" }, 300);
 
   assert.equal(second.jobId, first.jobId);
+  assert.equal(first.published, true);
+  assert.equal(second.published, false);
   assert.equal(publisher.work.length, 1);
 });
 
