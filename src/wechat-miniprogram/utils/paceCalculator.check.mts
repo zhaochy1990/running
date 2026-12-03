@@ -88,6 +88,10 @@ assert.equal(workoutPaceRanges(savedSplit)[0].note, '从桥上经过');
 
 const restored = workoutPaceRanges(segmented, [{ marginSeconds: '6' }, { fast: '4:50', slow: '5:05' }]);
 assert.deepEqual(restored.map(({ marginSeconds }) => marginSeconds), ['6', '10']);
+assert.deepEqual(restored.map(({ legacyDraftAdjusted }) => legacyDraftAdjusted), [undefined, true]);
+assert.equal(restored[1].rangeLabel, '4:50–5:10/km');
+assert.equal(workoutPaceRanges(segmented, [{ fast: '', slow: '4:03' }])[0].legacyDraftAdjusted, true);
+assert.deepEqual(workoutPaceRanges(segmented, restored), restored);
 const legacySaved = workoutPaceRanges(segmented, [{ fast: '3:57', slow: '4:03' }, { fast: '4:50', slow: '5:05' }], true);
 assert.deepEqual(legacySaved.map(({ legacySavedRange }) => legacySavedRange), [undefined, '4:50–5:05/km']);
 assert.equal(legacySaved[1].rangeLabel, '4:50–5:05/km');

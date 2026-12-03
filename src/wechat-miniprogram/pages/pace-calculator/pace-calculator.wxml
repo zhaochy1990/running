@@ -163,8 +163,9 @@
       </view>
     </scroll-view>
     <view class="card-actions calendar-actions">
-      <view wx:if="{{calendarSaved || calendarError}}" class="calendar-feedback">
+      <view wx:if="{{calendarSaved || calendarError || calendarHasAdjustedDraft}}" class="calendar-feedback">
         <text wx:if="{{calendarSaved}}" class="calendar-status" role="status">已保存到 {{calendarDate}}</text>
+        <text wx:elif="{{calendarHasAdjustedDraft}}" class="calendar-status" role="status">旧草稿的配速区间已换算，请核对后保存</text>
         <view wx:if="{{calendarError}}" class="calendar-error" role="alert">
           <text>{{calendarError}}</text>
           <button wx:if="{{calendarNeedsWatch}}" class="text-action" bindtap="onBindCalendarWatch">去绑定</button>

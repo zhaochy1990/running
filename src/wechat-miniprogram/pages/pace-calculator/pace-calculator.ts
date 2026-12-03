@@ -88,6 +88,7 @@ interface PaceCalculatorPageData {
   calendarBusy: '' | 'save' | 'push';
   calendarError: string;
   calendarNeedsWatch: boolean;
+  calendarHasAdjustedDraft: boolean;
 }
 
 let loginCalculationDraft: Calculation | null = null;
@@ -168,6 +169,7 @@ const initialData: PaceCalculatorPageData = {
   calendarBusy: '',
   calendarError: '',
   calendarNeedsWatch: false,
+  calendarHasAdjustedDraft: false,
 };
 
 Page({
@@ -330,6 +332,7 @@ Page({
         calendarDate: shanghaiToday(),
         calendarRanges: workoutPaceRanges(result),
         calendarNeedsWatch: false,
+        calendarHasAdjustedDraft: false,
         calendarError: '',
       });
     }
@@ -351,6 +354,7 @@ Page({
       this.setData({
         showCalendar: true, calendarDate: draft.date, calendarRanges,
         calendarSaved: !!draft.savedWorkout,
+        calendarHasAdjustedDraft: calendarRanges.some((range) => range.legacyDraftAdjusted),
       }, () => {
         if (draft.savedWorkout) void this.submitCalendar(true);
       });
@@ -366,7 +370,9 @@ Page({
     if (!calculation) return null;
     const draft: CalendarDraft = {
       token: this.calendarSaveToken, calculation, date: calendarDate,
-      ranges: calendarRanges.map(({ marginSeconds, legacySavedRange }) => ({ marginSeconds, legacySavedRange })),
+      ranges: calendarRanges.map(({ marginSeconds, legacySavedRange, legacyDraftAdjusted }) => ({
+        marginSeconds, legacySavedRange, legacyDraftAdjusted,
+      })),
       savedWorkout,
     };
     try {

@@ -13,9 +13,10 @@ export interface WorkoutPaceRange {
   rangeLabel: string;
   note: string | null;
   legacySavedRange?: string;
+  legacyDraftAdjusted?: boolean;
 }
 
-type WorkoutPaceMargin = Pick<WorkoutPaceRange, 'marginSeconds' | 'legacySavedRange'>;
+type WorkoutPaceMargin = Pick<WorkoutPaceRange, 'marginSeconds' | 'legacySavedRange' | 'legacyDraftAdjusted'>;
 export type WorkoutPaceDraftRange = WorkoutPaceMargin | { fast: string; slow: string };
 
 function paceWorkoutBounds(targetPace: string, marginSeconds: string): { fast: number; slow: number } | null {
@@ -39,18 +40,22 @@ function restorePaceMargin(
 ): WorkoutPaceMargin {
   if (!draft) return { marginSeconds: String(PACE_MARGIN_SECONDS) };
   if ('marginSeconds' in draft) {
-    const { marginSeconds, legacySavedRange } = draft;
-    return saved && legacySavedRange ? { marginSeconds, legacySavedRange } : { marginSeconds };
+    const { marginSeconds, legacySavedRange, legacyDraftAdjusted } = draft;
+    return saved ? { marginSeconds, ...(legacySavedRange && { legacySavedRange }) }
+      : { marginSeconds, ...(legacyDraftAdjusted && { legacyDraftAdjusted }) };
   }
 
   const fast = parsePaceSPerKm(draft.fast, MAX_PACE_MINUTE_DIGITS);
   const slow = parsePaceSPerKm(draft.slow, MAX_PACE_MINUTE_DIGITS);
-  if (fast === null || slow === null || fast > slow) return { marginSeconds: String(PACE_MARGIN_SECONDS) };
+  if (fast === null || slow === null || fast > slow) {
+    return { marginSeconds: String(PACE_MARGIN_SECONDS), legacyDraftAdjusted: true };
+  }
 
   const margin = Math.max(Math.abs(pace - fast), Math.abs(slow - pace));
   const marginSeconds = String(margin);
-  if (saved && (fast !== Math.max(1, pace - margin) || slow !== Math.max(1, pace + margin))) {
-    return { marginSeconds, legacySavedRange: formatPaceBounds(fast, slow) };
+  if (fast !== Math.max(1, pace - margin) || slow !== Math.max(1, pace + margin)) {
+    return saved ? { marginSeconds, legacySavedRange: formatPaceBounds(fast, slow) }
+      : { marginSeconds, legacyDraftAdjusted: true };
   }
   return { marginSeconds };
 }
