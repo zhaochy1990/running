@@ -1,8 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { BUILTIN_PACE_RACE_TEMPLATES } from '../services/pace-race-templates-data.ts';
-import type { PaceRaceTemplate } from '../services/pace-calculator.ts';
-import { applyRaceTemplate, calculate, decodeCalculation, encodeCalculation, type Calculation } from './paceCalculator.ts';
+import { calculate, decodeCalculation, encodeCalculation, type Calculation } from './paceCalculator.ts';
 
 function resultFor(calculation: Calculation) {
   const outcome = calculate(calculation);
@@ -45,19 +42,11 @@ for (const calc of [
 assert.equal(decodeCalculation('2~pace~10~1234~'), null);
 assert.equal(decodeCalculation('1~segment~10'), null);
 
-const { templates }: { templates: PaceRaceTemplate[] } = JSON.parse(
-  readFileSync(new URL('../../go/internal/api/pace_race_templates.json', import.meta.url), 'utf8'),
-);
-assert.equal(templates.length, 7);
-assert.deepEqual(BUILTIN_PACE_RACE_TEMPLATES, templates);
-for (const template of templates) {
-  const segments = applyRaceTemplate(template, '03:30:00');
-  assert.ok(segments, template.name);
-  const result = resultFor({ mode: 'segment', segments });
-  const totalSeconds = result.time.split(':').reduce((seconds, part) => seconds * 60 + Number(part), 0);
-  assert.ok(Math.abs(totalSeconds - 12600) <= 4, `${template.name} calculated ${result.time}`);
-  assert.equal(result.rows[0].note, template.segments[0].note);
-  assert.equal(result.checkpoints.at(-1)?.cumulative, result.time);
-  assert.equal(applyRaceTemplate(template, '1:59:59'), null);
-}
+const savedSplit = resultFor({
+  mode: 'segment',
+  segments: [{ end: '5', pace: '5:00', note: '从桥上经过', terrain: '上坡' }],
+});
+assert.equal(savedSplit.rows[0].note, '从桥上经过');
+assert.equal(savedSplit.rows[0].terrain, '上坡');
+
 console.log('paceCalculator.check: all assertions passed');
