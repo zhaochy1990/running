@@ -52,7 +52,7 @@ Page<InviteRunnersData, InviteRunnersHandlers>({
     const version = (this._loadVersion ?? 0) + 1;
     this._loadVersion = version;
     this.setData({ status: 'loading', code: '', codeError: false });
-    wx.hideShareMenu({ menus: ['shareAppMessage'] });
+    wx.hideShareMenu({ menus: ['shareAppMessage', 'shareTimeline'] });
     await userStore.waitForAuth();
     if (version !== this._loadVersion) return;
     if (!userStore.getState().isAuthenticated) {

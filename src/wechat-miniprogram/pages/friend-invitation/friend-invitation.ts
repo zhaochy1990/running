@@ -43,7 +43,9 @@ interface FriendInvitationHandlers {
   _loadVersion?: number;
 }
 
-let latestAcceptance: symbol | undefined;
+let acceptanceSequence = 0;
+let mostRecentSavedAcceptance = 0;
+let sessionRecovery: Promise<boolean> | undefined;
 
 Page<FriendInvitationData, FriendInvitationHandlers>({
   data: {
@@ -84,6 +86,10 @@ Page<FriendInvitationData, FriendInvitationHandlers>({
     const version = (this._loadVersion ?? 0) + 1;
     this._loadVersion = version;
     await userStore.waitForAuth();
+    if (sessionRecovery) {
+      await sessionRecovery;
+      allowSessionRecovery = false;
+    }
     if (version !== this._loadVersion) return;
     const session = userStore.getAuthenticatedSession();
     if (!session) {
@@ -120,8 +126,7 @@ Page<FriendInvitationData, FriendInvitationHandlers>({
         return this.load(allowSessionRecovery);
       }
       if (err instanceof ApiError && err.statusCode === 401) {
-        userStore.clear();
-        if (allowSessionRecovery) await getApp<IAppOption>()?.recoverSession?.();
+        await recoverExpiredSession(allowSessionRecovery);
         if (version === this._loadVersion) return this.load(false);
         return;
       }
@@ -131,6 +136,10 @@ Page<FriendInvitationData, FriendInvitationHandlers>({
 
   async onAccept() {
     if (this.data.accepting || this.data.account !== 'guest') return;
+    if (sessionRecovery || userStore.getAuthenticatedSession()) {
+      this.onReload();
+      return;
+    }
     const code = this._code;
     const pending = getPendingInvitation();
     if (this.data.invitation === 'accepted' && pending && pending.code === code) {
@@ -139,12 +148,11 @@ Page<FriendInvitationData, FriendInvitationHandlers>({
     }
     if (!code || !['valid', 'accepted'].includes(this.data.invitation)) return;
     this.setData({ accepting: true });
-    const attempt = Symbol();
-    latestAcceptance = attempt;
+    const attempt = ++acceptanceSequence;
     const session = requestSessionVersion;
     try {
       const result = await acceptFriendInvitation(code);
-      if (latestAcceptance !== attempt || requestSessionVersion !== session) return;
+      if (requestSessionVersion !== session || attempt < mostRecentSavedAcceptance) return;
       if (!result.valid) {
         if (!this._unloaded) this.setData({ invitation: 'invalid' });
         return;
@@ -154,13 +162,14 @@ Page<FriendInvitationData, FriendInvitationHandlers>({
         if (!this._unloaded) this.setData({ invitation: 'unavailable' });
         return;
       }
+      mostRecentSavedAcceptance = attempt;
       if (!this._unloaded) {
         this._loadVersion = (this._loadVersion ?? 0) + 1;
         this.setData({ invitation: 'accepted' });
       }
       if (this._visible) openLogin(friendInvitationPath(code));
     } catch {
-      if (!this._unloaded && latestAcceptance === attempt && requestSessionVersion === session) {
+      if (!this._unloaded && attempt > mostRecentSavedAcceptance && requestSessionVersion === session) {
         this.setData({ invitation: 'unavailable' });
       }
     } finally {
@@ -170,6 +179,10 @@ Page<FriendInvitationData, FriendInvitationHandlers>({
 
   onOrdinaryLogin() {
     if (this.data.accepting) return;
+    if (sessionRecovery || userStore.getAuthenticatedSession()) {
+      this.onReload();
+      return;
+    }
     openLogin(friendInvitationPath(this._code), { skipInvitation: true });
   },
 
@@ -189,6 +202,17 @@ Page<FriendInvitationData, FriendInvitationHandlers>({
     return friendInvitationShare(this._code);
   },
 });
+
+async function recoverExpiredSession(allowRecovery: boolean): Promise<void> {
+  if (!sessionRecovery) {
+    userStore.clear();
+    if (!allowRecovery) return;
+    sessionRecovery = getApp<IAppOption>()?.recoverSession?.()
+      ?.catch(() => false)
+      .finally(() => { sessionRecovery = undefined; });
+  }
+  await sessionRecovery;
+}
 
 async function loadNewcomerRewards(): Promise<{ registeredPoints: number; watchPoints: number }> {
   let registeredPoints = 0;

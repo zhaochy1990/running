@@ -27,6 +27,7 @@ const acceptResponses = new Map<string, (res: unknown) => void>();
 let deferAcceptance = false;
 let rejectMemberReads = false;
 let recoveryAttempts = 0;
+let recoverSession = async () => false;
 Date.now = () => now;
 Object.assign(globalThis, {
   wx: {
@@ -56,11 +57,13 @@ Object.assign(globalThis, {
             ? { access_token: 'access', refresh_token: 'refresh', expires_in: 3600, registered: true }
             : options.url.endsWith('/invitations')
               ? { code, successful_invites: 2, reward_points: 20 }
-              : { id: 'new-runner' };
+              : options.url.endsWith('/points')
+                ? { transactions: [{ type: 'earn_register', amount: 5 }] }
+                : { id: 'new-runner' };
       options.success({ statusCode: 200, data, header: {} });
     },
   },
-  getApp: () => ({ recoverSession: async () => { recoveryAttempts++; return false; } }),
+  getApp: () => ({ recoverSession: () => { recoveryAttempts++; return recoverSession(); } }),
 });
 
 async function capturePage<T extends { data: object }>(loadPage: () => Promise<unknown>): Promise<() => T> {
@@ -89,6 +92,7 @@ interface LandingPage {
   onOrdinaryLogin(): void;
   onAccept(): Promise<void>;
   onHide(): void;
+  onShow(): void;
 }
 
 try {
@@ -141,7 +145,9 @@ try {
 
   const recoveredLogin = newLogin();
   Object.assign(recoveredLogin.data, { tab: 'phone', agreed: true, phone: '13800138000', code: '123456' });
+  clearPendingInvitation('newer-token');
   recoveredLogin.onLoad({ redirect: encodeURIComponent('/pages/checkin/checkin') });
+  savePendingInvitation(secondCode, 'newer-token', expiry);
   await recoveredLogin.onLoginTap();
   assert.equal((requests.findLast((request) => request.url.endsWith('/oauth/token'))?.data as Record<string, unknown>).invitation_token, 'newer-token');
   assert.equal(getPendingInvitation(), undefined);
@@ -180,15 +186,49 @@ try {
   finishAcceptance(code, token);
   await lateAcceptance;
   assert.equal(getPendingInvitation()?.token, 'newest-token');
+
+  clearPendingInvitation('newest-token');
+  await landing.load();
+  await otherLanding.load();
+  const delayedValid = landing.onAccept();
+  const newerInvalid = otherLanding.onAccept();
+  finishAcceptance(secondCode, undefined);
+  await newerInvalid;
+  finishAcceptance(code, token);
+  await delayedValid;
+  assert.equal(otherLanding.data.invitation, 'invalid');
+  assert.equal(getPendingInvitation()?.token, token);
+
+  const member = await wechatBindPhone('13800138000', '123456');
+  userStore.setUser(member.user);
+  const resumingLanding = newLanding();
+  resumingLanding.onLoad({ channel: 'wechat_friend', code });
+  let finishRecovery: (value: boolean) => void = () => { throw new Error('recovery did not start'); };
+  recoverSession = () => new Promise((resolve) => { finishRecovery = resolve; });
+  const loading = resumingLanding.load();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  resumingLanding.onHide();
+  resumingLanding.onShow();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(resumingLanding.data.account, 'member');
+  rejectMemberReads = false;
+  const restored = await wechatBindPhone('13800138000', '123456');
+  userStore.setUser(restored.user);
+  finishRecovery(true);
+  await loading;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(resumingLanding.data.account, 'member');
+  assert.equal(recoveryAttempts, 2);
 } finally {
   Date.now = realNow;
 }
 
-function finishAcceptance(code: string, invitationToken: string): void {
+function finishAcceptance(code: string, invitationToken: string | undefined): void {
   const reply = acceptResponses.get(code);
   assert.ok(reply);
   acceptResponses.delete(code);
-  reply({ statusCode: 200, header: {}, data: { valid: true, invitation_token: invitationToken, expires_at: expiry } });
+  const data = invitationToken ? { valid: true, invitation_token: invitationToken, expires_at: expiry } : { valid: false };
+  reply({ statusCode: 200, header: {}, data });
 }
 
 console.log('friendInvitation.check: all assertions passed');
