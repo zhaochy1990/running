@@ -537,6 +537,8 @@ definitions:
     type: object
   api.adminRedemptionsResponse:
     properties:
+      deleted:
+        type: boolean
       next_cursor:
         type: string
       redemptions:
@@ -6993,13 +6995,24 @@ paths:
       - points-admin
   /api/admin/points/redemptions:
     get:
-      description: Returns redemption orders newest-first with an opaque next_cursor,
-        optionally filtered by status (pending_shipment|shipped).
+      description: Orders are grouped by pending_shipment, pending_payment, shipped,
+        cancelled, newest first within each status. Deleted orders are excluded unless
+        deleted=true. Use the same filters with the returned next_cursor.
       parameters:
-      - description: Status filter (pending_shipment|shipped)
+      - description: Order status
+        enum:
+        - pending_shipment
+        - pending_payment
+        - shipped
+        - cancelled
         in: query
         name: status
         type: string
+      - default: false
+        description: List only deleted orders
+        in: query
+        name: deleted
+        type: boolean
       - description: Page size (1-50; default 50)
         in: query
         name: limit
@@ -7034,6 +7047,74 @@ paths:
       security:
       - BearerAuth: []
       summary: List redemption orders (admin)
+      tags:
+      - points-admin
+  /api/admin/points/redemptions/{id}:
+    delete:
+      description: Moves a shipped or cancelled order to the admin deleted list. Repeated
+        requests are safe. Order history, payment, points and inventory are preserved.
+      parameters:
+      - description: Order id
+        in: path
+        name: id
+        required: true
+        type: string
+      responses:
+        "204":
+          description: No Content
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.errorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.errorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/api.errorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.errorResponse'
+      security:
+      - BearerAuth: []
+      summary: Soft-delete a redemption order (admin)
+      tags:
+      - points-admin
+  /api/admin/points/redemptions/{id}/restore:
+    post:
+      description: Moves a shipped or cancelled order from the admin deleted list
+        to the regular list. Repeated requests are safe.
+      parameters:
+      - description: Order id
+        in: path
+        name: id
+        required: true
+        type: string
+      responses:
+        "204":
+          description: No Content
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.errorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.errorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/api.errorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.errorResponse'
+      security:
+      - BearerAuth: []
+      summary: Restore a redemption order (admin)
       tags:
       - points-admin
   /api/admin/points/redemptions/{id}/ship:

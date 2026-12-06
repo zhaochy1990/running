@@ -216,7 +216,8 @@ type PointRedemption struct {
 	TrackingNo     *string    `gorm:"column:tracking_no;type:varchar(64)"`
 	ShippedAt      *time.Time `gorm:"column:shipped_at;type:datetime(6)"`
 
-	CreatedAt time.Time `gorm:"column:created_at;type:datetime(6);autoCreateTime:false;index:idx_point_redemptions_status,priority:2"`
+	CreatedAt      time.Time  `gorm:"column:created_at;type:datetime(6);autoCreateTime:false;index:idx_point_redemptions_status,priority:2"`
+	AdminDeletedAt *time.Time `gorm:"column:admin_deleted_at;type:datetime(6)"`
 }
 
 func (PointRedemption) TableName() string { return "point_redemptions" }

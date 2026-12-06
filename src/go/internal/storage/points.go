@@ -63,6 +63,8 @@ var ErrPointProductNotFound = errors.New("storage: point product not found")
 // ErrPointRedemptionNotFound marks a ship on a missing order id.
 var ErrPointRedemptionNotFound = errors.New("storage: point redemption not found")
 
+var ErrPointRedemptionDeletionNotAllowed = errors.New("storage: only shipped or cancelled redemptions can be deleted or restored")
+
 // ErrPointProductSkuNotFound marks an admin SKU mutation on a missing id (or
 // one that lives under a different product).
 var ErrPointProductSkuNotFound = errors.New("storage: point product sku not found")
@@ -773,13 +775,16 @@ type AdminRedemptionPage struct {
 	NextCursor string
 }
 
-// adminRedemptionCursor is the composite keyset anchor: created_at has
-// second-and-finer ties (datetime(6) still shares instants under burst), so
-// id breaks them and the pair is stable across pages.
 type adminRedemptionCursor struct {
 	CreatedAt time.Time `json:"created_at"`
 	ID        string    `json:"id"`
+	Status    *string   `json:"status,omitempty"`
 }
+
+const redemptionStatusOrder = ", '" + RedemptionStatusCancelled + "', '" + RedemptionStatusShipped +
+	"', '" + RedemptionStatusPendingPayment + "', '" + RedemptionStatusPendingShipment + "'"
+
+const redemptionStatusPriority = "FIELD(status" + redemptionStatusOrder + ")"
 
 func encodeAdminRedemptionCursor(c adminRedemptionCursor) (string, error) {
 	body, err := json.Marshal(c)
@@ -801,10 +806,7 @@ func decodeAdminRedemptionCursor(raw string) (adminRedemptionCursor, error) {
 	return c, nil
 }
 
-// AdminListRedemptions returns orders newest-first (created_at DESC, id DESC —
-// the (status, created_at) index serves the filtered shape), status-filtered
-// when status is non-empty.
-func (s *Store) AdminListRedemptions(ctx context.Context, status, cursor string, limit int) (*AdminRedemptionPage, error) {
+func (s *Store) AdminListRedemptions(ctx context.Context, status, cursor string, limit int, deleted bool) (*AdminRedemptionPage, error) {
 	if status != "" && !IsRedemptionStatus(status) {
 		return nil, &PointValidationError{Message: "status must be pending_payment, pending_shipment, shipped or cancelled"}
 	}
@@ -815,28 +817,44 @@ func (s *Store) AdminListRedemptions(ctx context.Context, status, cursor string,
 		return nil, &PointValidationError{Message: fmt.Sprintf("limit must be between 1 and %d", MaxPointLimit)}
 	}
 	query := s.db.WithContext(ctx).Model(&PointRedemption{})
+	if deleted {
+		query = query.Where("admin_deleted_at IS NOT NULL")
+	} else {
+		query = query.Where("admin_deleted_at IS NULL")
+	}
 	if status != "" {
 		query = query.Where("status = ?", status)
 	}
+	groupByStatus := status == ""
 	if cursor != "" {
 		c, err := decodeAdminRedemptionCursor(cursor)
 		if err != nil {
 			return nil, err
 		}
-		// Outer parens keep the OR from leaking past the status filter's AND.
-		query = query.Where(
-			"(created_at < ? OR (created_at = ? AND id < ?))", c.CreatedAt, c.CreatedAt, c.ID,
-		)
+		groupByStatus = groupByStatus && c.Status != nil
+		if groupByStatus {
+			query = query.Where("("+redemptionStatusPriority+", created_at, id) < (FIELD(?"+redemptionStatusOrder+"), ?, ?)",
+				*c.Status, c.CreatedAt, c.ID)
+		} else {
+			query = query.Where("(created_at < ? OR (created_at = ? AND id < ?))", c.CreatedAt, c.CreatedAt, c.ID)
+		}
+	}
+	orderBy := "created_at DESC, id DESC"
+	if groupByStatus {
+		orderBy = redemptionStatusPriority + " DESC, " + orderBy
 	}
 	var rows []*PointRedemption
-	if err := query.
-		Order("created_at DESC, id DESC").Limit(limit + 1).Find(&rows).Error; err != nil {
+	if err := query.Order(orderBy).Limit(limit + 1).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	page := &AdminRedemptionPage{Items: rows}
 	if len(rows) > limit {
 		last := rows[limit-1]
-		encoded, err := encodeAdminRedemptionCursor(adminRedemptionCursor{CreatedAt: last.CreatedAt, ID: last.ID})
+		anchor := adminRedemptionCursor{CreatedAt: last.CreatedAt, ID: last.ID}
+		if groupByStatus {
+			anchor.Status = &last.Status
+		}
+		encoded, err := encodeAdminRedemptionCursor(anchor)
 		if err != nil {
 			return nil, err
 		}
@@ -844,6 +862,30 @@ func (s *Store) AdminListRedemptions(ctx context.Context, status, cursor string,
 		page.NextCursor = encoded
 	}
 	return page, nil
+}
+
+func (s *Store) AdminSetRedemptionDeleted(ctx context.Context, id string, deletedAt *time.Time) error {
+	if _, err := uuid.Parse(id); err != nil {
+		return ErrPointRedemptionNotFound
+	}
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var row PointRedemption
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "status", "admin_deleted_at").
+			Where("id = ?", id).Take(&row).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrPointRedemptionNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if row.Status != RedemptionStatusShipped && row.Status != RedemptionStatusCancelled {
+			return ErrPointRedemptionDeletionNotAllowed
+		}
+		if (row.AdminDeletedAt == nil) == (deletedAt == nil) {
+			return nil
+		}
+		return tx.Model(&row).Update("admin_deleted_at", deletedAt).Error
+	})
 }
 
 // AdminShipRedemption runs the terminal pending_shipment → shipped transition.

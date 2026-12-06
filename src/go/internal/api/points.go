@@ -51,7 +51,8 @@ type PointsStore interface {
 	AdminCreateProductSku(ctx context.Context, productID uint64, row *storage.PointProductSku) error
 	AdminPatchProductSku(ctx context.Context, productID, skuID uint64, patch storage.SkuPatch) (*storage.PointProductSku, error)
 	AdminDeleteProductSku(ctx context.Context, productID, skuID uint64) error
-	AdminListRedemptions(ctx context.Context, status, cursor string, limit int) (*storage.AdminRedemptionPage, error)
+	AdminListRedemptions(ctx context.Context, status, cursor string, limit int, deleted bool) (*storage.AdminRedemptionPage, error)
+	AdminSetRedemptionDeleted(ctx context.Context, id string, deletedAt *time.Time) error
 	AdminShipRedemption(ctx context.Context, id, courierCompany, trackingNo string, now time.Time) (*storage.PointRedemption, error)
 	AdminListPointBalances(ctx context.Context, sort, cursor string, limit int, userID string, phoneIDs []string) (*storage.AdminPointBalancePage, error)
 	AdminAdjustPointBalance(ctx context.Context, userID string, amount int, reason string, now time.Time) (*storage.PointAdjustmentResult, error)
@@ -108,6 +109,8 @@ func (p *pointsRoutes) registerAdmin(rg *gin.RouterGroup) {
 	rg.DELETE("/api/admin/points/products/:id/skus/:sku_id", p.adminDeleteProductSku)
 	rg.GET("/api/admin/points/redemptions", p.adminListRedemptions)
 	rg.PATCH("/api/admin/points/redemptions/:id/ship", p.adminShipRedemption)
+	rg.DELETE("/api/admin/points/redemptions/:id", p.adminDeleteRedemption)
+	rg.POST("/api/admin/points/redemptions/:id/restore", p.adminRestoreRedemption)
 	// User balances surface (devops#914), handlers in points_admin.go.
 	rg.GET("/api/admin/points/balances", p.adminListBalances)
 	rg.POST("/api/admin/points/balances/:user_id/adjustments", p.adminAdjustBalance)
@@ -243,6 +246,7 @@ type adminRedemptionResponse struct {
 type adminRedemptionsResponse struct {
 	Redemptions []adminRedemptionResponse `json:"redemptions"`
 	NextCursor  *string                   `json:"next_cursor"`
+	Deleted     bool                      `json:"deleted,omitempty"`
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -534,6 +538,8 @@ func writeRedemptionError(c *gin.Context, log *zap.Logger, err error) {
 		c.JSON(http.StatusNotFound, errorResponse{Error: "sku_not_found"})
 	case errors.Is(err, storage.ErrPointRedemptionNotFound):
 		c.JSON(http.StatusNotFound, errorResponse{Error: "redemption_not_found"})
+	case errors.Is(err, storage.ErrPointRedemptionDeletionNotAllowed):
+		c.JSON(http.StatusConflict, errorResponse{Error: "redemption_deletion_not_allowed"})
 	case errors.As(err, &cursorErr):
 		c.JSON(http.StatusUnprocessableEntity, errorResponse{Error: "invalid cursor"})
 	case errors.As(err, &validationErr):
@@ -922,23 +928,21 @@ func (p *pointsRoutes) upload(c *gin.Context) {
 // Admin handlers: orders
 // ─────────────────────────────────────────────────────────────────────────────
 
-// adminListRedemptions serves GET /api/admin/points/redemptions?status=&limit&cursor
-// — the fulfillment queue, newest first, optionally filtered to one state.
-//
-//	@Summary		List redemption orders (admin)
-//	@Description	Returns redemption orders newest-first with an opaque next_cursor, optionally filtered by status (pending_shipment|shipped).
-//	@Tags			points-admin
-//	@Produce		json
-//	@Param			status	query	string	false	"Status filter (pending_shipment|shipped)"
-//	@Param			limit	query	int		false	"Page size (1-50; default 50)"
-//	@Param			cursor	query	string	false	"Opaque page cursor"
-//	@Success		200		{object}	adminRedemptionsResponse
-//	@Failure		400		{object}	errorResponse
-//	@Failure		403		{object}	errorResponse
-//	@Failure		422		{object}	errorResponse
-//	@Failure		500		{object}	errorResponse
-//	@Security		BearerAuth
-//	@Router			/api/admin/points/redemptions [get]
+// @Summary		List redemption orders (admin)
+// @Description	Orders are grouped by pending_shipment, pending_payment, shipped, cancelled, newest first within each status. Deleted orders are excluded unless deleted=true. Use the same filters with the returned next_cursor.
+// @Tags			points-admin
+// @Produce		json
+// @Param			status	query	string	false	"Order status" Enums(pending_shipment, pending_payment, shipped, cancelled)
+// @Param			deleted	query	boolean	false	"List only deleted orders" default(false)
+// @Param			limit	query	int		false	"Page size (1-50; default 50)"
+// @Param			cursor	query	string	false	"Opaque page cursor"
+// @Success		200		{object}	adminRedemptionsResponse
+// @Failure		400		{object}	errorResponse
+// @Failure		403		{object}	errorResponse
+// @Failure		422		{object}	errorResponse
+// @Failure		500		{object}	errorResponse
+// @Security		BearerAuth
+// @Router			/api/admin/points/redemptions [get]
 func (p *pointsRoutes) adminListRedemptions(c *gin.Context) {
 	if !requireAdmin(c) {
 		return
@@ -948,11 +952,16 @@ func (p *pointsRoutes) adminListRedemptions(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, errorResponse{Error: "invalid_status"})
 		return
 	}
+	deleted := c.DefaultQuery("deleted", "false")
+	if deleted != "false" && deleted != "true" {
+		c.JSON(http.StatusBadRequest, errorResponse{Error: "invalid_deleted_filter"})
+		return
+	}
 	limit, ok := parseLimitQuery(c)
 	if !ok {
 		return
 	}
-	page, err := p.store.AdminListRedemptions(c.Request.Context(), status, c.Query("cursor"), limit)
+	page, err := p.store.AdminListRedemptions(c.Request.Context(), status, c.Query("cursor"), limit, deleted == "true")
 	if err != nil {
 		writeRedemptionError(c, p.log, err)
 		return
@@ -965,7 +974,49 @@ func (p *pointsRoutes) adminListRedemptions(c *gin.Context) {
 	if page.NextCursor != "" {
 		next = &page.NextCursor
 	}
-	c.JSON(http.StatusOK, adminRedemptionsResponse{Redemptions: items, NextCursor: next})
+	c.JSON(http.StatusOK, adminRedemptionsResponse{Redemptions: items, NextCursor: next, Deleted: deleted == "true"})
+}
+
+// @Summary		Soft-delete a redemption order (admin)
+// @Description	Moves a shipped or cancelled order to the admin deleted list. Repeated requests are safe. Order history, payment, points and inventory are preserved.
+// @Tags			points-admin
+// @Param			id	path	string	true	"Order id"
+// @Success		204
+// @Failure		403	{object}	errorResponse
+// @Failure		404	{object}	errorResponse
+// @Failure		409	{object}	errorResponse
+// @Failure		500	{object}	errorResponse
+// @Security		BearerAuth
+// @Router			/api/admin/points/redemptions/{id} [delete]
+func (p *pointsRoutes) adminDeleteRedemption(c *gin.Context) {
+	now := time.Now().UTC()
+	p.setRedemptionDeleted(c, &now)
+}
+
+// @Summary		Restore a redemption order (admin)
+// @Description	Moves a shipped or cancelled order from the admin deleted list to the regular list. Repeated requests are safe.
+// @Tags			points-admin
+// @Param			id	path	string	true	"Order id"
+// @Success		204
+// @Failure		403	{object}	errorResponse
+// @Failure		404	{object}	errorResponse
+// @Failure		409	{object}	errorResponse
+// @Failure		500	{object}	errorResponse
+// @Security		BearerAuth
+// @Router			/api/admin/points/redemptions/{id}/restore [post]
+func (p *pointsRoutes) adminRestoreRedemption(c *gin.Context) {
+	p.setRedemptionDeleted(c, nil)
+}
+
+func (p *pointsRoutes) setRedemptionDeleted(c *gin.Context, deletedAt *time.Time) {
+	if !requireAdmin(c) {
+		return
+	}
+	if err := p.store.AdminSetRedemptionDeleted(c.Request.Context(), c.Param("id"), deletedAt); err != nil {
+		writeRedemptionError(c, p.log, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
 }
 
 // adminShipRequest is the PATCH ship body: courier company + tracking number
