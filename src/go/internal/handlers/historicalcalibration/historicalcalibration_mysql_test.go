@@ -57,7 +57,7 @@ func openStore(t *testing.T) (*storage.Store, *countingBlobStore) {
 		t.Fatalf("open: %v", err)
 	}
 	ctx := context.Background()
-	for _, migrate := range []func(context.Context) error{st.AutoMigrate, st.AutoMigrateWatch, st.AutoMigrateHistoricalRecompute} {
+	for _, migrate := range []func(context.Context) error{st.AutoMigrate, st.AutoMigrateWatch, st.AutoMigrateHistoricalRecompute, st.AutoMigrateHistoricalMetrics} {
 		if err := migrate(ctx); err != nil {
 			t.Fatalf("automigrate: %v", err)
 		}

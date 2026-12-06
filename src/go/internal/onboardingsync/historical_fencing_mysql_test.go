@@ -202,30 +202,13 @@ func TestOnboardingPipelineMySQL_HistoricalReservationWaitsForConcurrentManualRu
 			current.InputJSON = string(payload)
 
 			manualID, manualJobID := uuid.NewString(), uuid.NewString()
-			reserve := func(ctx context.Context, step, runID, jobID, actor, fingerprint string) error {
-				day := sess.AnchorDay
-				if step == calibrationStep {
-					_, err := h.store.ClaimOrCreateHistoricalRecomputeRun(ctx, storage.HistoricalRecomputeClaimSpec{
-						RunID: runID, UserID: sess.UserID, Provider: sess.Provider, JobID: jobID,
-						CreatedBy: actor, BindingRevision: sess.BindingRevision, AnalysisAsOfDay: day, TargetFromDay: day, TargetToDay: day,
-						InputFingerprint: fingerprint,
-					})
-					return err
-				}
-				_, err := h.store.ClaimOrCreateHistoricalMetricsRun(ctx, storage.HistoricalMetricsClaimSpec{
-					RunID: runID, UserID: sess.UserID, Provider: sess.Provider, JobID: jobID,
-					CreatedBy: actor, BindingRevision: sess.BindingRevision, AnalysisAsOfDay: day, TargetFromDay: day, TargetToDay: day,
-					InputFingerprint: fingerprint,
-				})
-				return err
-			}
 			entered := false
 			handler := ManagedHistoricalHandler(h.store, func(claimCtx context.Context, _ *job.Job, _ job.Heartbeat) (string, error) {
 				entered = true
-				if err := reserve(ctx, tc.manualStep, manualID, manualJobID, sess.UserID, "manual-input"); err != nil {
+				if err := reserveHistoricalFixture(ctx, h.store, sess, tc.manualStep, manualID, manualJobID, sess.UserID, "manual-input"); err != nil {
 					return "", fmt.Errorf("manual claim: %w", err)
 				}
-				return "", reserve(claimCtx, tc.step, autoID, current.ID, storage.OnboardingHistoricalActor, "auto-claim-different-input")
+				return "", reserveHistoricalFixture(claimCtx, h.store, sess, tc.step, autoID, current.ID, storage.OnboardingHistoricalActor, "auto-claim-different-input")
 			}, true, HistoricalInputsValidator{})
 			got, err := handler(ctx, current, nil)
 			if err != nil || !entered || got != `{"status":"waiting_recompute"}` {
@@ -249,4 +232,67 @@ func TestOnboardingPipelineMySQL_HistoricalReservationWaitsForConcurrentManualRu
 			}
 		})
 	}
+}
+
+func TestOnboardingPipelineMySQL_ManualHistoricalReservationWaitsForManagedOpposite(t *testing.T) {
+	h := newOnboardingPipelineHarness(t)
+	for _, tc := range []struct{ step, jobType, manualStep string }{
+		{calibrationStep, catalog.JobTypeHistoricalCalibrationRecompute, metricsStep},
+		{metricsStep, catalog.JobTypeHistoricalMetricsRecompute, calibrationStep},
+	} {
+		t.Run(tc.step, func(t *testing.T) {
+			ctx := t.Context()
+			sess := h.claim(t)
+			autoID, previous, managedCtx := reclaimedHistoricalClaim(t, h, sess, tc.step, tc.jobType)
+			if err := reserveHistoricalFixture(managedCtx, h.store, sess, tc.step, autoID, previous.ID, storage.OnboardingHistoricalActor, "auto-input"); err != nil {
+				t.Fatal(err)
+			}
+			manualID, manualJobID := uuid.NewString(), uuid.NewString()
+			if err := reserveHistoricalFixture(ctx, h.store, sess, tc.manualStep, manualID, manualJobID, sess.UserID, "manual-input"); !errors.Is(err, storage.ErrManagedHistoricalRunBusy) {
+				t.Fatalf("manual claim returned %v, want managed conflict", err)
+			}
+			runs, err := h.store.ReadOnboardingHistoricalRuns(ctx, sess)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.step == calibrationStep {
+				if runs.ActiveCalibration == nil || runs.ActiveCalibration.RunID != autoID || runs.ActiveMetrics != nil {
+					t.Fatalf("unexpected historical runs: %+v", runs)
+				}
+				err = h.store.SupersedeHistoricalRecomputeRun(managedCtx, autoID, "fixture_finished")
+			} else {
+				if runs.ActiveMetrics == nil || runs.ActiveMetrics.RunID != autoID || runs.ActiveCalibration != nil {
+					t.Fatalf("unexpected historical runs: %+v", runs)
+				}
+				err = h.store.SupersedeHistoricalMetricsRun(managedCtx, autoID, "fixture_finished")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := reserveHistoricalFixture(ctx, h.store, sess, tc.manualStep, manualID, manualJobID, sess.UserID, "manual-input"); err != nil {
+				t.Fatalf("manual claim after managed run finished: %v", err)
+			}
+			if err := reserveHistoricalFixture(ctx, h.store, sess, tc.step, uuid.NewString(), uuid.NewString(), sess.UserID, "other-manual-input"); err != nil {
+				t.Fatalf("manual claim with opposite manual owner: %v", err)
+			}
+		})
+	}
+}
+
+func reserveHistoricalFixture(ctx context.Context, store *storage.Store, sess *storage.OnboardingSyncSession, step, runID, jobID, actor, fingerprint string) error {
+	day := sess.AnchorDay
+	if step == calibrationStep {
+		_, err := store.ClaimOrCreateHistoricalRecomputeRun(ctx, storage.HistoricalRecomputeClaimSpec{
+			RunID: runID, UserID: sess.UserID, Provider: sess.Provider, JobID: jobID,
+			CreatedBy: actor, BindingRevision: sess.BindingRevision, AnalysisAsOfDay: day, TargetFromDay: day, TargetToDay: day,
+			InputFingerprint: fingerprint,
+		})
+		return err
+	}
+	_, err := store.ClaimOrCreateHistoricalMetricsRun(ctx, storage.HistoricalMetricsClaimSpec{
+		RunID: runID, UserID: sess.UserID, Provider: sess.Provider, JobID: jobID,
+		CreatedBy: actor, BindingRevision: sess.BindingRevision, AnalysisAsOfDay: day, TargetFromDay: day, TargetToDay: day,
+		InputFingerprint: fingerprint,
+	})
+	return err
 }

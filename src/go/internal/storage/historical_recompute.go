@@ -341,14 +341,21 @@ func managedHistoricalClaimConflicts(ctx context.Context, revision int64, owner 
 }
 
 func guardHistoricalReservation(ctx context.Context, tx *gorm.DB, userID string, revision int64, opposite any) error {
+	query := tx.Model(opposite).Where("user_id = ? AND binding_revision = ? AND state IN ?", userID, revision,
+		[]string{HistoricalRecomputeStatePending, HistoricalRecomputeStateRunning})
 	if _, managed := ctx.Value(managedOnboardingWriteKey{}).(managedOnboardingWrite); !managed {
 		var binding WatchBindingState
-		return tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("user_id").Where("user_id = ?", userID).Find(&binding).Error
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("user_id").Where("user_id = ?", userID).Find(&binding).Error; err != nil {
+			return err
+		}
+		if binding.UserID == "" {
+			return nil
+		}
+		managedJobs := tx.Model(&jobModel{}).Select("id").Where("user_id = ? AND managed = ?", userID, true)
+		query = query.Where("last_job_id IN (?)", managedJobs)
 	}
 	var active bool
-	err := tx.Model(opposite).Select("1").Where("user_id = ? AND binding_revision = ? AND state IN ?", userID, revision,
-		[]string{HistoricalRecomputeStatePending, HistoricalRecomputeStateRunning}).Limit(1).Scan(&active).Error
-	if err != nil {
+	if err := query.Select("1").Limit(1).Scan(&active).Error; err != nil {
 		return err
 	}
 	if active {
