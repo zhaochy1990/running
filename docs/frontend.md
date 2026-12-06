@@ -49,6 +49,8 @@ React + Vite + TypeScript SPA 在 `frontend/`。Light theme，monospace-heavy。
 
 ## Key endpoints
 
+- `GET /api/admin/points/redemptions`（Go / MySQL）默认返回后台可见的兑换订单，按待发货、待支付、已发货、已取消排列。同一状态按下单时间倒序，时间相同时按订单 ID 倒序。传 `deleted=true` 只查已删除订单，传 `status` 可筛选单一状态。用相同的筛选条件将返回的 `next_cursor` 传入下一页的 `cursor`。
+- `DELETE /api/admin/points/redemptions/{id}` 将已发货或已取消订单移到后台「已删除」，`POST /api/admin/points/redemptions/{id}/restore` 将其恢复到常规列表。两个操作都要求管理员身份，成功或重复提交返回 `204`。待发货和待支付订单返回 `409 redemption_deletion_not_allowed`，订单不存在返回 `404 redemption_not_found`。订单状态、客户兑换记录、积分、库存、支付和运单数据均保留。
 - `GET /api/users` —— list user profiles (`routes/users.py`)
 - `GET /api/{user}/activities` —— 分页活动列表 + 过滤 (`routes/activities.py`)
 - `GET /api/{user}/activities/{id}` —— 活动详情（`segments` 为设备圈、训练组或动作组，`kilometer_splits` 为整场逐公里数据，另含 zones 和可选 timeseries）

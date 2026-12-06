@@ -3,12 +3,90 @@ package storage
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 )
+
+func TestPointRedemption_AdminOrderAndDeletion(t *testing.T) {
+	st := openTestStore(t)
+	migrateRedemptionTables(t, st)
+	ctx := t.Context()
+	userID := redemptionUser(t)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	statuses := []string{
+		RedemptionStatusPendingShipment, RedemptionStatusPendingShipment, RedemptionStatusPendingShipment,
+		RedemptionStatusPendingPayment, RedemptionStatusShipped, RedemptionStatusCancelled,
+	}
+	times := []time.Time{now.Add(time.Hour), now.Add(time.Hour), now, now.Add(2 * time.Hour), now.Add(3 * time.Hour), now.Add(4 * time.Hour)}
+	ids := make([]string, len(statuses))
+	for i, status := range statuses {
+		ids[i] = uuid.NewString()
+		row := PointRedemption{ID: ids[i], UserID: userID, ProductID: 1, ProductName: "test product",
+			IdempotencyKey: ids[i], Status: status, CreatedAt: times[i]}
+		if err := st.db.Create(&row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer st.db.Where("user_id = ?", userID).Delete(&PointRedemption{})
+	if ids[0] < ids[1] {
+		ids[0], ids[1] = ids[1], ids[0]
+	}
+	assertList := func(status string, deleted bool, want []string) {
+		t.Helper()
+		var got []string
+		for cursor := ""; ; {
+			page, err := st.AdminListRedemptions(ctx, status, cursor, 1, deleted)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, row := range page.Items {
+				if row.UserID == userID {
+					got = append(got, row.ID)
+				}
+			}
+			if page.NextCursor == "" {
+				break
+			}
+			if page.NextCursor == cursor {
+				t.Fatal("cursor did not advance")
+			}
+			cursor = page.NextCursor
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("status=%q deleted=%t: got %v, want %v", status, deleted, got, want)
+		}
+	}
+	assertList("", false, ids)
+	assertList(RedemptionStatusPendingShipment, false, ids[:3])
+	for _, id := range ids[:4] {
+		if err := st.AdminSetRedemptionDeleted(ctx, id, &now); !errors.Is(err, ErrPointRedemptionDeletionNotAllowed) {
+			t.Fatalf("delete open order: %v", err)
+		}
+	}
+	for _, id := range ids[4:] {
+		for range 2 {
+			if err := st.AdminSetRedemptionDeleted(ctx, id, &now); err != nil {
+				t.Fatalf("delete terminal order: %v", err)
+			}
+		}
+	}
+	assertList("", false, ids[:4])
+	assertList("", true, ids[4:])
+	assertList(RedemptionStatusCancelled, true, ids[5:])
+	for _, id := range ids[4:] {
+		for range 2 {
+			if err := st.AdminSetRedemptionDeleted(ctx, id, nil); err != nil {
+				t.Fatalf("restore terminal order: %v", err)
+			}
+		}
+	}
+	assertList("", false, ids)
+	assertList("", true, nil)
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Fixtures

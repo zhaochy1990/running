@@ -104,12 +104,16 @@ func (f *fakePointsStore) AdminPatchProduct(_ context.Context, id uint64, patch 
 	return f.patchResult, nil
 }
 
-func (f *fakePointsStore) AdminListRedemptions(_ context.Context, status, cursor string, limit int) (*storage.AdminRedemptionPage, error) {
+func (f *fakePointsStore) AdminListRedemptions(_ context.Context, status, cursor string, limit int, _ bool) (*storage.AdminRedemptionPage, error) {
 	f.adminStatus, f.cursor, f.limit = status, cursor, limit
 	if f.adminPageErr != nil {
 		return nil, f.adminPageErr
 	}
 	return f.adminPage, nil
+}
+
+func (f *fakePointsStore) AdminSetRedemptionDeleted(context.Context, string, *time.Time) error {
+	return nil
 }
 
 func (f *fakePointsStore) AdminShipRedemption(_ context.Context, id, courierCompany, trackingNo string, _ time.Time) (*storage.PointRedemption, error) {

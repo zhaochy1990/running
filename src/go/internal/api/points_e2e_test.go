@@ -51,6 +51,9 @@ func newPointsE2EServer(t *testing.T) (*pointsE2EServer, *storage.Store) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	ctx := t.Context()
+	if err := store.AutoMigrateCheckIn(ctx); err != nil {
+		t.Fatalf("automigrate check-ins: %v", err)
+	}
 	if err := store.AutoMigratePoints(ctx); err != nil {
 		t.Fatalf("automigrate points: %v", err)
 	}
@@ -265,6 +268,11 @@ func TestE2E_PointsShop_RedeemShipAndReplay(t *testing.T) {
 	if len(rows) != 2 {
 		t.Fatalf("my orders = %v, want 2", rows)
 	}
+	adminOrderPath := "/api/admin/points/redemptions/" + orderID
+	code, blocked := e.send(t, http.MethodDelete, adminOrderPath, admin, nil)
+	if code != http.StatusConflict || blocked["error"] != "redemption_deletion_not_allowed" {
+		t.Fatalf("delete pending order = %d %v, want 409", code, blocked)
+	}
 
 	// Ship the first order; the response is the admin projection carrying the
 	// terminal state.
@@ -282,14 +290,40 @@ func TestE2E_PointsShop_RedeemShipAndReplay(t *testing.T) {
 		t.Fatalf("re-ship: %d %v, want stored E2E-SF-1/shipped", code, again)
 	}
 
-	// The user's list now shows shipped + tracking.
+	code, _ = e.send(t, http.MethodDelete, adminOrderPath, user, nil)
+	if code != http.StatusForbidden {
+		t.Fatalf("delete as user = %d, want 403", code)
+	}
+	code, _ = e.send(t, http.MethodDelete, adminOrderPath, admin, nil)
+	if code != http.StatusNoContent {
+		t.Fatalf("delete shipped order = %d, want 204", code)
+	}
+	code, deleted := e.send(t, http.MethodGet, "/api/admin/points/redemptions?deleted=true", admin, nil)
+	deletedRows, _ := deleted["redemptions"].([]any)
+	if code != http.StatusOK || len(deletedRows) == 0 || deletedRows[0].(map[string]any)["id"] != orderID {
+		t.Fatalf("deleted orders = %d %v, want %s first", code, deleted, orderID)
+	}
+
 	code, mine2 := e.send(t, http.MethodGet, "/api/users/me/points/redemptions", user, nil)
 	rows2, _ := mine2["redemptions"].([]any)
+	if code != http.StatusOK || len(rows2) != 2 {
+		t.Fatalf("user orders after admin delete = %d %v, want both orders", code, mine2)
+	}
 	for _, r := range rows2 {
 		row, _ := r.(map[string]any)
 		if row["id"] == orderID && (row["status"] != "shipped" || row["tracking_no"] != "E2E-SF-1" || row["courier_company"] != "顺丰速运" || row["shipped_at"] == nil) {
 			t.Fatalf("order row after ship = %v", row)
 		}
+	}
+	code, replayDeleted := e.send(t, http.MethodPost, "/api/users/me/points/redemptions", user, map[string]any{
+		"product_id": productID, "address_id": addressID, "idempotency_key": "e2e-k1",
+	})
+	if code != http.StatusOK || replayDeleted["replayed"] != true || replayDeleted["balance"] != float64(1) {
+		t.Fatalf("replay after admin delete = %d %v, want replay and balance 1", code, replayDeleted)
+	}
+	code, _ = e.send(t, http.MethodPost, adminOrderPath+"/restore", admin, nil)
+	if code != http.StatusNoContent {
+		t.Fatalf("restore shipped order = %d, want 204", code)
 	}
 
 	// Deleting the address never touches the shipped order's snapshot.
