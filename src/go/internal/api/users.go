@@ -480,10 +480,10 @@ func (u *userRoutes) patchProfile(c *gin.Context) {
 }
 
 // watchLogin authenticates a watch provider (COROS/Garmin), persists creds, and
-// marks watch_ready. A new binding can also reserve the managed initial sync.
+// marks watch_ready.
 //
 //	@Summary		Connect a watch provider (COROS/Garmin)
-//	@Description	Authenticates the watch account, persists credentials, and marks watch_ready. With first sync enabled, a new binding also reserves the initial pipeline. Region applies to Garmin.
+//	@Description	Authenticates the watch account, persists credentials, and marks watch_ready. Provider is selected in the body; region applies to Garmin.
 //	@Tags			users
 //	@Accept			json
 //	@Produce		json

@@ -29,7 +29,7 @@ export interface SyncPipelineStepRow {
   name: string;
   status: string;
   outcome?: string | undefined;
-  reason?: string | undefined;
+  retry_generation?: number | undefined;
   error_code?: string | undefined;
   error_message?: string | undefined;
 }
@@ -211,6 +211,8 @@ export function deriveSyncCoverage(
     stages.push(stage);
   }
   const auxiliary = ["race_detection", "route_shapes"].map((name) => stepByStage.get(name));
+  const settled = pipeline.state === "completed" || pipeline.state === "completed_with_gaps";
+  const retryingAuxiliary = auxiliary.some((step) => (step?.status === "queued" || step?.status === "running") && (step.retry_generation ?? 0) > 0);
   if (auxiliary.some((step) => step?.status === "failed")) readiness.auxiliary = "failed";
   else if (auxiliary.some((step) => step?.status === "running")) readiness.auxiliary = "running";
   else if (auxiliary.every((step) => step?.status === "done")) {
@@ -220,8 +222,8 @@ export function deriveSyncCoverage(
   for (const name of ["historical_calibration", "historical_metrics"]) {
     const step = stepByStage.get(name);
     if (step?.outcome === "skipped") {
-      readiness.historicalAnalysis = "pending";
-      historicalAnalysisReason = step.reason;
+      readiness.historicalAnalysis = "not_started";
+      historicalAnalysisReason = undefined;
     } else if (step?.status === "failed") {
       readiness.historicalAnalysis = "failed";
       historicalAnalysisReason = step.error_code;
@@ -259,7 +261,7 @@ export function deriveSyncCoverage(
   }
   return {
     sessionId: pipeline.initial_run_id,
-    state: pipeline.state,
+    state: settled && retryingAuxiliary ? "running" : pipeline.state,
     provider: pipeline.provider,
     bindingRevision: Number(pipeline.binding_revision),
     anchorDay: pipeline.anchor_day,
@@ -400,7 +402,11 @@ export function explainSyncCoverage(coverage: SyncCoverage, today: string): Sync
     notes.push("历史活动同步已完成，部分区间没有可用记录。长期结论以已获得的证据为限。");
   }
   if (historicalAnalysisStatus === "pending_explicit_recompute") {
-    notes.push("历史指标（多年负荷链、历史 PB、历史能力）仍待历史补齐及重算：长期结论以已获得的证据为限。");
+    notes.push(
+      historical === "ready" || historical === "ready_with_gaps"
+        ? "历史分析尚未运行，长期结论以已获得的证据为限。"
+        : "历史指标（多年负荷链、历史 PB、历史能力）仍待历史补齐及重算：长期结论以已获得的证据为限。",
+    );
   }
   if (historicalAnalysisStatus === "pending") {
     const reason = coverage.historicalAnalysisReason;

@@ -97,6 +97,32 @@ test("a failed pipeline step determines readiness and preserves observed coverag
   assert.equal(analysis.readiness.recentAnalysis, "failed");
 });
 
+test("intentionally skipped historical recompute has no failure reason", () => {
+  const cov = deriveSyncCoverage(
+    snapshot({ state: "completed" }),
+    [coverageRow({ stage: "historical_raw" })],
+    [
+      { name: "historical_calibration", status: "done", outcome: "skipped" },
+      { name: "historical_metrics", status: "done", outcome: "skipped" },
+    ],
+    null,
+  );
+  assert.equal(cov.readiness.historicalAnalysis, "not_started");
+  assert.equal(cov.historicalAnalysisReason, undefined);
+  const explanation = explainSyncCoverage(cov, TODAY);
+  assert.ok(explanation.notes.some((note) => note.includes("历史分析尚未运行")));
+});
+
+test("a settled pipeline reports running only while an optional step retry is active", () => {
+  const settled = snapshot({ state: "completed_with_gaps", backfill_running: false });
+  for (const status of ["queued", "running", "done", "failed"]) {
+    const view = deriveSyncCoverage(settled, [], [{ name: "route_shapes", status, retry_generation: 1 }], null);
+    assert.equal(view.state, status === "queued" || status === "running" ? "running" : settled.state);
+  }
+  const withoutRetry = deriveSyncCoverage(settled, [], [{ name: "route_shapes", status: "queued" }], null);
+  assert.equal(withoutRetry.state, settled.state);
+});
+
 test("analysis refresh in flight keeps the published level and flags refreshing", () => {
   const analysis = {
     as_of_day: "2026-11-16",

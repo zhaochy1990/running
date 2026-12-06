@@ -56,7 +56,7 @@ const onboardingPipelineSteps = z.array(
     name: z.string(),
     status: z.string(),
     outcome: z.string().optional(),
-    reason: z.string().optional(),
+    retry_generation: z.number().int().optional(),
     error_code: z.string().optional(),
     error_message: z.string().optional(),
   }),

@@ -188,3 +188,38 @@ test("getSyncCoverage uses backfill steps to report auxiliary work and historica
   assert.equal(view?.readiness.historicalAnalysis, "running");
   assert.equal(calls.length, 3);
 });
+
+test("getSyncCoverage reads the optional retry generation and omits intentional skip reasons", async () => {
+  const calls: Array<{ sql: string; values: unknown[] }> = [];
+  const provider = new MySqlDataProvider(
+    fakePool(
+      {
+        pipeline_runs: [
+          {
+            initial_run_id: "run",
+            binding_revision: 1,
+            provider: "coros",
+            anchor_day: "2026-11-21",
+            state: "completed_with_gaps",
+            backfill_running: false,
+            last_error: null,
+            created_at: new Date("2026-11-21T10:00:00Z"),
+            updated_at: new Date("2026-11-21T10:00:00Z"),
+            initial_steps: JSON.stringify([{ name: "recent_raw", status: "done" }]),
+            backfill_steps: JSON.stringify([
+              { name: "route_shapes", status: "queued", retry_generation: 1 },
+              { name: "historical_calibration", status: "done", outcome: "skipped", reason: "automatic_historical_recompute_disabled" },
+              { name: "historical_metrics", status: "done", outcome: "skipped", reason: "automatic_historical_recompute_disabled" },
+            ]),
+          },
+        ],
+      },
+      calls,
+    ),
+  );
+  const view = await provider.getSyncCoverage("fixture-athlete");
+  assert.equal(view?.state, "running");
+  assert.equal(view?.readiness.historicalAnalysis, "not_started");
+  assert.equal(view?.historicalAnalysisReason, undefined);
+  assert.equal(calls.length, 3);
+});

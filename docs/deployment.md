@@ -398,7 +398,7 @@ docker run -p 8080:8080 -v ./data:/app/data stride
    ssh test 'sudo -n k3s kubectl -n stride rollout status deploy/stride-api --timeout=300s'
    ```
 
-2. 用只读 SQL 确认旧 Session 已到终态、旧独立 Job 已离开队列，并复查旧 Worker 已完成后置重算派发。
+2. 用只读 SQL 确认旧 Session 已到终态、旧独立 Job 已离开队列。
 
    ```sql
    SELECT state, COUNT(*) FROM onboarding_sync_sessions
@@ -410,7 +410,32 @@ docker run -p 8080:8080 -v ./data:/app/data stride
    GROUP BY job_type, status;
    ```
 
-3. 两项检查都为空后，按正常的镜像 pin 流程运行 `k8s/deploy.sh apps`。新 API 和 Worker 就绪后，删除此次切换的临时环境覆盖值并等待 API 滚动完成，恢复首次同步入口。
+3. 如果旧 Worker 开启了自动历史重算，还要等以下查询返回 0。旧 Worker 会在同步 Session 结束之后派发历史分析，前两项暂时为空时仍有可能继续创建任务。
+
+   ```sql
+   SELECT COUNT(*) AS legacy_history_pending
+   FROM onboarding_sync_sessions AS s
+   JOIN watch_binding_state AS b ON b.user_id = s.user_id
+     AND b.revision = s.binding_revision AND b.provider = s.provider
+   WHERE s.state <> 'superseded' AND s.historical_analysis_reason IS NULL
+     AND (
+       SELECT COUNT(DISTINCT stage) FROM onboarding_sync_stage_coverage
+       WHERE session_id = s.session_id AND stage IN ('historical_raw', 'auxiliary')
+         AND status IN ('completed', 'completed_with_gaps')
+     ) = 2
+     AND NOT EXISTS (
+       SELECT 1 FROM historical_metrics_recompute_runs AS m
+       JOIN historical_recompute_runs AS c ON c.run_id = m.calibration_run_id
+         AND c.user_id = m.user_id AND c.binding_revision = m.binding_revision
+         AND c.bundle_fingerprint = m.calibration_bundle_fingerprint
+         AND c.state IN ('completed', 'completed_with_gaps')
+       WHERE m.user_id = s.user_id AND m.binding_revision = s.binding_revision
+         AND m.created_at >= s.created_at AND m.state IN ('completed', 'completed_with_gaps')
+         AND m.published_at IS NOT NULL AND m.output_fingerprint IS NOT NULL
+     );
+   ```
+
+4. 重查在途 Job 后，按正常的镜像 pin 流程运行 `k8s/deploy.sh apps`。新 API 和 Worker 就绪后，删除此次切换的临时环境覆盖值并等待 API 滚动完成，恢复首次同步入口。
 
    ```sh
    ssh test 'sudo -n k3s kubectl -n stride set env deploy/stride-api STRIDE_WORKER_API_FEATURES_SYNC_DATA_AT_ONBOARDING-'
