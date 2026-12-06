@@ -37,7 +37,7 @@ import { defaultShareAppMessage, defaultShareTimeline } from '../../utils/share'
 
 type Step = 'loading' | 'profile' | 'watch' | 'sync' | 'ready';
 
-type SessionPhase = 'creating' | 'adopting' | 'preparing';
+type SessionPhase = 'creating' | 'confirming' | 'preparing';
 
 /** 等 recent_data（近 90 天活动+健康）就绪的软上限：超时放行进首页，绝不无限等
  * （厂商慢/数据量大时由后台继续补，实测 3 年历史用户 ~23s）。 */
@@ -425,8 +425,6 @@ Page<OnboardingPageData, OnboardingPageHandlers>({
     }
 
     if (view.shell_ready) {
-      // shell_ready 即 session+派发记录已持久化；再等近 90 天数据就绪才进首页
-      // （已就绪——如 retry 场景——直接进）。分析/历史/辅助独立就绪，不在此等。
       const rd = view.readiness.recent_data;
       if (rd === 'ready' || rd === 'ready_with_gaps') {
         this.enterHomeAfterSession();
@@ -436,7 +434,7 @@ Page<OnboardingPageData, OnboardingPageHandlers>({
       this.waitForRecentData();
       return;
     }
-    this.applySessionStepTexts('adopting', 'create', false);
+    this.applySessionStepTexts('confirming', 'create', false);
     this.waitForSessionShellReady();
   },
 
@@ -464,9 +462,8 @@ Page<OnboardingPageData, OnboardingPageHandlers>({
           return;
         }
         if (view.state === 'failed') {
-          // 接管期间链路判了失败：如实展示（区别于创建失败），重试走 retry 只恢复失败项。
-          console.error('[onboarding] session 接管期间失败:', view.error);
-          this.applySessionStepTexts('adopting', 'sync', true);
+          console.error('[onboarding] 确认首次同步期间失败:', view.error);
+          this.applySessionStepTexts('confirming', 'sync', true);
           this.setData({ syncError: friendlyMessage(view.error, '同步失败，请重试') });
           return;
         }

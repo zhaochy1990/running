@@ -195,8 +195,8 @@ import Testing
 
     private static let pollInterval: Duration = .milliseconds(15)
 
-    private func viewData(state: String) -> Data {
-        jsonData(#"{"session_id":"s-1","state":"\#(state)","shell_ready":true,"provider":"coros","binding_revision":1,"anchor_day":"2026-11-17","retry_count":0,"stages":[],"readiness":{"shell_ready":true,"recent_data":"running","recent_analysis":"pending","extended_data":"not_started","historical_data":"not_started","historical_analysis":"not_started","auxiliary":"not_started"}}"#)
+    private func viewData(state: String, auxiliary: String = "not_started") -> Data {
+        jsonData(#"{"session_id":"s-1","state":"\#(state)","shell_ready":true,"provider":"coros","binding_revision":1,"anchor_day":"2026-11-17","retry_count":0,"stages":[],"readiness":{"shell_ready":true,"recent_data":"running","recent_analysis":"pending","extended_data":"not_started","historical_data":"not_started","historical_analysis":"not_started","auxiliary":"\#(auxiliary)"}}"#)
     }
 
     private func makeStatus(_ transport: MockTransport) -> OnboardingSyncStatusModel {
@@ -269,15 +269,18 @@ import Testing
         #expect(!status.shouldShowBanner)
     }
 
-    @Test func retryPostsRetryTrueAndResumesPolling() async throws {
+    @Test(arguments: ["failed", "completed_with_gaps"])
+    func retryPostsRetryTrueAndResumesPolling(state: String) async throws {
         let transport = MockTransport()
-        await transport.plan("/api/users/me/onboarding/sync", responses: [(200, viewData(state: "failed"))])
+        let auxiliary = state == "completed_with_gaps" ? "failed" : "not_started"
+        await transport.plan("/api/users/me/onboarding/sync", responses: [(200, viewData(state: state, auxiliary: auxiliary))])
         await transport.plan("/api/users/me/onboarding/sync", "POST", responses: [(200, viewData(state: "running"))])
         let status = makeStatus(transport)
 
         status.startPolling()
         try await Task.sleep(for: .milliseconds(100))
-        #expect(status.view?.state == "failed")
+        #expect(status.view?.state == state)
+        #expect(status.canRetry)
 
         // 服务端重试受理：后续 GET 回 running（重放末位响应）
         await transport.plan("/api/users/me/onboarding/sync", responses: [(200, viewData(state: "running"))])
@@ -290,6 +293,21 @@ import Testing
         try await Task.sleep(for: .milliseconds(120))
         let gets = await transport.calls(to: "/api/users/me/onboarding/sync").filter { $0.method == "GET" }.count
         #expect(gets >= 3)
+    }
+
+    @Test func completedWithCoverageGapsDoesNotRetry() async throws {
+        let transport = MockTransport()
+        await transport.plan("/api/users/me/onboarding/sync", responses: [
+            (200, viewData(state: "completed_with_gaps", auxiliary: "ready_with_gaps"))
+        ])
+        let status = makeStatus(transport)
+
+        status.startPolling()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(status.view?.state == "completed_with_gaps")
+        #expect(!status.canRetry)
+        await status.retry()
+        #expect(await transport.calls(to: "/api/users/me/onboarding/sync").allSatisfy { $0.method == "GET" })
     }
 
     @Test func retryFailureSurfacesErrorWithoutLosingView() async throws {

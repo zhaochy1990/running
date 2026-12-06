@@ -140,6 +140,7 @@ test("getSyncCoverage against real Go-seeded MySQL when the shared fixture is pr
     assert.ok(coverage, "initial pipeline seeded by the Go fixture must be readable");
     assert.equal(coverage.sessionId, expected.session_id);
     assert.equal(coverage.readiness.recentData, String(expected.recent_data));
+    assert.deepEqual(coverage.stages.find((stage) => stage.stage === "recent_raw")?.gaps, expected.recent_gaps);
     assert.equal(coverage.readiness.recentAnalysis, String(expected.recent_analysis));
     assert.equal(coverage.readiness.historicalData, String(expected.historical_data));
     assert.equal(coverage.recentAnalysisDetail?.asOfDay ?? null, expected.as_of_day ?? null);

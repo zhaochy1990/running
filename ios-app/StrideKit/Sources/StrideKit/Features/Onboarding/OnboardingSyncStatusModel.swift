@@ -26,6 +26,11 @@ public final class OnboardingSyncStatusModel {
             || view.stages.contains { $0.gaps?.contains { ($0.healthHistoryDays ?? 0) > 0 } == true })
     }
 
+    public var canRetry: Bool {
+        guard let view else { return false }
+        return view.state == "failed" || (view.state == "completed_with_gaps" && view.readiness.auxiliary == .failed)
+    }
+
     private var api: APIClient?
     private var pollTask: Task<Void, Never>?
     /// 轮询代数：区分「循环自然退出」与「stopPolling 取消」，避免旧任务
@@ -85,7 +90,7 @@ public final class OnboardingSyncStatusModel {
     /// 显式重试入口（banner 的「重试失败项」）：POST {retry:true} 只恢复
     /// 未完成的工作，成功抓取过的范围服务端不重拉；非终态即恢复轮询。
     public func retry() async {
-        guard !retrying, let api else { return }
+        guard canRetry, !retrying, let api else { return }
         retrying = true
         retryError = nil
         defer { retrying = false }

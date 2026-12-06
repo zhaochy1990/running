@@ -98,15 +98,7 @@ func (s *Service) CreateOrClaim(ctx context.Context, userID, provider string) (*
 	}
 	now := time.Now().UTC()
 	sess, firstJob, err := s.store.ClaimOnboardingPipeline(ctx, userID, provider, func(key string, rev int64) (*job.PipelineRun, *job.Job, error) {
-		id := uuid.NewString()
-		in := storage.OnboardingPipelineInput{
-			SessionID: id, Provider: provider, BindingRevision: rev, AnchorDay: timefmt.ShanghaiDayStr(now), AnchorAtUTC: now.UTC(),
-		}
-		b, err := json.Marshal(in)
-		if err != nil {
-			return nil, nil, err
-		}
-		return s.pipelines.PrepareManagedWithID(id, storage.OnboardingInitialPipeline, userID, userID, key, string(b))
+		return s.PrepareInitialRun(userID, provider, key, rev, now)
 	})
 	if err != nil {
 		return nil, err
@@ -114,12 +106,29 @@ func (s *Service) CreateOrClaim(ctx context.Context, userID, provider string) (*
 	if sess == nil {
 		return nil, storage.ErrOnboardingSyncStaleBinding
 	}
-	if firstJob != "" {
-		if err := s.pipelines.PublishManaged(ctx, firstJob); err != nil {
-			s.log.Warn("onboarding pipeline awaiting durable job delivery", zap.String("job_id", firstJob), zap.Error(err))
-		}
-	}
+	s.PublishInitialJob(ctx, firstJob)
 	return sess, nil
+}
+
+func (s *Service) PrepareInitialRun(userID, provider, key string, revision int64, now time.Time) (*job.PipelineRun, *job.Job, error) {
+	id := uuid.NewString()
+	in := storage.OnboardingPipelineInput{
+		SessionID: id, Provider: provider, BindingRevision: revision, AnchorDay: timefmt.ShanghaiDayStr(now), AnchorAtUTC: now.UTC(),
+	}
+	input, err := json.Marshal(in)
+	if err != nil {
+		return nil, nil, err
+	}
+	return s.pipelines.PrepareManagedWithID(id, storage.OnboardingInitialPipeline, userID, userID, key, string(input))
+}
+
+func (s *Service) PublishInitialJob(ctx context.Context, firstJob string) {
+	if firstJob == "" {
+		return
+	}
+	if err := s.pipelines.PublishManaged(ctx, firstJob); err != nil {
+		s.log.Warn("onboarding pipeline awaiting durable job delivery", zap.String("job_id", firstJob), zap.Error(err))
+	}
 }
 
 func (s *Service) retryManaged(ctx context.Context, sess *storage.OnboardingSyncSession) (*storage.OnboardingSyncSession, error) {
@@ -264,11 +273,13 @@ func (s *Service) projectManagedReadiness(ctx context.Context, sess *storage.Onb
 		switch step.Name {
 		case raceDetectionStep, routeShapesStep:
 			auxiliary[step.Name] = managedStepReadiness(step)
+			if run.Status == job.StatusDone && step.RetryGeneration > 0 && !step.Status.Terminal() {
+				v.State = storage.OnboardingSyncStateRunning
+			}
 		case calibrationStep, metricsStep:
 			switch {
 			case step.Outcome == "skipped":
-				v.HistoricalAnalysisReason = &step.Reason
-				v.Readiness.HistoricalAnalysis = ReadinessPending
+				v.Readiness.HistoricalAnalysis = ReadinessNotStarted
 			case step.Status == job.StatusFailed:
 				v.Readiness.HistoricalAnalysis = ReadinessFailed
 				if step.ErrorCode != "" {

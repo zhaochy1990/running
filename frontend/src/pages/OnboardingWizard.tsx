@@ -143,7 +143,9 @@ export default function OnboardingWizard() {
 
           {step === "injuries" && <InjuryStep onSuccess={() => setStep("submit")} />}
 
-          {step === "submit" && profileData && userId && <SessionSubmitStep userId={userId} />}
+          {step === "submit" && profileData && userId && (
+            <SessionSubmitStep userId={userId} onBindWatch={() => setStep("watch")} />
+          )}
 
           {step === "submit" && !profileData && (
             <div className="text-center py-8 text-text-muted text-sm">

@@ -20,11 +20,12 @@ import (
 )
 
 type onboardingPipelineHarness struct {
-	store      *storage.Store
-	pub        *memPublisher
-	service    *Service
-	runner     *pipeline.Orchestrator
-	dispatcher *job.Dispatcher
+	store        *storage.Store
+	pub          *memPublisher
+	service      *Service
+	runner       *pipeline.Orchestrator
+	dispatcher   *job.Dispatcher
+	routeFailure bool
 }
 
 func newOnboardingPipelineHarness(t *testing.T) *onboardingPipelineHarness {
@@ -40,11 +41,15 @@ func newOnboardingPipelineHarness(t *testing.T) *onboardingPipelineHarness {
 	if err != nil {
 		t.Fatal(err)
 	}
+	h := &onboardingPipelineHarness{store: store, pub: pub, service: svc, runner: runner}
 	reg := job.NewRegistry()
 	handler := func(ctx context.Context, j *job.Job, _ job.Heartbeat) (string, error) {
 		var in stageInput
 		if err := json.Unmarshal([]byte(j.InputJSON), &in); err != nil {
 			return "", err
+		}
+		if h.routeFailure && in.Stage == routeShapesStep {
+			return "", job.NewPermanentError("route_fixture_failure", errors.New("route failure"))
 		}
 		result := StageResult{Stage: in.Stage, Status: storage.OnboardingSyncCoverageCompleted}
 		if in.Stage == storage.OnboardingSyncStageExtendedRaw && j.ChunkSeq == 0 {
@@ -89,8 +94,8 @@ func newOnboardingPipelineHarness(t *testing.T) *onboardingPipelineHarness {
 	}, false, HistoricalInputsValidator{})
 	reg.MustRegister(catalog.JobTypeHistoricalCalibrationRecompute, skipped)
 	reg.MustRegister(catalog.JobTypeHistoricalMetricsRecompute, skipped)
-	dis := job.NewDispatcher(store.Jobs(), reg, pub, runner, job.RetryPolicy{MaxAttempts: 1}, job.WithLogger(log))
-	return &onboardingPipelineHarness{store: store, pub: pub, service: svc, runner: runner, dispatcher: dis}
+	h.dispatcher = job.NewDispatcher(store.Jobs(), reg, pub, runner, job.RetryPolicy{MaxAttempts: 1}, job.WithLogger(log))
+	return h
 }
 
 func publishOnboardingAnalysisFixture(ctx context.Context, store *storage.Store, sess *storage.OnboardingSyncSession) error {
@@ -161,6 +166,86 @@ func (h *onboardingPipelineHarness) dispatch(t *testing.T, id, userID string) {
 	got, err := h.store.Jobs().Get(t.Context(), id)
 	if err != nil || got.Status != job.StatusDone {
 		t.Fatalf("dispatch %s = %+v, %v", id, got, err)
+	}
+}
+
+func TestOnboardingPipelineMySQL_BindingPersistsInitialRunWithoutClientPost(t *testing.T) {
+	h := newOnboardingPipelineHarness(t)
+	ctx := t.Context()
+	for _, migrate := range []func(context.Context) error{h.store.AutoMigrateUsers, h.store.AutoMigratePoints} {
+		if err := migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	uid := uuid.NewString()
+	cred := storage.ProviderCredential{UserID: uid, Provider: "coros", UpdatedAt: time.Now().UTC()}
+	if err := h.store.WatchLoginCredentials(h.service).SaveCredential(ctx, &cred); err != nil {
+		t.Fatal(err)
+	}
+	view, err := h.service.View(ctx, uid)
+	if err != nil || view.InitialRunID == "" || !view.ShellReady || view.BackfillRunID != "" {
+		t.Fatalf("first sync after watch login alone = %+v, %v", view, err)
+	}
+	run := h.run(t, view.InitialRunID)
+	first, err := h.store.Jobs().Get(ctx, run.Steps[0].JobID)
+	if err != nil || first.PipelineRunID != run.RunID || first.Status != job.StatusQueued {
+		t.Fatalf("first job = %+v, %v", first, err)
+	}
+	if err := h.store.WatchLoginCredentials(h.service).SaveCredential(ctx, &cred); err != nil {
+		t.Fatal(err)
+	}
+	again, err := h.service.CreateOrClaim(ctx, uid, "coros")
+	if err != nil || again.InitialRunID != view.InitialRunID || h.pub.count() != 1 {
+		t.Fatalf("repeat login and client POST = %+v, %v, deliveries=%d", again, err, h.pub.count())
+	}
+
+	newAccount := "other-watch-account"
+	cred.ProviderUserID = &newAccount
+	if err := h.store.WatchLoginCredentials(h.service).SaveCredential(ctx, &cred); err != nil {
+		t.Fatal(err)
+	}
+	rebound, err := h.service.View(ctx, uid)
+	if err != nil || rebound.InitialRunID == view.InitialRunID || rebound.BindingRevision <= view.BindingRevision || h.pub.count() != 2 {
+		t.Fatalf("watch account change = %+v, %v, deliveries=%d", rebound, err, h.pub.count())
+	}
+	if old := h.run(t, view.InitialRunID); old.Outcome != "superseded" {
+		t.Fatalf("previous binding remains active: %+v", old)
+	}
+}
+
+type failingInitialRunPreparation struct {
+	*Service
+	err error
+}
+
+func (f failingInitialRunPreparation) PrepareInitialRun(string, string, string, int64, time.Time) (*job.PipelineRun, *job.Job, error) {
+	return nil, nil, f.err
+}
+
+func TestOnboardingPipelineMySQL_BindingRollsBackIfInitialRunCannotBeReserved(t *testing.T) {
+	h := newOnboardingPipelineHarness(t)
+	ctx := t.Context()
+	for _, migrate := range []func(context.Context) error{h.store.AutoMigrateUsers, h.store.AutoMigratePoints} {
+		if err := migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unavailable := errors.New("cannot reserve initial job")
+	uid := uuid.NewString()
+	cred := storage.ProviderCredential{UserID: uid, Provider: "garmin", UpdatedAt: time.Now().UTC()}
+	err := h.store.WatchLoginCredentials(failingInitialRunPreparation{h.service, unavailable}).SaveCredential(ctx, &cred)
+	if !errors.Is(err, storage.ErrWatchBindingPersistence) || !errors.Is(err, unavailable) {
+		t.Fatalf("watch login error = %v", err)
+	}
+	if binding, err := h.store.GetWatchBinding(ctx, uid); err != nil || binding != nil {
+		t.Fatalf("binding survived failed reservation: %+v, %v", binding, err)
+	}
+	if credential, err := h.store.GetCredential(ctx, uid, "garmin"); err != nil || credential != nil {
+		t.Fatalf("credential survived failed reservation: %v, %v", credential != nil, err)
+	}
+	if h.pub.count() != 0 {
+		t.Fatalf("published before commit: %d", h.pub.count())
 	}
 }
 
@@ -296,8 +381,61 @@ func TestOnboardingPipelineMySQL_InitialBackfillCompatibility(t *testing.T) {
 		t.Fatalf("pipeline runs = %+v, %v", runs, err)
 	}
 	view, err = h.service.View(ctx, sess.UserID)
-	if err != nil || view.Readiness.HistoricalData != ReadinessReady || view.Readiness.HistoricalAnalysis == ReadinessReady {
+	if err != nil || view.Readiness.HistoricalData != ReadinessReady || view.Readiness.HistoricalAnalysis != ReadinessNotStarted || view.HistoricalAnalysisReason != nil {
 		t.Fatalf("settled backfill view = %+v, %v", view, err)
+	}
+}
+
+func TestOnboardingPipelineMySQL_RetrySettledBackfillRouteFailure(t *testing.T) {
+	h := newOnboardingPipelineHarness(t)
+	h.routeFailure = true
+	ctx := t.Context()
+	sess := h.claim(t)
+	parent := h.run(t, sess.InitialRunID)
+	h.dispatch(t, parent.Steps[0].JobID, sess.UserID)
+	backfill := h.child(t, parent.RunID)
+	var routeIndex int
+	for range 12 {
+		step := backfill.Steps[backfill.CurrentStep]
+		if step.Name == routeShapesStep {
+			routeIndex = backfill.CurrentStep
+			if err := h.dispatcher.Dispatch(ctx, job.Message{JobID: step.JobID, UserID: sess.UserID}); err != nil {
+				t.Fatal(err)
+			}
+			failed, err := h.store.Jobs().Get(ctx, step.JobID)
+			if err != nil || failed.Status != job.StatusFailed {
+				t.Fatalf("route failure = %+v, %v", failed, err)
+			}
+		} else {
+			h.dispatch(t, step.JobID, sess.UserID)
+		}
+		backfill = h.run(t, backfill.RunID)
+		if backfill.Status.Terminal() {
+			break
+		}
+	}
+	view, err := h.service.View(ctx, sess.UserID)
+	if err != nil || view.State != storage.OnboardingSyncStateCompletedWithGaps ||
+		view.Readiness.Auxiliary != ReadinessFailed || view.Readiness.RecentData != ReadinessReady {
+		t.Fatalf("completed view with route failure = %+v, %v", view, err)
+	}
+	h.routeFailure = false
+	if _, err := h.service.Retry(ctx, sess.UserID); err != nil {
+		t.Fatal(err)
+	}
+	retrying := h.run(t, backfill.RunID)
+	retryJob := retrying.Steps[routeIndex]
+	if retryJob.Status != job.StatusQueued || retryJob.JobID == backfill.Steps[routeIndex].JobID {
+		t.Fatalf("route retry = %+v", retryJob)
+	}
+	view, err = h.service.View(ctx, sess.UserID)
+	if err != nil || view.State != storage.OnboardingSyncStateRunning {
+		t.Fatalf("queued optional retry view = %+v, %v", view, err)
+	}
+	h.dispatch(t, retryJob.JobID, sess.UserID)
+	view, err = h.service.View(ctx, sess.UserID)
+	if err != nil || view.State != storage.OnboardingSyncStateCompleted || view.Readiness.Auxiliary != ReadinessReady {
+		t.Fatalf("completed optional retry view = %+v, %v", view, err)
 	}
 }
 

@@ -27,7 +27,7 @@ type verifiedWatchLogin struct{ store *storage.Store }
 
 func (l verifiedWatchLogin) Login(ctx context.Context, provider, uid, _, _, _ string) (api.WatchLoginResult, error) {
 	credential := storage.ProviderCredential{UserID: uid, Provider: provider, Secret: []byte("credential"), UpdatedAt: time.Now().UTC()}
-	err := l.store.WatchLoginCredentials().SaveCredential(ctx, &credential)
+	err := l.store.WatchLoginCredentials(nil).SaveCredential(ctx, &credential)
 	return api.WatchLoginResult{Success: err == nil}, err
 }
 

@@ -460,13 +460,13 @@ func (s *Service) View(ctx context.Context, userID string) (*View, error) {
 		}
 		v.Stages = append(v.Stages, sv)
 	}
-	if v.State == storage.OnboardingSyncStateCompletedWithGaps && allStagesCompleted {
-		v.State = storage.OnboardingSyncStateCompleted
-	}
 	if backfill != nil {
 		if err := s.projectManagedReadiness(ctx, sess, backfill, v); err != nil {
 			return nil, err
 		}
+	}
+	if v.State == storage.OnboardingSyncStateCompletedWithGaps && allStagesCompleted && v.Readiness.Auxiliary != ReadinessFailed {
+		v.State = storage.OnboardingSyncStateCompleted
 	}
 	return v, nil
 }

@@ -35,6 +35,11 @@ export function isSessionTerminal(state: string): boolean {
   );
 }
 
+export function canRetryOnboardingSync(view: OnboardingSyncView): boolean {
+  return view.state === 'failed' ||
+    (view.state === 'completed_with_gaps' && view.readiness.auxiliary === 'failed');
+}
+
 export function shouldHideStatusCard(view: OnboardingSyncView | null, dismissed: boolean): boolean {
   if (!view || dismissed) return true;
   return view.state === 'completed' || view.state === 'superseded';
@@ -164,7 +169,7 @@ export interface SessionStepTexts {
 }
 
 export function sessionStepTexts(
-  phase: 'creating' | 'adopting' | 'preparing',
+  phase: 'creating' | 'confirming' | 'preparing',
   errorMode: 'create' | 'sync',
   hasError: boolean,
 ): SessionStepTexts {
@@ -184,7 +189,7 @@ export function sessionStepTexts(
       retryLabel: '重试失败项',
     };
   }
-  if (phase === 'adopting') {
+  if (phase === 'confirming') {
     return {
       title: '正在确认首次同步任务',
       subtitle: '正在确认首次同步任务的状态',

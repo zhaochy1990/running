@@ -53,7 +53,10 @@ function parseGaps(raw: string | null): SyncStageGap[] {
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter((g): g is SyncStageGap => typeof g === "object" && g !== null && typeof (g as SyncStageGap).from === "string");
+    return parsed.filter(
+      (g): g is SyncStageGap =>
+        typeof g === "object" && g !== null && typeof (g as SyncStageGap).from === "string" && typeof (g as SyncStageGap).to === "string",
+    );
   } catch {
     return [];
   }
@@ -77,15 +80,12 @@ function parseDomains(raw: string | null): Record<string, { status: string; reas
   }
 }
 
-/** stageReadiness 的 Go 镜像：ready 要求扫描完成且观测窗真覆盖目标窗，gaps 显式降级。 */
-export function stageReadiness(
-  row: Pick<SyncStageCoverageRow, "status" | "observed_from" | "observed_to" | "target_from" | "target_to" | "gaps_json">,
-): SyncReadiness {
-  switch (row.status) {
+function stageReadiness(stage: Pick<SyncStageCoverage, "status" | "observedFrom" | "observedTo" | "targetFrom" | "targetTo" | "gaps">): SyncReadiness {
+  switch (stage.status) {
     case "completed":
-      if (row.observed_from == null || row.observed_to == null) return "running"; // 扫完但无观测：不算 ready
-      if (row.observed_from > row.target_from || row.observed_to < row.target_to) return "running"; // 观测未覆盖目标
-      if ((row.gaps_json ?? "").length > 0 && row.gaps_json !== "[]") return "ready_with_gaps";
+      if (stage.gaps.length > 0) return "ready_with_gaps";
+      if (stage.observedFrom == null || stage.observedTo == null) return "running";
+      if (stage.observedFrom > stage.targetFrom || stage.observedTo < stage.targetTo) return "running";
       return "ready";
     case "completed_with_gaps":
       return "ready_with_gaps";
@@ -175,7 +175,7 @@ export function deriveSyncCoverage(
     };
     switch (cov.stage) {
       case "recent_raw":
-        stage.readiness = stageReadiness({ ...cov, status: stage.status });
+        stage.readiness = stageReadiness(stage);
         readiness.recentData = stage.readiness;
         break;
       case "recent_analysis": {
@@ -197,16 +197,16 @@ export function deriveSyncCoverage(
         break;
       }
       case "extended_raw":
-        stage.readiness = stageReadiness({ ...cov, status: stage.status });
+        stage.readiness = stageReadiness(stage);
         readiness.extendedData = stage.readiness;
         if (readiness.historicalData === "not_started") readiness.historicalData = stage.readiness;
         break;
       case "historical_raw":
-        stage.readiness = stageReadiness({ ...cov, status: stage.status });
+        stage.readiness = stageReadiness(stage);
         readiness.historicalData = stage.readiness;
         break;
       default:
-        stage.readiness = stageReadiness({ ...cov, status: stage.status });
+        stage.readiness = stageReadiness(stage);
     }
     stages.push(stage);
   }
@@ -321,9 +321,17 @@ const STAGE_LABEL: Record<string, string> = {
   auxiliary: "辅助任务（比赛识别 / 路线形状）",
 };
 
-function gapNote(stage: SyncStageCoverage): string {
-  const gaps = stage.gaps.map((g) => `${g.from}~${g.to}${g.reason ? `（${g.reason}）` : ""}`).join("、");
-  return `${STAGE_LABEL[stage.stage] ?? stage.stage} 有 ${stage.gaps.length} 段永久缺口：${gaps}——这些区间厂商已确认不可获取，不会补齐，结论要避开。`;
+function gapNotes(stage: SyncStageCoverage): string[] {
+  const label = STAGE_LABEL[stage.stage] ?? stage.stage;
+  const format = (gaps: SyncStageGap[]) => gaps.map((g) => `${g.from}~${g.to}${g.reason ? `（${g.reason}）` : ""}`).join("、");
+  const empty = stage.gaps.filter((gap) => gap.kind === "empty");
+  const transient = stage.gaps.filter((gap) => gap.kind === "transient");
+  const unavailable = stage.gaps.filter((gap) => gap.kind == null || gap.kind === "unavailable");
+  const notes: string[] = [];
+  if (empty.length) notes.push(`${label}在以下区间没有记录：${format(empty)}。结论以已有记录为限。`);
+  if (transient.length) notes.push(`${label}在以下区间暂时读取失败：${format(transient)}。`);
+  if (unavailable.length) notes.push(`${label}有 ${unavailable.length} 段永久缺口：${format(unavailable)}。结论要避开这些区间。`);
+  return notes;
 }
 
 /**
@@ -348,11 +356,13 @@ export function explainSyncCoverage(coverage: SyncCoverage, today: string): Sync
     notes.push(
       `已获得证据窗口：${recentRaw.observedFrom} ~ ${recentRaw.observedTo}（目标 ${recentRaw.targetFrom} ~ ${recentRaw.targetTo}）。近期问答只依据这个窗口内的数据。`,
     );
+  } else if (recentRaw?.readiness === "ready_with_gaps") {
+    notes.push("近期数据扫描已完成，当前没有可用于近期训练结论的观测窗口。");
   } else {
     notes.push("近期数据还没有已确认的观测窗口，先不要对近期训练下结论，等同步出结果。");
   }
   for (const stage of coverage.stages) {
-    if (stage.gaps.length > 0) notes.push(gapNote(stage));
+    notes.push(...gapNotes(stage));
   }
   if (detail != null) {
     const asOf = `近期分析基于 ${detail.asOfDay}（计算于 ${detail.computedAt.toISOString().slice(0, 10)}）`;
@@ -387,7 +397,7 @@ export function explainSyncCoverage(coverage: SyncCoverage, today: string): Sync
     const err = coverage.stages.find((s) => s.stage === "historical_raw" || s.stage === "extended_raw")?.error;
     notes.push(`历史补齐失败${err ? `（原因：${err}）` : ""}：这不是「还在整理」，需要运动员在同步设置里重试或反馈问题；在此之前长期结论只能基于已导入区间。`);
   } else if (historical === "ready_with_gaps") {
-    notes.push("历史活动已导入但存在永久缺口（见上方缺口说明），长期结论按已导入区间口径给出。");
+    notes.push("历史活动同步已完成，部分区间没有可用记录。长期结论以已获得的证据为限。");
   }
   if (historicalAnalysisStatus === "pending_explicit_recompute") {
     notes.push("历史指标（多年负荷链、历史 PB、历史能力）仍待历史补齐及重算：长期结论以已获得的证据为限。");

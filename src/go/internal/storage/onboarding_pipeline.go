@@ -69,28 +69,8 @@ func (s *Store) ClaimOnboardingPipeline(ctx context.Context, userID, provider st
 			if binding.Provider == nil || *binding.Provider != provider {
 				return ErrOnboardingSyncStaleBinding
 			}
-			key := onboardingPipelineKey(binding.Revision)
-			pipelines := &pipelineStore{db: tx}
-			existing, err := pipelines.byIdempotencyKey(ctx, uid, key)
-			if err == nil {
-				if existing.Name != OnboardingInitialPipeline || !existing.Managed {
-					return ErrOnboardingPipelineKeyConflict
-				}
-				run = existing
-				return nil
-			}
-			if !job.IsNotFound(err) {
-				return err
-			}
-			prepared, first, err := prepare(key, binding.Revision)
-			if err != nil {
-				return err
-			}
-			if err := pipelines.CreateManaged(ctx, prepared, first); err != nil {
-				return err
-			}
-			run, firstJob = prepared, first.ID
-			return nil
+			run, firstJob, err = claimOnboardingPipelineRun(ctx, tx, uid, binding.Revision, prepare)
+			return err
 		})
 	})
 	if err != nil {
@@ -98,6 +78,29 @@ func (s *Store) ClaimOnboardingPipeline(ctx context.Context, userID, provider st
 	}
 	session, err := s.onboardingPipelineSession(ctx, run)
 	return session, firstJob, err
+}
+
+func claimOnboardingPipelineRun(ctx context.Context, tx *gorm.DB, uid string, revision int64, prepare func(string, int64) (*job.PipelineRun, *job.Job, error)) (*job.PipelineRun, string, error) {
+	key := onboardingPipelineKey(revision)
+	pipelines := &pipelineStore{db: tx}
+	existing, err := pipelines.byIdempotencyKey(ctx, uid, key)
+	if err == nil {
+		if existing.Name != OnboardingInitialPipeline || !existing.Managed {
+			return nil, "", ErrOnboardingPipelineKeyConflict
+		}
+		return existing, "", nil
+	}
+	if !job.IsNotFound(err) {
+		return nil, "", err
+	}
+	prepared, first, err := prepare(key, revision)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := pipelines.CreateManaged(ctx, prepared, first); err != nil {
+		return nil, "", err
+	}
+	return prepared, first.ID, nil
 }
 
 func (s *Store) onboardingPipelineSession(ctx context.Context, run *job.PipelineRun) (*OnboardingSyncSession, error) {

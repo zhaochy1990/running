@@ -555,10 +555,18 @@ func (s *Store) GetMeta(ctx context.Context, userID, key string) (string, bool, 
 	return *row.Value, true, nil
 }
 
-type watchLoginCredentials struct{ store *Store }
+type WatchLoginOnboarding interface {
+	PrepareInitialRun(userID, provider, key string, revision int64, now time.Time) (*job.PipelineRun, *job.Job, error)
+	PublishInitialJob(ctx context.Context, firstJob string)
+}
 
-func (s *Store) WatchLoginCredentials() watchLoginCredentials {
-	return watchLoginCredentials{store: s}
+type watchLoginCredentials struct {
+	store      *Store
+	onboarding WatchLoginOnboarding
+}
+
+func (s *Store) WatchLoginCredentials(onboarding WatchLoginOnboarding) watchLoginCredentials {
+	return watchLoginCredentials{store: s, onboarding: onboarding}
 }
 
 func (s watchLoginCredentials) GetCredential(ctx context.Context, userID, provider string) (*ProviderCredential, error) {
@@ -566,7 +574,7 @@ func (s watchLoginCredentials) GetCredential(ctx context.Context, userID, provid
 }
 
 func (s watchLoginCredentials) SaveCredential(ctx context.Context, credential *ProviderCredential) error {
-	if err := s.store.saveCredential(ctx, credential, true); err != nil {
+	if err := s.store.saveCredential(ctx, credential, true, s.onboarding); err != nil {
 		return fmt.Errorf("%w: %w", ErrWatchBindingPersistence, err)
 	}
 	return nil
@@ -579,10 +587,10 @@ func (s watchLoginCredentials) SaveCredential(ctx context.Context, credential *P
 // and on a NULL→value account-id backfill for credentials saved before the
 // account id was captured.
 func (s *Store) SaveCredential(ctx context.Context, c *ProviderCredential) error {
-	return s.saveCredential(ctx, c, false)
+	return s.saveCredential(ctx, c, false, nil)
 }
 
-func (s *Store) saveCredential(ctx context.Context, c *ProviderCredential, verifiedLogin bool) error {
+func (s *Store) saveCredential(ctx context.Context, c *ProviderCredential, verifiedLogin bool, onboarding WatchLoginOnboarding) error {
 	uid, err := canonicalUserID(c.UserID)
 	if err != nil {
 		return err
@@ -591,7 +599,8 @@ func (s *Store) saveCredential(ctx context.Context, c *ProviderCredential, verif
 	if claim, ok := ctx.Value(managedOnboardingWriteKey{}).(managedOnboardingWrite); ok && !verifiedLogin {
 		return s.refreshManagedOnboardingCredential(ctx, claim, c)
 	}
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	var initialJob string
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if verifiedLogin {
 			fence, err := lockAccountWrites(tx, uid)
 			if err != nil {
@@ -608,17 +617,30 @@ func (s *Store) saveCredential(ctx context.Context, c *ProviderCredential, verif
 			return err
 		}
 		now := time.Now().UTC()
-		if err := maintainWatchBinding(tx, uid, c.Provider, c.ProviderUserID, now); err != nil {
+		revision, err := maintainWatchBinding(tx, uid, c.Provider, c.ProviderUserID, now)
+		if err != nil {
 			return err
 		}
 		if verifiedLogin {
 			if err := settleFirstWatchBinding(tx, uid, c.Provider, now); err != nil {
 				return err
 			}
-			return markWatchReady(tx, uid, now)
+			if err := markWatchReady(tx, uid, now); err != nil {
+				return err
+			}
+			if onboarding != nil && revision != 0 {
+				_, initialJob, err = claimOnboardingPipelineRun(ctx, tx, uid, revision, func(key string, revision int64) (*job.PipelineRun, *job.Job, error) {
+					return onboarding.PrepareInitialRun(uid, c.Provider, key, revision, now)
+				})
+				return err
+			}
 		}
 		return nil
 	})
+	if err == nil && initialJob != "" {
+		onboarding.PublishInitialJob(ctx, initialJob)
+	}
+	return err
 }
 
 func (s *Store) refreshManagedOnboardingCredential(ctx context.Context, claim managedOnboardingWrite, c *ProviderCredential) error {

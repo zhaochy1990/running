@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zhaochy1990/stride/internal/provider"
 	"github.com/zhaochy1990/stride/internal/storage"
 )
 
@@ -37,8 +38,20 @@ func TestOnboardingCoachSharedFixture(t *testing.T) {
 	}
 	recentRaw.Status = storage.OnboardingSyncCoverageCompleted
 	recentRaw.ScannedFrom, recentRaw.ScannedTo = &recentRaw.TargetFrom, &recentRaw.TargetTo
-	recentRaw.ObservedFrom, recentRaw.ObservedTo = &recentRaw.TargetFrom, &recentRaw.TargetTo
-	gaps := `[{"from":"2026-09-01","to":"2026-09-02","reason":"vendor unavailable"}]`
+	targetFrom, err := time.Parse(time.DateOnly, recentRaw.TargetFrom)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observedFrom := targetFrom.AddDate(0, 0, 1).Format(time.DateOnly)
+	recentRaw.ObservedFrom, recentRaw.ObservedTo = &observedFrom, &recentRaw.TargetTo
+	gapData, err := json.Marshal([]StageGap{{
+		From: recentRaw.TargetFrom, To: recentRaw.TargetFrom, Kind: provider.RangeGapEmpty,
+		Channel: storage.OnboardingSyncItemKindActivities, Reason: "no activities at provider in range",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gaps := string(gapData)
 	recentRaw.GapsJSON = &gaps
 	if err := h.store.UpdateOnboardingSyncStageCoverage(ctx, recentRaw); err != nil {
 		t.Fatalf("update recent_raw: %v", err)
@@ -92,13 +105,18 @@ func TestOnboardingCoachSharedFixture(t *testing.T) {
 		t.Fatalf("view: %v", err)
 	}
 	stageReadiness := map[string]string{}
+	var recentGaps []StageGap
 	for _, sv := range view.Stages {
 		stageReadiness[sv.Stage] = string(sv.Readiness)
+		if sv.Stage == storage.OnboardingSyncStageRecentRaw {
+			recentGaps = sv.Gaps
+		}
 	}
 	fixture := map[string]any{
 		"user_id":             uid,
 		"session_id":          view.SessionID,
 		"recent_data":         string(view.Readiness.RecentData),
+		"recent_gaps":         recentGaps,
 		"recent_analysis":     string(view.Readiness.RecentAnalysis),
 		"extended_data":       string(view.Readiness.ExtendedData),
 		"historical_data":     string(view.Readiness.HistoricalData),

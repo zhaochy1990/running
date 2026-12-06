@@ -387,9 +387,37 @@ docker run -p 8080:8080 -v ./data:/app/data stride
 
 ## 首次同步部署
 
-首次同步使用 `onboarding_initial_sync`，近期原始数据发布后由 Runner 启动关联的 `onboarding_backfill`。现有 `sync_data_at_onboarding` 控制手表同步能力。后台运行和重试使用 `pipeline_runs` 与 `jobs`，覆盖、分析结果和检查点沿用现有表。
+首次同步使用 `onboarding_initial_sync`，近期原始数据发布后由 Runner 启动关联的 `onboarding_backfill`。现有 `sync_data_at_onboarding` 控制手表同步能力。启用时，新绑表凭据和首次同步的 Run、Job 在一个事务中保存。后台运行和重试使用 `pipeline_runs` 与 `jobs`，覆盖、分析结果和检查点沿用现有表。
 
-在已运行支持这两条 Pipeline 的 Worker 的环境中，先更新 API，使新请求直接创建新版 Run。升级 Worker 前，用当前已部署的 Worker 跑完仍在执行的旧 session 和已排队的旧独立 Onboarding Job。新版 Worker 要求首次同步 Job 归属 Pipeline。升级保留现有数据表和历史记录。
+从旧 Session 版本首次切换时，需要先停止旧任务的领取和用户重试，让旧 Worker 完成剩余任务。现有 k3s 部署脚本会同时应用 API 和 Worker 的清单。
+
+1. 在部署窗口用旧 API 已支持的 `STRIDE_WORKER_API_FEATURES_SYNC_DATA_AT_ONBOARDING=false` 暂停首次同步入口，等待全部旧 API 副本完成滚动。首次同步在此期间不可用。旧 Worker 继续处理已接单的任务。
+
+   ```sh
+   ssh test 'sudo -n k3s kubectl -n stride set env deploy/stride-api STRIDE_WORKER_API_FEATURES_SYNC_DATA_AT_ONBOARDING=false'
+   ssh test 'sudo -n k3s kubectl -n stride rollout status deploy/stride-api --timeout=300s'
+   ```
+
+2. 用只读 SQL 确认旧 Session 已到终态、旧独立 Job 已离开队列，并复查旧 Worker 已完成后置重算派发。
+
+   ```sql
+   SELECT state, COUNT(*) FROM onboarding_sync_sessions
+   WHERE state IN ('waiting_legacy', 'dispatching', 'running') GROUP BY state;
+
+   SELECT job_type, status, COUNT(*) FROM jobs
+   WHERE status IN ('queued', 'running')
+     AND (idempotency_key LIKE 'onbsync:%' OR idempotency_key LIKE 'onbhist:%')
+   GROUP BY job_type, status;
+   ```
+
+3. 两项检查都为空后，按正常的镜像 pin 流程运行 `k8s/deploy.sh apps`。新 API 和 Worker 就绪后，删除此次切换的临时环境覆盖值并等待 API 滚动完成，恢复首次同步入口。
+
+   ```sh
+   ssh test 'sudo -n k3s kubectl -n stride set env deploy/stride-api STRIDE_WORKER_API_FEATURES_SYNC_DATA_AT_ONBOARDING-'
+   ssh test 'sudo -n k3s kubectl -n stride rollout status deploy/stride-api --timeout=300s'
+   ```
+
+后续发布按日常流程执行。旧 Session 状态从新接口退出，已导入的活动、健康数据和已有记录保留。
 
 在 Admin Dashboard 核对「首次同步」和「历史补齐」两条 Run 已关联，再用 `GET /api/users/me/onboarding/sync` 核对近期数据、历史数据和历史分析的 readiness。
 

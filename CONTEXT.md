@@ -201,7 +201,7 @@ _Avoid_: 生成 job、background task、把整个任务笼统叫“生成”、�
 
 **Onboarding 流水线**
 
-新绑定在现有手表同步能力开启时使用 `onboarding_initial_sync`，按绑定版本去重。首次同步发布近期活动、健康和看板的覆盖结果，完成后启动关联的 `onboarding_backfill`。历史补齐分块推进较早活动、辅助任务和历史分析。两条 Run 及其 Job 负责运行状态。覆盖、检查点和分析证据按首次 Run ID 归属。手动全量同步由独立的 `onboarding` 流水线处理。详见 devops#1194。
+现有手表同步能力开启时，新绑定和 `onboarding_initial_sync` 的 Run 与首条 Job 一起提交，同一绑定版本只创建一条首次同步 Run。首次同步发布近期活动、健康和看板的覆盖结果，完成后启动关联的 `onboarding_backfill`。历史补齐分块推进较早活动、辅助任务和历史分析。两条 Run 及其 Job 负责运行状态。覆盖、检查点和分析证据按首次 Run ID 归属。手动全量同步由独立的 `onboarding` 流水线处理。详见 devops#1194。
 
 **Onboarding 完成**
 

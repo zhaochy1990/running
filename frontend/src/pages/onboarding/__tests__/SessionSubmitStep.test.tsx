@@ -62,10 +62,10 @@ function view(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function renderStep() {
+function renderStep(onBindWatch = () => {}) {
   return render(
     <MemoryRouter>
-      <SessionSubmitStep userId="user-1" />
+      <SessionSubmitStep userId="user-1" onBindWatch={onBindWatch} />
     </MemoryRouter>,
   );
 }
@@ -110,12 +110,15 @@ describe("SessionSubmitStep", () => {
     await waitFor(() => expect(mocks.navigate).toHaveBeenCalledWith("/", { replace: true }));
   });
 
-  it("surfaces no_watch_provider as a bind-step hint instead of a generic error", async () => {
+  it("lets the user return to watch binding if the watch was disconnected", async () => {
     mocks.postOnboardingSyncSession.mockResolvedValue({ ok: false, status: 409, data: { error: "no_watch_provider" } });
+    const onBindWatch = vi.fn();
 
-    renderStep();
+    renderStep(onBindWatch);
 
-    expect(await screen.findByText("尚未绑定手表，请返回上一步完成绑定。")).toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent("尚未绑定手表，请返回绑表。");
+    fireEvent.click(screen.getByRole("button", { name: "返回绑表" }));
+    expect(onBindWatch).toHaveBeenCalledTimes(1);
     expect(mocks.postOnboardingComplete).not.toHaveBeenCalled();
   });
 
@@ -125,6 +128,8 @@ describe("SessionSubmitStep", () => {
 
     renderStep();
 
+    expect(await screen.findByRole("heading", { name: "完成个人资料" })).toBeInTheDocument();
+    expect(screen.queryByText("创建首次同步任务")).toBeNull();
     await waitFor(() => expect(mocks.postOnboardingComplete).toHaveBeenCalledWith());
     expect(mocks.navigate).toHaveBeenCalledWith("/", { replace: true });
   });

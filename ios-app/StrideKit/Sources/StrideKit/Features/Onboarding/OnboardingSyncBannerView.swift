@@ -59,7 +59,7 @@ public struct OnboardingSyncBannerView: View {
                     .font(theme.font(.fs13, weight: .medium))
                     .foregroundStyle(theme.foreground)
                 Spacer()
-                actions(theme: theme, failed: failed)
+                actions(theme: theme)
             }
             if let view {
                 let readiness = view.readiness
@@ -91,7 +91,7 @@ public struct OnboardingSyncBannerView: View {
     }
 
     @ViewBuilder
-    private func actions(theme: any Theme, failed: Bool) -> some View {
+    private func actions(theme: any Theme) -> some View {
         HStack(spacing: theme.space(.md)) {
             if recentReady {
                 // 后台失败不收回近期数据：recent_data 就绪即保持入口（spec/Web 同口径）
@@ -101,7 +101,7 @@ public struct OnboardingSyncBannerView: View {
                 .font(theme.font(.fs12))
                 .foregroundStyle(theme.accentDeep)
             }
-            if failed {
+            if model.canRetry {
                 Button(model.retrying ? "重试中…" : "重试失败项") {
                     Task { await model.retry() }
                 }

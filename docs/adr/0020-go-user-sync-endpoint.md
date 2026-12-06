@@ -78,6 +78,6 @@ and historical recalibration continue to use the frozen full estimator.
 
 ## Update (devops#1194) — staged first sync
 
-After watch binding, `POST /api/users/me/onboarding/sync` creates or finds an `onboarding_initial_sync` Run for the current binding revision whenever the existing `sync_data_at_onboarding` capability is enabled. The initial Run completes after publishing the recent raw import result and starts the linked `onboarding_backfill` Run. Backfill owns older data ingestion, auxiliary steps, and historical recompute.
+With the existing `sync_data_at_onboarding` capability enabled, watch login reserves an `onboarding_initial_sync` Run and its first Job in the same transaction as a new binding. `POST /api/users/me/onboarding/sync` finds or creates the same Run by binding revision. The initial Run completes after publishing the recent raw import result and starts the linked `onboarding_backfill` Run. Backfill owns older data ingestion, auxiliary steps, and historical recompute.
 
 `GET /api/users/me/onboarding/sync` projects both Runs and their independent coverage and analysis outcomes. Its compatibility field `session_id` carries the initial Run ID. The profile response's `features.onboarding_sync_session` field derives from `sync_data_at_onboarding`. A retry uses the failed step in the current Run and its saved checkpoint. The manual full and incremental `/sync` modes retain their routes, pipeline names, and effects. Profile-only finalization and optional manual full-run verification remain available.

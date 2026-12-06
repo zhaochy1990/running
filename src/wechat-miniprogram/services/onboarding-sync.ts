@@ -45,7 +45,6 @@ export interface OnboardingSyncStageView {
 export interface OnboardingSyncView {
   session_id: string;
   state: string;
-  /** session 与可靠派发记录均已持久化；true 之前 UI 不得声称后台正在同步。 */
   shell_ready: boolean;
   provider: string;
   binding_revision: number;

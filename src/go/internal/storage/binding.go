@@ -233,7 +233,7 @@ func (s *Store) EnsureWatchBinding(ctx context.Context, userID, provider string)
 //   - a save without an account id never bumps (token refreshes may predate
 //     account capture), and a NULL→value save backfills the account without
 //     a bump — we learned the account id, the binding did not change.
-func maintainWatchBinding(tx *gorm.DB, uid, provider string, accountID *string, now time.Time) error {
+func maintainWatchBinding(tx *gorm.DB, uid, provider string, accountID *string, now time.Time) (int64, error) {
 	var b WatchBindingState
 	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 		Where("user_id = ?", uid).First(&b).Error
@@ -242,12 +242,12 @@ func maintainWatchBinding(tx *gorm.DB, uid, provider string, accountID *string, 
 		row := WatchBindingState{UserID: uid, Provider: &p, ProviderAccountID: accountID,
 			Revision: 1, UpdatedAt: now}
 		if err := tx.Create(&row).Error; err != nil {
-			return fmt.Errorf("storage: create watch binding: %w", err)
+			return 0, fmt.Errorf("storage: create watch binding: %w", err)
 		}
-		return nil
+		return row.Revision, nil
 	}
 	if err != nil {
-		return fmt.Errorf("storage: maintain watch binding: %w", err)
+		return 0, fmt.Errorf("storage: maintain watch binding: %w", err)
 	}
 	oldAccount := ""
 	if b.ProviderAccountID != nil {
@@ -278,12 +278,12 @@ func maintainWatchBinding(tx *gorm.DB, uid, provider string, accountID *string, 
 			"provider": b.Provider, "provider_account_id": b.ProviderAccountID,
 			"revision": b.Revision, "updated_at": b.UpdatedAt,
 		}).Error; err != nil {
-		return err
+		return 0, err
 	}
 	if previousRevision != b.Revision {
-		return supersedeActiveOnboardingPipelines(tx, uid, now)
+		return b.Revision, supersedeActiveOnboardingPipelines(tx, uid, now)
 	}
-	return nil
+	return 0, nil
 }
 
 // tombstoneWatchBinding bumps the revision and clears the identity inside the

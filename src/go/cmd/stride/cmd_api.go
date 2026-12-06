@@ -312,6 +312,9 @@ func runAPI() error {
 	if err != nil {
 		return err
 	}
+	if features.SyncDataAtOnboarding {
+		providerLogin.onboarding = onboardingSyncSvc
+	}
 
 	svc := api.NewService(api.Config{
 		Enqueuer:                enq,

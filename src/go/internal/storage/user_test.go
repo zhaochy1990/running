@@ -853,7 +853,7 @@ func TestDeleteUserData_CoversSensitiveTables(t *testing.T) {
 		}
 	}
 	watchCredential := ProviderCredential{UserID: deletedUID, Provider: "coros", Secret: []byte("credential"), UpdatedAt: now}
-	if err := st.WatchLoginCredentials().SaveCredential(ctx, &watchCredential); err != nil {
+	if err := st.WatchLoginCredentials(nil).SaveCredential(ctx, &watchCredential); err != nil {
 		t.Fatalf("settle first watch binding: %v", err)
 	}
 	if err := st.StartUserDataErasure(ctx, deletedUID); err != nil {
@@ -876,7 +876,7 @@ func TestDeleteUserData_CoversSensitiveTables(t *testing.T) {
 	if err := st.SettleRegistrationReceipt(ctx, receipt); err != nil {
 		t.Fatalf("acknowledge delayed receipt for erased account: %v", err)
 	}
-	if err := st.WatchLoginCredentials().SaveCredential(ctx, &watchCredential); !errors.Is(err, errWatchBindingAccountErased) {
+	if err := st.WatchLoginCredentials(nil).SaveCredential(ctx, &watchCredential); !errors.Is(err, errWatchBindingAccountErased) {
 		t.Fatalf("delayed watch login for erased account: %v", err)
 	}
 	page, err := st.ListPointTransactions(ctx, deletedUID, "", 10)

@@ -40,6 +40,7 @@ export default function OnboardingSyncBanner() {
   const v = view!;
   const failed = v.state === "failed";
   const gapsTerminal = v.state === "completed_with_gaps";
+  const canRetry = failed || (gapsTerminal && v.readiness.auxiliary === "failed");
   const recentReady = v.readiness.recent_data === "ready" || v.readiness.recent_data === "ready_with_gaps";
 
   const toggle = () => {
@@ -80,7 +81,7 @@ export default function OnboardingSyncBanner() {
               查看近期活动
             </Link>
           )}
-          {failed && (
+          {canRetry && (
             <button
               type="button"
               onClick={() => void retry()}

@@ -43,10 +43,11 @@ export const SYNC_READINESS_VALUES = ["not_started", "pending", "running", "read
 /** 就绪级别，与 Go onboardingsync.Readiness 词汇一致。 */
 export type SyncReadiness = (typeof SYNC_READINESS_VALUES)[number];
 
-/** 一段永久缺口：厂商确认不可获取的区间（上海自然日）。 */
 export interface SyncStageGap {
   from: string;
   to: string;
+  kind?: "empty" | "transient" | "unavailable";
+  channel?: string;
   reason?: string;
 }
 

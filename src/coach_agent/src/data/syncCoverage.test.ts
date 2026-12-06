@@ -52,6 +52,36 @@ test("recorded gaps downgrade to ready_with_gaps and stay visible", () => {
   assert.deepEqual(cov.stages[0]?.gaps, [{ from: "2026-09-01", to: "2026-09-03", reason: "vendor_deleted" }]);
 });
 
+test("a completed scan with expected empty ranges stays ready with gaps and explains the missing evidence", () => {
+  const empty = { from: "2026-08-12", to: "2026-08-31", kind: "empty", channel: "activities" };
+  const cov = deriveSyncCoverage(
+    snapshot(),
+    [
+      coverageRow({ observed_from: "2026-09-01", gaps_json: JSON.stringify([empty]) }),
+      coverageRow({ stage: "historical_raw", observed_from: "2026-09-01", gaps_json: JSON.stringify([empty]) }),
+    ],
+    [],
+    null,
+  );
+  assert.equal(cov.readiness.recentData, "ready_with_gaps");
+  assert.equal(cov.readiness.historicalData, "ready_with_gaps");
+  assert.deepEqual(cov.stages[0]?.gaps, [empty]);
+  const explanation = explainSyncCoverage(cov, TODAY);
+  assert.equal(explanation.recentEvidenceFrom, "2026-09-01");
+  assert.ok(explanation.notes.some((note) => note.includes("没有记录")));
+  assert.ok(explanation.notes.every((note) => !note.includes("永久缺口") && !note.includes("仍在导入")));
+});
+
+test("gap explanations distinguish transient reads from permanent gaps", () => {
+  const transient = { from: "2026-09-01", to: "2026-09-01", kind: "transient" };
+  const unavailable = { from: "2026-09-02", to: "2026-09-02", kind: "unavailable" };
+  const cov = deriveSyncCoverage(snapshot(), [coverageRow({ status: "running", gaps_json: JSON.stringify([transient, unavailable]) })], [], null);
+  assert.equal(cov.readiness.recentData, "running");
+  const explanation = explainSyncCoverage(cov, TODAY);
+  assert.ok(explanation.notes.some((note) => note.includes("暂时读取失败") && note.includes(transient.from)));
+  assert.ok(explanation.notes.some((note) => note.includes("永久缺口") && note.includes(unavailable.from) && !note.includes(transient.from)));
+});
+
 test("a failed pipeline step determines readiness and preserves observed coverage", () => {
   const cov = deriveSyncCoverage(snapshot(), [coverageRow()], [{ name: "recent_raw", status: "failed" }], null);
   assert.equal(cov.stages[0]?.status, "failed");
