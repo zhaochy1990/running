@@ -230,7 +230,9 @@ func runAPI() error {
 
 	// --- wiring ---
 	enq := job.NewStoreEnqueuer(store.Jobs(), pub)
-	orch := pipeline.New(store.Pipelines(), enq, catalog.PipelineRegistry(), pipeline.WithLogger(log))
+	pipelineRegistry := catalog.PipelineRegistry()
+	onboardingsync.RegisterPipelines(pipelineRegistry)
+	orch := pipeline.New(store.Pipelines(), enq, pipelineRegistry, pipeline.WithLogger(log))
 
 	// WeChat Pay module (devops#904): built only with a complete credential
 	// set (public-key mode — the two keys must parse, fail fast rather than
@@ -311,7 +313,9 @@ func runAPI() error {
 	// the endpoints gate on the master + rollout switches, so a default-off
 	// deployment mounts them answering 403 and never touches the tables.
 	onboardingSyncSvc, err := onboardingsync.New(onboardingsync.Config{
-		Store: store, Enqueuer: enq, Jobs: store, Runs: store,
+		Pipelines: orch, ManagedCreation: cfg.API.Features.OnboardingManagedPipelines,
+		ManagedUsers: toUserSet(cfg.API.Features.OnboardingManagedPipelineUsers),
+		Store:        store, Enqueuer: enq, Jobs: store, Runs: store,
 		JobType:            catalog.JobTypeOnboardingRecentSync,
 		AnalysisJobType:    catalog.JobTypeOnboardingRecentAnalysis,
 		LegacyFullPipeline: catalog.PipelineOnboarding,

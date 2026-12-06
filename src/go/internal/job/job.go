@@ -50,7 +50,15 @@ type Job struct {
 	IdempotencyKey string
 	// PipelineRunID links this job back to the PipelineRun that spawned it, so
 	// the orchestrator can advance the run on completion. Empty for standalone jobs.
-	PipelineRunID string
+	PipelineRunID   string
+	Managed         bool
+	Background      bool
+	StepName        string
+	ChunkSeq        int
+	RetryGeneration int
+	AvailableAt     *time.Time
+	PublishAfter    *time.Time
+	AppliedAt       *time.Time
 	// HeartbeatAt is the job's lease: the last time a running handler proved it
 	// was alive. The dispatcher renews it on a ticker for every claimed job, so
 	// a dead worker's job goes stale in bounded time and is reclaimed by
@@ -79,6 +87,9 @@ type JobTransition struct {
 	// AttemptsLT guards the write on the *current* attempts being below this
 	// value (the redelivery budget); a violation fails with ErrStateChanged.
 	AttemptsLT   *int
+	ClaimAttempt *int
+	AvailableAt  *time.Time
+	ResetPublish bool
 	Stage        *string
 	ProgressPct  *int
 	ErrorCode    *string
@@ -103,6 +114,12 @@ type PipelineStep struct {
 	Status            Status `json:"status"`
 	JobID             string `json:"job_id"`
 	ContinueOnFailure bool   `json:"continue_on_failure,omitempty"`
+	Outcome           string `json:"outcome,omitempty"`
+	Reason            string `json:"reason,omitempty"`
+	ErrorCode         string `json:"error_code,omitempty"`
+	ErrorMessage      string `json:"error_message,omitempty"`
+	ChunkSeq          int    `json:"chunk_seq,omitempty"`
+	RetryGeneration   int    `json:"retry_generation,omitempty"`
 }
 
 // PipelineRun is one execution of a named pipeline for one athlete.
@@ -118,8 +135,12 @@ type PipelineRun struct {
 	// caller did. Provenance only — never used for authorization. Coincides with
 	// UserID for user-started runs; empty when an internal caller starts a run
 	// targeting an athlete's data.
-	CreatedBy string
-	Name      string
+	CreatedBy   string
+	Name        string
+	ParentRunID string
+	Managed     bool
+	Outcome     string
+	Reason      string
 	// InputJSON is the run-level input supplied at StartPipeline. The orchestrator
 	// threads it into every step's job InputJSON (merged with the previous step's
 	// ResultJSON), so a pipeline can carry parameters (e.g. sync mode) to its

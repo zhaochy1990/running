@@ -151,8 +151,10 @@ func TestRaceCalendarPipelineCataloged(t *testing.T) {
 		t.Fatalf("race_calendar_sync has %d steps, want %d", len(def.Steps), len(want))
 	}
 	for i, s := range want {
-		if def.Steps[i] != s {
-			t.Fatalf("step %d = %+v, want %+v", i, def.Steps[i], s)
+		got := def.Steps[i]
+		if got.Name != s.Name || got.JobType != s.JobType || got.ContinueOnFailure != s.ContinueOnFailure ||
+			got.InputJSON != "" || got.Continue != nil || got.ContinuationDelay != nil || got.Background {
+			t.Fatalf("step %d = %+v, want %+v", i, got, s)
 		}
 	}
 }

@@ -227,6 +227,9 @@ func New(cfg Config) job.Handler {
 			}
 			if !r.Terminal() {
 				if in.ChunkSeq > 0 && in.ChunkSeq < r.ChunkSeq {
+					if j.Managed && r.LastJobID != nil && *r.LastJobID == j.ID {
+						return e.resultJSON(r, "in_progress"), nil
+					}
 					return e.resultJSON(r, "merged"), nil
 				}
 				// Track the executing continuation before its first checkpoint.
@@ -409,7 +412,10 @@ func (e *executor) claim(ctx context.Context, in chunkInput, createdBy string) (
 
 // fence re-verifies the run's pinned revisions against CURRENT reality.
 func (e *executor) fence(ctx context.Context, run *storage.HistoricalMetricsRun) (string, error) {
-	store := e.cfg.Store
+	return CheckPinnedInputs(ctx, e.cfg.Store, run)
+}
+
+func CheckPinnedInputs(ctx context.Context, store Store, run *storage.HistoricalMetricsRun) (string, error) {
 	binding, err := store.GetWatchBinding(ctx, run.UserID)
 	if err != nil {
 		return "", err
@@ -520,6 +526,14 @@ func (e *executor) advanceRun(ctx context.Context, run *storage.HistoricalMetric
 // idempotency key and reports in_progress.
 func (e *executor) chain(ctx context.Context, run *storage.HistoricalMetricsRun) (string, error) {
 	nextSeq := run.ChunkSeq + 1
+	if e.job.Managed {
+		if err := e.cfg.Store.AdvanceHistoricalMetricsCheckpoint(ctx, run.RunID, run.Phase, nextSeq, e.job.ID); err != nil {
+			return "", err
+		}
+		run.ChunkSeq = nextSeq
+		run.State = storage.HistoricalMetricsStateRunning
+		return e.resultJSON(run, "in_progress"), nil
+	}
 	input, err := json.Marshal(chunkInput{RunID: run.RunID, ChunkSeq: nextSeq})
 	if err != nil {
 		return "", err

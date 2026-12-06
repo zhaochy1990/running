@@ -26,7 +26,7 @@ type jobModel struct {
 	// internal / orchestrator-created jobs). Provenance only.
 	CreatedBy    *string `gorm:"column:created_by;type:varchar(191)"`
 	Type         string  `gorm:"column:job_type;type:varchar(191);index;not null"`
-	Status       string  `gorm:"column:status;type:varchar(32);index;not null"`
+	Status       string  `gorm:"column:status;type:varchar(32);index;not null;index:idx_jobs_managed_status,priority:2"`
 	Attempts     int     `gorm:"column:attempts;not null;default:0"`
 	Stage        string  `gorm:"column:stage;type:varchar(191)"`
 	ProgressPct  int     `gorm:"column:progress_pct;not null;default:0"`
@@ -37,8 +37,16 @@ type jobModel struct {
 	// IdempotencyKey is NULL for keyless jobs (pipeline steps, retries). MySQL &
 	// SQLite treat NULLs as distinct, so many keyless rows coexist while a set
 	// key is unique for a user (uq_jobs_user_idem).
-	IdempotencyKey *string `gorm:"column:idempotency_key;type:varchar(191);uniqueIndex:uq_jobs_user_idem,priority:2"`
-	PipelineRunID  string  `gorm:"column:pipeline_run_id;type:char(36);index"`
+	IdempotencyKey  *string    `gorm:"column:idempotency_key;type:varchar(191);uniqueIndex:uq_jobs_user_idem,priority:2"`
+	PipelineRunID   string     `gorm:"column:pipeline_run_id;type:char(36);index"`
+	Managed         bool       `gorm:"column:managed;not null;default:false;index:idx_jobs_managed_status,priority:1"`
+	Background      bool       `gorm:"column:background;not null;default:false"`
+	StepName        string     `gorm:"column:step_name;type:varchar(191)"`
+	ChunkSeq        int        `gorm:"column:chunk_seq;not null;default:0"`
+	RetryGeneration int        `gorm:"column:retry_generation;not null;default:0"`
+	AvailableAt     *time.Time `gorm:"column:available_at;type:datetime(6)"`
+	PublishAfter    *time.Time `gorm:"column:publish_after;type:datetime(6)"`
+	AppliedAt       *time.Time `gorm:"column:applied_at;type:datetime(6)"`
 	// HeartbeatAt is the last progress heartbeat a handler stamped (ADR 0033).
 	// NULL for pipeline step jobs and jobs that have never run.
 	HeartbeatAt *time.Time `gorm:"column:heartbeat_at;type:datetime(6)"`
@@ -67,47 +75,63 @@ func derefString(p *string) string {
 
 func toJobModel(j *job.Job) *jobModel {
 	return &jobModel{
-		ID:             j.ID,
-		UserID:         nullIfEmpty(j.UserID),
-		CreatedBy:      nullIfEmpty(j.CreatedBy),
-		Type:           j.Type,
-		Status:         string(j.Status),
-		Attempts:       j.Attempts,
-		Stage:          j.Stage,
-		ProgressPct:    j.ProgressPct,
-		InputJSON:      j.InputJSON,
-		ResultJSON:     j.ResultJSON,
-		ErrorCode:      j.ErrorCode,
-		ErrorMessage:   j.ErrorMessage,
-		IdempotencyKey: nullIfEmpty(j.IdempotencyKey),
-		PipelineRunID:  j.PipelineRunID,
-		HeartbeatAt:    j.HeartbeatAt,
-		CreatedAt:      j.CreatedAt,
-		UpdatedAt:      j.UpdatedAt,
-		CompletedAt:    j.CompletedAt,
+		ID:              j.ID,
+		UserID:          nullIfEmpty(j.UserID),
+		CreatedBy:       nullIfEmpty(j.CreatedBy),
+		Type:            j.Type,
+		Status:          string(j.Status),
+		Attempts:        j.Attempts,
+		Stage:           j.Stage,
+		ProgressPct:     j.ProgressPct,
+		InputJSON:       j.InputJSON,
+		ResultJSON:      j.ResultJSON,
+		ErrorCode:       j.ErrorCode,
+		ErrorMessage:    j.ErrorMessage,
+		IdempotencyKey:  nullIfEmpty(j.IdempotencyKey),
+		PipelineRunID:   j.PipelineRunID,
+		Managed:         j.Managed,
+		Background:      j.Background,
+		StepName:        j.StepName,
+		ChunkSeq:        j.ChunkSeq,
+		RetryGeneration: j.RetryGeneration,
+		AvailableAt:     j.AvailableAt,
+		PublishAfter:    j.PublishAfter,
+		AppliedAt:       j.AppliedAt,
+		HeartbeatAt:     j.HeartbeatAt,
+		CreatedAt:       j.CreatedAt,
+		UpdatedAt:       j.UpdatedAt,
+		CompletedAt:     j.CompletedAt,
 	}
 }
 
 func (m *jobModel) toDomain() *job.Job {
 	return &job.Job{
-		ID:             m.ID,
-		UserID:         derefString(m.UserID),
-		CreatedBy:      derefString(m.CreatedBy),
-		Type:           m.Type,
-		Status:         job.Status(m.Status),
-		Attempts:       m.Attempts,
-		Stage:          m.Stage,
-		ProgressPct:    m.ProgressPct,
-		InputJSON:      m.InputJSON,
-		ResultJSON:     m.ResultJSON,
-		ErrorCode:      m.ErrorCode,
-		ErrorMessage:   m.ErrorMessage,
-		IdempotencyKey: derefString(m.IdempotencyKey),
-		PipelineRunID:  m.PipelineRunID,
-		HeartbeatAt:    m.HeartbeatAt,
-		CreatedAt:      m.CreatedAt,
-		UpdatedAt:      m.UpdatedAt,
-		CompletedAt:    m.CompletedAt,
+		ID:              m.ID,
+		UserID:          derefString(m.UserID),
+		CreatedBy:       derefString(m.CreatedBy),
+		Type:            m.Type,
+		Status:          job.Status(m.Status),
+		Attempts:        m.Attempts,
+		Stage:           m.Stage,
+		ProgressPct:     m.ProgressPct,
+		InputJSON:       m.InputJSON,
+		ResultJSON:      m.ResultJSON,
+		ErrorCode:       m.ErrorCode,
+		ErrorMessage:    m.ErrorMessage,
+		IdempotencyKey:  derefString(m.IdempotencyKey),
+		PipelineRunID:   m.PipelineRunID,
+		Managed:         m.Managed,
+		Background:      m.Background,
+		StepName:        m.StepName,
+		ChunkSeq:        m.ChunkSeq,
+		RetryGeneration: m.RetryGeneration,
+		AvailableAt:     m.AvailableAt,
+		PublishAfter:    m.PublishAfter,
+		AppliedAt:       m.AppliedAt,
+		HeartbeatAt:     m.HeartbeatAt,
+		CreatedAt:       m.CreatedAt,
+		UpdatedAt:       m.UpdatedAt,
+		CompletedAt:     m.CompletedAt,
 	}
 }
 
@@ -123,6 +147,10 @@ type pipelineRunModel struct {
 	// internal caller). Provenance only.
 	CreatedBy           *string    `gorm:"column:created_by;type:varchar(191)"`
 	Name                string     `gorm:"column:name;type:varchar(191);not null"`
+	ParentRunID         *string    `gorm:"column:parent_run_id;type:char(36);uniqueIndex"`
+	Managed             bool       `gorm:"column:managed;not null;default:false"`
+	Outcome             string     `gorm:"column:outcome;type:varchar(32)"`
+	Reason              string     `gorm:"column:reason;type:text"`
 	InputJSON           string     `gorm:"column:input_json;type:longtext"`
 	Status              string     `gorm:"column:status;type:varchar(32);index;not null"`
 	CurrentStep         int        `gorm:"column:current_step;not null;default:0"`
@@ -149,6 +177,10 @@ func toPipelineModel(r *job.PipelineRun) (*pipelineRunModel, error) {
 		UserID:              nullIfEmpty(r.UserID),
 		CreatedBy:           nullIfEmpty(r.CreatedBy),
 		Name:                r.Name,
+		ParentRunID:         nullIfEmpty(r.ParentRunID),
+		Managed:             r.Managed,
+		Outcome:             r.Outcome,
+		Reason:              r.Reason,
 		InputJSON:           r.InputJSON,
 		Status:              string(r.Status),
 		CurrentStep:         r.CurrentStep,
@@ -176,6 +208,10 @@ func (m *pipelineRunModel) toDomain() (*job.PipelineRun, error) {
 		UserID:              derefString(m.UserID),
 		CreatedBy:           derefString(m.CreatedBy),
 		Name:                m.Name,
+		ParentRunID:         derefString(m.ParentRunID),
+		Managed:             m.Managed,
+		Outcome:             m.Outcome,
+		Reason:              m.Reason,
 		InputJSON:           m.InputJSON,
 		Status:              job.Status(m.Status),
 		CurrentStep:         m.CurrentStep,

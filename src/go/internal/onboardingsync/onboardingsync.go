@@ -25,6 +25,7 @@ import (
 
 	"github.com/zhaochy1990/stride/internal/job"
 	"github.com/zhaochy1990/stride/internal/logging"
+	"github.com/zhaochy1990/stride/internal/pipeline"
 	"github.com/zhaochy1990/stride/internal/provider"
 	"github.com/zhaochy1990/stride/internal/storage"
 	"github.com/zhaochy1990/stride/internal/utils/timefmt"
@@ -165,10 +166,13 @@ type JobGetter interface {
 
 // Config wires a Service.
 type Config struct {
-	Store    Store
-	Enqueuer job.Enqueuer
-	Jobs     JobGetter
-	Runs     RunLister
+	ManagedUsers    map[string]bool
+	Pipelines       *pipeline.Orchestrator
+	ManagedCreation bool
+	Store           Store
+	Enqueuer        job.Enqueuer
+	Jobs            JobGetter
+	Runs            RunLister
 	// JobType is the recent-raw stage-executor job type (injected from catalog
 	// so this package stays decoupled, mirroring the api package's pattern).
 	JobType string
@@ -193,6 +197,9 @@ type Config struct {
 // Service is the first-sync session orchestrator. All mutating entry points
 // are idempotent; the sweep makes every path recoverable.
 type Service struct {
+	managedUsers        map[string]bool
+	pipelines           *pipeline.Orchestrator
+	managedCreation     bool
 	store               Store
 	enq                 job.Enqueuer
 	jobs                JobGetter
@@ -237,7 +244,7 @@ func New(cfg Config) (*Service, error) {
 		log = logging.Default()
 	}
 	historical, _ := cfg.Store.(historicalStore)
-	return &Service{historical: historical, historicalAuto: cfg.HistoricalAuto, historicalPublisher: cfg.HistoricalPublisher, historicalReplayAge: max(5*time.Minute, cfg.HistoricalReplayAge), store: cfg.Store, enq: cfg.Enqueuer, jobs: cfg.Jobs, runs: cfg.Runs,
+	return &Service{pipelines: cfg.Pipelines, managedCreation: cfg.ManagedCreation, managedUsers: cfg.ManagedUsers, historical: historical, historicalAuto: cfg.HistoricalAuto, historicalPublisher: cfg.HistoricalPublisher, historicalReplayAge: max(5*time.Minute, cfg.HistoricalReplayAge), store: cfg.Store, enq: cfg.Enqueuer, jobs: cfg.Jobs, runs: cfg.Runs,
 		jobType: cfg.JobType, analysisJobType: cfg.AnalysisJobType,
 		legacyPpl: cfg.LegacyFullPipeline, grace: grace, limit: limit,
 		refreshHorizon: horizon, log: log}, nil
@@ -367,6 +374,10 @@ func (s *Service) CreateOrClaim(ctx context.Context, userID, provider string) (*
 	if provider == "" {
 		return nil, ErrNoProvider
 	}
+	managed, err := s.claimManaged(ctx, userID, provider, time.Now().UTC())
+	if err != nil || managed != nil {
+		return managed, err
+	}
 	anchor := timefmt.ShanghaiToday()
 	items := recentWorkItems(anchor)
 	key0 := func() func(stage, sessionID string, bindingRevision int64) string {
@@ -440,6 +451,9 @@ func (s *Service) Retry(ctx context.Context, userID string) (*storage.Onboarding
 	}
 	if sess == nil {
 		return nil, ErrNoSession
+	}
+	if sess.InitialRunID != "" {
+		return s.retryManaged(ctx, sess)
 	}
 	// Re-entering a FINISHED session re-pulls nothing (AC4). A failed
 	// session is the retry's whole purpose — it must re-arm.
@@ -711,13 +725,21 @@ func ApplyStageResult(ctx context.Context, store StageCoverageStore, sessionID, 
 	if log == nil {
 		log = logging.Default()
 	}
+	if err := recordStageResult(ctx, store, sessionID, stage, resultJSON, nil); err != nil {
+		log.Warn("onboardingsync: coverage update failed", zap.String("session", sessionID), zap.Error(err))
+	}
+}
+
+func recordStageResult(ctx context.Context, store StageCoverageStore, sessionID, stage, resultJSON string, jobID *string) error {
 	cov, err := store.GetOnboardingSyncStageCoverage(ctx, sessionID, stage)
 	if err != nil {
-		log.Warn("onboardingsync: coverage read failed", zap.String("session", sessionID), zap.Error(err))
-		return
+		return err
 	}
 	if cov == nil {
-		return
+		return nil
+	}
+	if jobID != nil {
+		cov.JobID = jobID
 	}
 	var res StageResult
 	parsed := json.Unmarshal([]byte(resultJSON), &res) == nil && res.Stage == stage
@@ -738,10 +760,7 @@ func ApplyStageResult(ctx context.Context, store StageCoverageStore, sessionID, 
 				cov.GapsJSON = &str
 			}
 		}
-		if err := store.UpdateOnboardingSyncStageCoverage(ctx, cov); err != nil {
-			log.Warn("onboardingsync: coverage update failed", zap.String("session", sessionID), zap.Error(err))
-		}
-		return
+		return store.UpdateOnboardingSyncStageCoverage(ctx, cov)
 	}
 	cov.Status = storage.OnboardingSyncCoverageCompleted
 	cov.LastError = nil
@@ -759,9 +778,7 @@ func ApplyStageResult(ctx context.Context, store StageCoverageStore, sessionID, 
 			}
 		}
 	}
-	if err := store.UpdateOnboardingSyncStageCoverage(ctx, cov); err != nil {
-		log.Warn("onboardingsync: coverage update failed", zap.String("session", sessionID), zap.Error(err))
-	}
+	return store.UpdateOnboardingSyncStageCoverage(ctx, cov)
 }
 
 // failStage records an exhausted chunk continuation on coverage and the session.
@@ -1192,6 +1209,8 @@ type StageView struct {
 // not_started until their owning tickets (T06+) land executors; an
 // executor-less stage is never reported ready (不假报近期数据ready).
 type View struct {
+	InitialRunID             string              `json:"initial_run_id,omitempty"`
+	BackfillRunID            string              `json:"backfill_run_id,omitempty"`
 	SessionID                string              `json:"session_id"`
 	State                    string              `json:"state"`
 	ShellReady               bool                `json:"shell_ready"`
@@ -1262,20 +1281,16 @@ func (s *Service) View(ctx context.Context, userID string) (*View, error) {
 	if err != nil {
 		return nil, err
 	}
-	disp, err := s.store.ListOnboardingSyncDispatches(ctx, sess.SessionID)
+	dispByStage, err := s.viewDispatches(ctx, sess)
 	if err != nil {
 		return nil, err
-	}
-	dispByStage := map[string]*storage.OnboardingSyncDispatch{}
-	for _, d := range disp {
-		dispByStage[d.Stage] = d
 	}
 	analysisRow, err := s.store.GetOnboardingRecentAnalysis(ctx, sess.SessionID)
 	if err != nil {
 		return nil, err
 	}
 	v := &View{
-		SessionID: sess.SessionID, State: sess.State, ShellReady: sess.ShellReady,
+		SessionID: sess.SessionID, InitialRunID: sess.InitialRunID, BackfillRunID: sess.BackfillRunID, State: sess.State, ShellReady: sess.ShellReady,
 		Provider: sess.Provider, BindingRevision: sess.BindingRevision,
 		AnchorDay: sess.AnchorDay, LegacyRunID: sess.LegacyRunID,
 		DispatchGeneration: sess.DispatchGeneration, FailRetryCount: sess.FailRetryCount,
@@ -1377,7 +1392,11 @@ func (s *Service) View(ctx context.Context, userID string) (*View, error) {
 	if sess.State == storage.OnboardingSyncStateWaitingLegacy {
 		v.Readiness.RecentData = ReadinessPending
 	}
-	if err := s.projectHistoricalAnalysis(ctx, sess, covs, v); err != nil {
+	if sess.InitialRunID != "" {
+		if err := s.projectManagedReadiness(ctx, sess, v); err != nil {
+			return nil, err
+		}
+	} else if err := s.projectHistoricalAnalysis(ctx, sess, covs, v); err != nil {
 		return nil, err
 	}
 	return v, nil

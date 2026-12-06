@@ -433,14 +433,14 @@ func (s *Store) DeleteUserData(ctx context.Context, userID string) error {
 				return fmt.Errorf("storage: delete onboarding sync dispatch intents: %w", err)
 			}
 			if err := tx.Exec(
-				"DELETE FROM onboarding_sync_work_items WHERE session_id IN (SELECT session_id FROM onboarding_sync_sessions WHERE user_id = ?)",
-				uid,
+				"DELETE FROM onboarding_sync_work_items WHERE session_id IN (SELECT session_id FROM onboarding_sync_sessions WHERE user_id = ? UNION SELECT run_id FROM pipeline_runs WHERE user_id = ? AND name = ?)",
+				uid, uid, OnboardingInitialPipeline,
 			).Error; err != nil {
 				return fmt.Errorf("storage: delete onboarding sync work items: %w", err)
 			}
 			if err := tx.Exec(
-				"DELETE FROM onboarding_sync_stage_coverage WHERE session_id IN (SELECT session_id FROM onboarding_sync_sessions WHERE user_id = ?)",
-				uid,
+				"DELETE FROM onboarding_sync_stage_coverage WHERE session_id IN (SELECT session_id FROM onboarding_sync_sessions WHERE user_id = ? UNION SELECT run_id FROM pipeline_runs WHERE user_id = ? AND name = ?)",
+				uid, uid, OnboardingInitialPipeline,
 			).Error; err != nil {
 				return fmt.Errorf("storage: delete onboarding sync stage coverage: %w", err)
 			}

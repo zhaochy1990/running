@@ -359,7 +359,9 @@ type API struct {
 // are per-user allow-lists (membership = flag true). Mirrors the Python
 // stride_server config; kept in sync manually during coexistence (ADR 0013).
 type APIFeatures struct {
-	SyncDataAtOnboarding bool `mapstructure:"sync-data-at-onboarding"`
+	OnboardingManagedPipelineUsers []string `mapstructure:"onboarding-managed-pipeline-users"`
+	OnboardingManagedPipelines     bool     `mapstructure:"onboarding-managed-pipelines"`
+	SyncDataAtOnboarding           bool     `mapstructure:"sync-data-at-onboarding"`
 	// OnboardingSyncSession is the NEW first-sync session rollout switch
 	// (devops#1006, epic devops#1004): it gates the POST/GET
 	// /api/users/me/onboarding/sync entry points TOGETHER with the

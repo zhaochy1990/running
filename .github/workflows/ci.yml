@@ -157,6 +157,18 @@ jobs:
           --health-interval=5s
           --health-timeout=5s
           --health-retries=20
+      rabbitmq:
+        image: rabbitmq:3.13
+        env:
+          RABBITMQ_DEFAULT_USER: stride_ci
+          RABBITMQ_DEFAULT_PASS: stride_ci
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd="rabbitmq-diagnostics -q ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
     defaults:
       run:
         working-directory: src/go
@@ -172,6 +184,13 @@ jobs:
         run: go vet ./...
       - name: Test
         run: go test ./...
+      - name: Managed onboarding pipelines (MySQL and RabbitMQ)
+        env:
+          STRIDE_WORKER_TEST_MYSQL_DSN: "root:root@tcp(127.0.0.1:3306)/stride_test?parseTime=true&loc=UTC&charset=utf8mb4"
+          STRIDE_WORKER_TEST_AMQP_URL: "amqp://stride_ci:stride_ci@127.0.0.1:5672/"
+        run: >-
+          go test -p 1 ./internal/pipeline/... ./internal/onboardingsync/...
+          -run '^TestManaged|^TestOnboardingPipelineMySQL|^TestOnboardingAnalysisRefreshCadenceMySQL' -count=1 -v
       # The compliance-declaration surface is verified only at the HTTP seam
       # (real gin router + real MySQL), so without the DSN below it skips inside
       # the plain `go test ./...` above and nothing would guard it in CI.

@@ -28,7 +28,9 @@ package coros
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -46,28 +48,51 @@ const backfillMaxListPages = 2000
 // The COROS adapter carries the chunked backfill contract (devops#1010).
 var _ provider.BackfillSyncer = (*Provider)(nil)
 
-// cpActPrefix/cpActDone build/parse the activities checkpoint:
-// coros:v1:cp:act:done=<YYYY-MM-DD>.
 const (
-	cpActPrefix = "coros:v1:cp:act:done="
+	cpActPrefix         = "coros:v1:cp:act:done="
+	cpActWithPagePrefix = "coros:v2:cp:act:done="
 )
 
-func encodeActCheckpoint(doneThrough string) string {
-	if doneThrough == "" {
-		return ""
-	}
-	return cpActPrefix + doneThrough
+type backfillCheckpoint struct {
+	day             string
+	page            int
+	headFingerprint string
+	pageFingerprint string
 }
 
-func parseActCheckpoint(cp string) string {
-	if !strings.HasPrefix(cp, cpActPrefix) {
-		return "" // foreign/empty checkpoint: restart from the window top
-	}
-	day := strings.TrimPrefix(cp, cpActPrefix)
-	if len(day) != 10 {
+func (c backfillCheckpoint) encode() string {
+	if c.day == "" {
 		return ""
 	}
-	return day
+	if c.page == 0 {
+		return cpActPrefix + c.day
+	}
+	return fmt.Sprintf("%s%s:%d:%s:%s", cpActWithPagePrefix, c.day, c.page, c.headFingerprint, c.pageFingerprint)
+}
+
+func parseActCheckpoint(cp string) backfillCheckpoint {
+	if day, ok := strings.CutPrefix(cp, cpActPrefix); ok {
+		if _, err := time.Parse(time.DateOnly, day); err == nil {
+			return backfillCheckpoint{day: day}
+		}
+	}
+	encoded, ok := strings.CutPrefix(cp, cpActWithPagePrefix)
+	if !ok {
+		return backfillCheckpoint{}
+	}
+	fields := strings.Split(encoded, ":")
+	if _, err := time.Parse(time.DateOnly, fields[0]); err != nil {
+		return backfillCheckpoint{}
+	}
+	checkpoint := backfillCheckpoint{day: fields[0]}
+	if len(fields) == 4 {
+		page, err := strconv.Atoi(fields[1])
+		if err == nil && page > 2 && page <= backfillMaxListPages &&
+			len(fields[2]) == sha256.Size*2 && len(fields[3]) == sha256.Size*2 {
+			checkpoint.page, checkpoint.headFingerprint, checkpoint.pageFingerprint = page, fields[2], fields[3]
+		}
+	}
+	return checkpoint
 }
 
 // SyncBackfillRange executes one bounded chunk of the requested channels.
@@ -109,6 +134,96 @@ type backfillCandidate struct {
 	day  string // "" = undated (the detail decides)
 }
 
+type backfillPage struct {
+	number   int
+	firstDay string
+	items    []listItem
+}
+
+type backfillWalk struct {
+	candidates      []backfillCandidate
+	lastSeenDay     string
+	ended           bool
+	head            []listItem
+	page, preceding backfillPage
+}
+
+type backfillStart struct {
+	page        int
+	items, head []listItem
+}
+
+func fingerprintBackfillPage(items []listItem) string {
+	h := sha256.New()
+	for _, item := range items {
+		fmt.Fprintf(h, "%q %q %d\n", item.LabelID, item.Date, item.SportType)
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+func (w *backfillWalk) remember(page int, items []listItem) {
+	if len(items) != rangePageSize {
+		return
+	}
+	day, _ := listShanghaiDay(items[0])
+	if day != w.page.firstDay {
+		w.preceding = w.page
+	}
+	w.page = backfillPage{number: page, firstDay: day, items: items}
+}
+
+func (w backfillWalk) checkpoint(scannedThrough string) backfillCheckpoint {
+	cp := backfillCheckpoint{day: scannedThrough}
+	if scannedThrough == "" || len(w.head) != rangePageSize {
+		return cp
+	}
+	for _, page := range []backfillPage{w.page, w.preceding} {
+		if page.number > 2 && page.firstDay > scannedThrough {
+			cp.page = page.number
+			cp.headFingerprint = fingerprintBackfillPage(w.head)
+			cp.pageFingerprint = fingerprintBackfillPage(page.items)
+			return cp
+		}
+	}
+	return cp
+}
+
+func readBackfillActivityPage(ctx context.Context, client *Client, page int) ([]listItem, error) {
+	raw, err := client.ListActivities(ctx, page, rangePageSize)
+	if err != nil {
+		return nil, err
+	}
+	return parseListPage(raw)
+}
+
+func readBackfillStart(ctx context.Context, client *Client, checkpoint backfillCheckpoint) (backfillStart, error) {
+	if checkpoint.page == 0 {
+		return backfillStart{page: 1}, nil
+	}
+	head, err := readBackfillActivityPage(ctx, client, 1)
+	if err != nil {
+		return backfillStart{}, err
+	}
+	first := backfillStart{page: 1, items: head, head: head}
+	if fingerprintBackfillPage(head) != checkpoint.headFingerprint {
+		return first, nil
+	}
+	overlap, err := readBackfillActivityPage(ctx, client, checkpoint.page)
+	if isRangeRejection(err) {
+		return first, nil
+	}
+	if err != nil {
+		return backfillStart{}, err
+	}
+	if len(overlap) == rangePageSize && fingerprintBackfillPage(overlap) == checkpoint.pageFingerprint {
+		firstDay, dated := listShanghaiDay(overlap[0])
+		if dated && firstDay > checkpoint.day {
+			return backfillStart{page: checkpoint.page, items: overlap, head: head}, nil
+		}
+	}
+	return first, nil
+}
+
 // backfillActivities runs one activities chunk: walk → process (skip existing
 // / fetch missing ≤ budget) → optional completion reconcile.
 func (p *Provider) backfillActivities(ctx context.Context, client *Client, user string, win provider.DayWindow, checkpoint string, rejectedIDs map[string]bool, budget provider.BackfillBudget, jobs int, progress provider.ProgressCallback) (*provider.ChannelBackfillReport, error) {
@@ -123,118 +238,28 @@ func (p *Provider) backfillActivities(ctx context.Context, client *Client, user 
 	if budget.Soft > 0 {
 		deadline = time.Now().Add(budget.Soft)
 	}
-	doneThrough := parseActCheckpoint(checkpoint)
+	parsed := parseActCheckpoint(checkpoint)
+	doneThrough := parsed.day
 	// resetToTop marks the overflow reset: the next chunk re-probes the whole
 	// window, so the returned checkpoint clears entirely.
 	resetToTop := false
 
-	// Phase 1: walk the list collecting this chunk's process-candidates.
-	// Everything strictly above doneThrough (and inside the window) is
-	// already processed — skipped on list-date alone, no store probe.
-	var candidates []backfillCandidate
-	fetchesNeeded := 0 // missing (unprobed) candidates — the walk probes as it goes
-	seenLabels := map[string]bool{}
-	ordered := true
-	prevDay := ""
-	belowBoundary := false
-	scanEnded := false
-	lastSeenDay := doneThrough
-
-	for page := 1; page <= backfillMaxListPages; page++ {
-		if !deadline.IsZero() && time.Now().After(deadline) {
-			break // soft budget: checkpoint what the walk already collected
-		}
-		raw, err := client.ListActivities(ctx, page, rangePageSize)
-		if err != nil {
-			return nil, err
-		}
-		dataList, err := parseListPage(raw)
-		if err != nil {
-			return nil, err
-		}
-		if len(dataList) == 0 {
-			scanEnded = true // list exhausted: the whole history was walked
-			break
-		}
-		for _, item := range dataList {
-			day, dated := listShanghaiDay(item)
-			if dated {
-				if prevDay != "" && day > prevDay {
-					ordered = false
-				}
-				prevDay = day
-				if day < win.From {
-					belowBoundary = true
-				}
-			} else {
-				ordered = false
-			}
-			if !isKnownSportCode(item.SportType) {
-				continue
-			}
-			if dated && (day > win.To || (doneThrough != "" && day > doneThrough)) {
-				continue // above the window or already processed: no probe
-			}
-			if dated && day < win.From {
-				continue // below the window: never fetched
-			}
-			if seenLabels[item.LabelID] {
-				continue // a shifted/re-served page repeated an entry
-			}
-			seenLabels[item.LabelID] = true
-			if rejectedIDs[item.LabelID] {
-				if dated {
-					lastSeenDay = day
-				}
-				continue
-			}
-			exists, err := p.store.ActivityExists(ctx, user, item.LabelID)
-			if err != nil {
-				return nil, err
-			}
-			if exists {
-				if dated {
-					lastSeenDay = day
-				}
-				continue // 历史扫描越过已存在活动（webhook/近期阶段写入可复用）
-			}
-			if fetchesNeeded >= maxFetches {
-				// Budget is full: stop collecting. The checkpoint stops at the
-				// last processed item, so the remainder re-probes next chunk.
-				continue
-			}
-			fetchesNeeded++
-			candidates = append(candidates, backfillCandidate{item: item, day: day})
-			if dated {
-				lastSeenDay = day
-			}
-		}
-		if ordered && belowBoundary {
-			scanEnded = true // proven crossing of the lower boundary
-			break
-		}
-		if len(dataList) < rangePageSize {
-			scanEnded = true // short page = list end
-			break
-		}
-		if fetchesNeeded >= maxFetches {
-			break // budget full: the checkpoint resumes behind this position
-		}
+	start, err := readBackfillStart(ctx, client, parsed)
+	if err != nil {
+		return nil, err
 	}
-	// Hitting the page bound without scanEnded is a legitimate chunk boundary:
-	// the checkpoint carries the walk position and the next chunk continues
-	// behind it. A walk that truly cannot advance (no new day, no candidates)
-	// reports Advanced=false and the executor fails the chunk instead of
-	// spinning.
-
+	walk, err := p.walkBackfillActivities(ctx, client, user, win, doneThrough, rejectedIDs, maxFetches, deadline, start)
+	if err != nil {
+		return nil, err
+	}
 	// Phase 2: fetch + commit the chunk's missing details through the same
 	// ordered fenced path the recent scan uses. Permanently rejected items
 	// become gap events; any other failure fails the chunk (the retry resumes
 	// from the persisted checkpoint — committed rows re-probe as existing).
 	var gapEvents []provider.RangeGap
 	fetched := 0
-	if len(candidates) > 0 {
-		committed, commitErr := fetchBackfillCandidates(ctx, p, client, user, candidates, jobs, progress, win, &gapEvents)
+	if len(walk.candidates) > 0 {
+		committed, commitErr := fetchBackfillCandidates(ctx, p, client, user, walk.candidates, jobs, progress, win, &gapEvents)
 		fetched = committed + len(gapEvents)
 		if commitErr != nil {
 			// The committed prefix is durable in the store; the retry re-probes
@@ -246,12 +271,12 @@ func (p *Provider) backfillActivities(ctx context.Context, client *Client, user 
 
 	provider.RememberRejectedActivities(rejectedIDs, gapEvents)
 
-	advanced := fetched > 0 || lastSeenDay != doneThrough || len(gapEvents) > 0
+	advanced := fetched > 0 || walk.lastSeenDay != doneThrough || len(gapEvents) > 0
 
 	// Phase 3: completion reconciliation — only once the walk reached the
 	// list end / proven boundary. Re-walk for in-window items still missing
 	// from the store (mid-list backfills, webhook-written rows moving).
-	if scanEnded {
+	if walk.ended {
 		missing, err := p.reconcileBackfillRange(ctx, client, user, win, rejectedIDs)
 		if err != nil {
 			return &provider.ChannelBackfillReport{Checkpoint: checkpoint, GapEvents: gapEvents}, err
@@ -283,8 +308,8 @@ func (p *Provider) backfillActivities(ctx context.Context, client *Client, user 
 		}
 	}
 
-	scannedThrough := lastSeenDay
-	if doneThrough != "" && (lastSeenDay == "" || lastSeenDay > doneThrough) {
+	scannedThrough := walk.lastSeenDay
+	if doneThrough != "" && (scannedThrough == "" || scannedThrough > doneThrough) {
 		scannedThrough = doneThrough
 	}
 	if resetToTop {
@@ -293,12 +318,84 @@ func (p *Provider) backfillActivities(ctx context.Context, client *Client, user 
 		scannedThrough = ""
 	}
 	return &provider.ChannelBackfillReport{
-		Checkpoint:     encodeActCheckpoint(scannedThrough),
+		Checkpoint:     walk.checkpoint(scannedThrough).encode(),
 		ScannedThrough: scannedThrough,
 		Advanced:       advanced,
 		Fetches:        fetched,
 		GapEvents:      gapEvents,
 	}, nil
+}
+
+func (p *Provider) walkBackfillActivities(ctx context.Context, client *Client, user string, win provider.DayWindow, doneThrough string, rejectedIDs map[string]bool, maxFetches int, deadline time.Time, start backfillStart) (backfillWalk, error) {
+	walk := backfillWalk{lastSeenDay: doneThrough, head: start.head}
+	seenLabels := map[string]bool{}
+	ordered := true
+	previousDay := ""
+	belowBoundary := false
+	for page := start.page; page <= backfillMaxListPages; page++ {
+		if !deadline.IsZero() && time.Now().After(deadline) {
+			break
+		}
+		items := start.items
+		start.items = nil
+		if items == nil {
+			var err error
+			items, err = readBackfillActivityPage(ctx, client, page)
+			if err != nil {
+				return walk, err
+			}
+		}
+		if page == 1 {
+			walk.head = items
+		}
+		for _, item := range items {
+			day, dated := listShanghaiDay(item)
+			ordered = ordered && dated && (previousDay == "" || day <= previousDay)
+			if dated {
+				previousDay = day
+				belowBoundary = belowBoundary || day < win.From
+			}
+			if !ordered && start.page > 1 {
+				first := backfillStart{page: 1, items: start.head, head: start.head}
+				return p.walkBackfillActivities(ctx, client, user, win, doneThrough, rejectedIDs, maxFetches, deadline, first)
+			}
+			if !isKnownSportCode(item.SportType) || seenLabels[item.LabelID] {
+				continue
+			}
+			if dated && (day < win.From || day > win.To || (doneThrough != "" && day > doneThrough)) {
+				continue
+			}
+			seenLabels[item.LabelID] = true
+			if !rejectedIDs[item.LabelID] {
+				exists, err := p.store.ActivityExists(ctx, user, item.LabelID)
+				if err != nil {
+					return walk, err
+				}
+				if !exists {
+					if len(walk.candidates) >= maxFetches {
+						continue
+					}
+					walk.candidates = append(walk.candidates, backfillCandidate{item: item, day: day})
+				}
+			}
+			if dated {
+				walk.lastSeenDay = day
+			}
+		}
+		if ordered {
+			walk.remember(page, items)
+		} else {
+			walk.page, walk.preceding = backfillPage{}, backfillPage{}
+		}
+		if (ordered && belowBoundary) || len(items) < rangePageSize {
+			walk.ended = true
+			break
+		}
+		if len(walk.candidates) >= maxFetches {
+			break
+		}
+	}
+	return walk, nil
 }
 
 // fetchBackfillCandidates fetches and commits one candidate batch through the
@@ -337,11 +434,7 @@ func (p *Provider) reconcileBackfillRange(ctx context.Context, client *Client, u
 	ordered := true
 	belowBoundary := false
 	for page := 1; page <= backfillMaxListPages; page++ {
-		raw, err := client.ListActivities(ctx, page, rangePageSize)
-		if err != nil {
-			return nil, err
-		}
-		dataList, err := parseListPage(raw)
+		dataList, err := readBackfillActivityPage(ctx, client, page)
 		if err != nil {
 			return nil, err
 		}

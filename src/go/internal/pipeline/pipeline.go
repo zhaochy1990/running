@@ -23,12 +23,18 @@ type StepDef struct {
 	Name              string
 	JobType           string
 	ContinueOnFailure bool
+	InputJSON         string
+	Continue          func(*job.Job) (string, bool)
+	ContinuationDelay func(*job.Job) time.Duration
+	Background        bool
 }
 
 // Def is a named linear pipeline.
 type Def struct {
-	Name  string
-	Steps []StepDef
+	Name     string
+	Steps    []StepDef
+	Managed  bool
+	FollowOn string
 }
 
 // Registry holds pipeline definitions, keyed by name.
@@ -136,6 +142,9 @@ func (o *Orchestrator) startPipeline(ctx context.Context, runID, name, userID, c
 	def, ok := o.reg.Get(name)
 	if !ok {
 		return "", fmt.Errorf("pipeline: unknown definition %q", name)
+	}
+	if def.Managed {
+		return "", fmt.Errorf("pipeline: definition %q requires managed start", name)
 	}
 	now := o.now()
 	steps := make([]job.PipelineStep, len(def.Steps))
@@ -247,6 +256,10 @@ const completionClaimTTL = 5 * time.Minute
 func (o *Orchestrator) OnJobCompleted(ctx context.Context, j *job.Job) error {
 	if j.PipelineRunID == "" {
 		return nil
+	}
+
+	if j.Managed {
+		return o.applyManagedResult(ctx, j)
 	}
 
 	var nextSpec *job.EnqueueSpec
@@ -363,6 +376,10 @@ func (o *Orchestrator) OnJobFailed(ctx context.Context, j *job.Job) error {
 	if j.PipelineRunID == "" {
 		return nil
 	}
+	if j.Managed {
+		return o.applyManagedResult(ctx, j)
+	}
+
 	now := o.now()
 	var nextSpec *job.EnqueueSpec
 	changed, err := o.store.Mutate(ctx, j.PipelineRunID, func(run *job.PipelineRun) (bool, error) {

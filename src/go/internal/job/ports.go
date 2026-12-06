@@ -36,6 +36,21 @@ type PipelineStore interface {
 	Mutate(ctx context.Context, runID string, fn func(*PipelineRun) (changed bool, err error)) (changed bool, err error)
 }
 
+type ManagedPipelineTx interface {
+	CreateManaged(context.Context, *PipelineRun, *Job) error
+	CreateJob(context.Context, *Job) error
+	ReadJob(context.Context, string) (*Job, error)
+	MarkJobApplied(context.Context, string, time.Time) error
+}
+
+type ManagedPipelineStore interface {
+	ManagedPipelineTx
+	FindByIdempotencyKey(context.Context, string, string) (*PipelineRun, error)
+	MutateManaged(context.Context, string, func(*PipelineRun, ManagedPipelineTx) (bool, error)) error
+	ManagedPending(context.Context, time.Time, int) ([]*Job, error)
+	ManagedTerminal(context.Context, int) ([]*Job, error)
+}
+
 // Publisher publishes pointer messages onto the broker's three queues.
 // PublishRetry carries a per-message backoff before the message returns to the
 // work queue (RabbitMQ: TTL + dead-letter exchange).

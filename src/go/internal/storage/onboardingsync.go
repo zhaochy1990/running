@@ -138,6 +138,8 @@ const (
 
 // OnboardingSyncSession is one first-sync session for a user's current binding.
 type OnboardingSyncSession struct {
+	InitialRunID    string `gorm:"-"`
+	BackfillRunID   string `gorm:"-"`
 	SessionID       string `gorm:"column:session_id;type:char(36);primaryKey"`
 	UserID          string `gorm:"column:user_id;type:char(36);not null;index"`
 	Provider        string `gorm:"column:provider;type:varchar(32);not null"`
@@ -503,6 +505,16 @@ func (s *Store) claimOrCreateOnboardingSyncSession(ctx context.Context, spec Onb
 			return ErrOnboardingSyncStaleBinding
 		}
 		rev := binding.Revision
+		owner := &Store{db: tx}
+		run, err := owner.PipelineRunByIdempotencyKey(ctx, uid, onboardingPipelineKey(rev))
+		if err == nil {
+			sess, err := owner.onboardingPipelineSession(ctx, run)
+			out.Session, out.Claimed = sess, sess != nil
+			return err
+		}
+		if !job.IsNotFound(err) {
+			return err
+		}
 
 		// Supersede any session bound to an older revision (rebind isolation).
 		if err := tx.Model(&OnboardingSyncSession{}).
@@ -602,10 +614,32 @@ func (s *Store) GetOnboardingSyncSession(ctx context.Context, userID string) (*O
 	if err != nil {
 		return nil, err
 	}
+	binding, err := s.GetWatchBinding(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+	if binding != nil && binding.Provider != nil {
+		run, err := s.PipelineRunByIdempotencyKey(ctx, uid, onboardingPipelineKey(binding.Revision))
+		if err == nil {
+			sess, err := s.onboardingPipelineSession(ctx, run)
+			if sess != nil && sess.State == OnboardingSyncStateSuperseded {
+				return nil, nil
+			}
+			return sess, err
+		}
+		if !job.IsNotFound(err) {
+			return nil, err
+		}
+	}
 	var sess OnboardingSyncSession
-	err = s.db.WithContext(ctx).
-		Where("user_id = ? AND state <> ?", uid, OnboardingSyncStateSuperseded).
-		Order("created_at DESC").First(&sess).Error
+	query := s.db.WithContext(ctx).Where("user_id = ? AND state <> ?", uid, OnboardingSyncStateSuperseded)
+	if binding != nil {
+		if binding.Provider == nil {
+			return nil, nil
+		}
+		query = query.Where("binding_revision = ?", binding.Revision)
+	}
+	err = query.Order("created_at DESC").First(&sess).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil
 	}
@@ -619,8 +653,18 @@ func (s *Store) GetOnboardingSyncSession(ctx context.Context, userID string) (*O
 func (s *Store) GetOnboardingSyncSessionByID(ctx context.Context, sessionID string) (*OnboardingSyncSession, error) {
 	var sess OnboardingSyncSession
 	err := s.db.WithContext(ctx).Where("session_id = ?", sessionID).First(&sess).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, nil
+	if errors.Is(err, gorm.ErrRecordNotFound) || err == nil && sess.State == OnboardingSyncStateSuperseded {
+		run, err := s.PipelineRunByID(ctx, sessionID)
+		if job.IsNotFound(err) {
+			if sess.SessionID != "" {
+				return &sess, nil
+			}
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		return s.onboardingPipelineSession(ctx, run)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("storage: get onboarding sync session by id: %w", err)

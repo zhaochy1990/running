@@ -28,6 +28,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/zhaochy1990/stride/internal/job"
 	"github.com/zhaochy1990/stride/internal/onboardingsync"
 	"github.com/zhaochy1990/stride/internal/provider"
@@ -109,7 +111,7 @@ func knownStage(stage string) bool {
 	case storage.OnboardingSyncStageRecentRaw,
 		storage.OnboardingSyncStageExtendedRaw,
 		storage.OnboardingSyncStageHistoricalRaw,
-		storage.OnboardingSyncStageAuxiliary:
+		storage.OnboardingSyncStageAuxiliary, storage.OnboardingSyncItemKindRaceDetection, storage.OnboardingSyncItemKindRouteShapes:
 		return true
 	}
 	return false
@@ -141,7 +143,7 @@ func New(cfg Config) job.Handler {
 				fmt.Errorf("onboardingrecent: session %s superseded by a rebind", in.SessionID))
 		}
 
-		if in.Stage == storage.OnboardingSyncStageAuxiliary {
+		if in.Stage == storage.OnboardingSyncStageAuxiliary || in.Stage == storage.OnboardingSyncItemKindRaceDetection || in.Stage == storage.OnboardingSyncItemKindRouteShapes {
 			return runAuxiliary(ctx, cfg, in, sess, hb)
 		}
 
@@ -171,9 +173,17 @@ func New(cfg Config) job.Handler {
 		if ttl <= 0 {
 			ttl = storage.DefaultWatchExecLeaseTTL
 		}
-		ps, err := cfg.Sessions.BeginWatchSyncSession(ctx, sess.UserID, prov.Info().Name, j.ID, ttl)
+		holder := j.ID
+		if j.Managed {
+			holder += ":" + uuid.NewString()
+		}
+		ps, err := cfg.Sessions.BeginWatchSyncSession(ctx, sess.UserID, prov.Info().Name, holder, ttl)
 		if err != nil {
 			return "", err // ErrLeaseHeld or a store fault -> retryable
+		}
+		if ps.BindingRevision != sess.BindingRevision {
+			_ = cfg.Sessions.ReleaseWatchExecLease(context.WithoutCancel(ctx), sess.UserID, ps.Holder, ps.LeaseToken)
+			return "", job.NewPermanentError("binding_revision_changed", errors.New("watch binding revision changed"))
 		}
 		ctx = storage.WithPublishSession(ctx, ps)
 		stopRenew := make(chan struct{})

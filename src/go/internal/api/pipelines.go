@@ -1,14 +1,17 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/zhaochy1990/stride/internal/job"
+	"github.com/zhaochy1990/stride/internal/storage"
 )
 
 // startPipeline godoc
@@ -222,6 +225,23 @@ func (s *Service) listAdminPipelineRuns(c *gin.Context) {
 	for i, r := range runs {
 		resp.Runs[i] = toRunStateResponse(r)
 	}
+	if detail, ok := s.runsAdminList.(onboardingPipelineAdminStore); ok {
+		var parents []string
+		for _, r := range runs {
+			if r.Managed && r.Name == storage.OnboardingInitialPipeline {
+				parents = append(parents, r.RunID)
+			}
+		}
+		ids, err := detail.PipelineSuccessorIDs(c.Request.Context(), parents)
+		if err != nil {
+			s.log.Error("list onboarding pipeline successors failed", zapErr(err))
+			c.JSON(http.StatusInternalServerError, errorResponse{Error: "internal error"})
+			return
+		}
+		for i, r := range runs {
+			resp.Runs[i].SuccessorRunID = ids[r.RunID]
+		}
+	}
 	c.JSON(http.StatusOK, resp)
 }
 
@@ -257,5 +277,70 @@ func (s *Service) getAdminPipelineRun(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, errorResponse{Error: "internal error"})
 		return
 	}
-	c.JSON(http.StatusOK, toRunStateResponse(run))
+	resp := toRunStateResponse(run)
+	if run.Managed {
+		if detail, ok := s.runsAdminList.(onboardingPipelineAdminStore); ok {
+			if err := addOnboardingPipelineDetails(c.Request.Context(), detail, run, &resp); err != nil {
+				s.log.Error("get onboarding pipeline details failed", zapErr(err))
+				c.JSON(http.StatusInternalServerError, errorResponse{Error: "internal error"})
+				return
+			}
+		}
+	}
+	c.JSON(http.StatusOK, resp)
+}
+
+type onboardingPipelineAdminStore interface {
+	PipelineSuccessorIDs(context.Context, []string) (map[string]string, error)
+	PipelineJobs(context.Context, string, int) ([]*job.Job, error)
+	ListOnboardingSyncStageCoverage(context.Context, string) ([]*storage.OnboardingSyncStageCoverage, error)
+}
+
+func addOnboardingPipelineDetails(ctx context.Context, store onboardingPipelineAdminStore, run *job.PipelineRun, resp *runStateResponse) error {
+	rootID := run.ParentRunID
+	if run.Name == storage.OnboardingInitialPipeline {
+		rootID = run.RunID
+		ids, err := store.PipelineSuccessorIDs(ctx, []string{rootID})
+		if err != nil {
+			return err
+		}
+		resp.SuccessorRunID = ids[run.RunID]
+	}
+	if rootID == "" {
+		return nil
+	}
+	covs, err := store.ListOnboardingSyncStageCoverage(ctx, rootID)
+	if err != nil {
+		return err
+	}
+	jobs, err := store.PipelineJobs(ctx, run.RunID, 100)
+	if err != nil {
+		return err
+	}
+	coverages := make(map[string]*storage.OnboardingSyncStageCoverage, len(covs))
+	for _, c := range covs {
+		coverages[c.Stage] = c
+	}
+	now := time.Now()
+	for i := range resp.Steps {
+		step := &resp.Steps[i]
+		if cov := coverages[step.Name]; cov != nil {
+			step.TargetFrom, step.TargetTo = cov.TargetFrom, cov.TargetTo
+			step.ScannedFrom, step.ScannedTo = cov.ScannedFrom, cov.ScannedTo
+			step.ObservedFrom, step.ObservedTo = cov.ObservedFrom, cov.ObservedTo
+			if cov.JobID != nil {
+				step.CheckpointAt = &cov.UpdatedAt
+			}
+		}
+		for _, j := range jobs {
+			if j.StepName != step.Name || len(step.Jobs) >= 10 {
+				continue
+			}
+			step.Jobs = append(step.Jobs, pipelineJobResponse{JobID: j.ID, Status: j.Status, ChunkSeq: j.ChunkSeq, CreatedAt: j.CreatedAt, CompletedAt: j.CompletedAt, ErrorMessage: j.ErrorMessage})
+			if j.ID == step.JobID && j.Status == job.StatusQueued && j.AvailableAt != nil && j.AvailableAt.After(now) {
+				step.Outcome = "waiting_recovery"
+			}
+		}
+	}
+	return nil
 }

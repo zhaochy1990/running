@@ -302,7 +302,7 @@ func topUpRecentRaw(ctx context.Context, cfg Config, j *job.Job, hb job.Heartbea
 	if err != nil {
 		return err
 	}
-	synthetic := &job.Job{ID: j.ID, UserID: sess.UserID, InputJSON: string(input)}
+	synthetic := &job.Job{ID: j.ID, UserID: sess.UserID, InputJSON: string(input), Managed: j.Managed}
 	resJSON, err := cfg.RawStage(ctx, synthetic, func(stage string, pct int) error {
 		return hb("topup:"+stage, pct)
 	})

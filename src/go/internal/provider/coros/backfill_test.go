@@ -9,8 +9,11 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/zhaochy1990/stride/internal/provider"
 	"github.com/zhaochy1990/stride/internal/storage"
@@ -137,6 +140,155 @@ func TestSyncBackfillRange_ChunkBudgetCheckpointResume(t *testing.T) {
 	}
 	if n := len(fw.activities); n != 25 {
 		t.Errorf("stored after chunk 2 = %d, want 25", n)
+	}
+}
+
+type backfillFixtureEntry struct {
+	id  string
+	day string
+}
+
+func backfillFixture(count int) []backfillFixtureEntry {
+	entries := make([]backfillFixtureEntry, count)
+	end, _ := time.Parse(time.DateOnly, "2026-08-18")
+	for i := range entries {
+		entries[i] = backfillFixtureEntry{
+			id:  fmt.Sprintf("L%d", i),
+			day: end.AddDate(0, 0, -i/3).Format(time.DateOnly),
+		}
+	}
+	return entries
+}
+
+type backfillPageCounter struct {
+	*countingMux
+	secondPage atomic.Int64
+}
+
+func (m *backfillPageCounter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/activity/query" && r.URL.Query().Get("pageNumber") == "2" {
+		m.secondPage.Add(1)
+	}
+	m.countingMux.ServeHTTP(w, r)
+}
+
+func loadBackfillFixture(m *rangeMux, entries []backfillFixtureEntry) {
+	m.pages = nil
+	for page := range slices.Chunk(entries, rangePageSize) {
+		var items []string
+		for _, e := range page {
+			items = append(items, listItemJSON(e.id, compactDate(e.day), 100))
+			m.detailFor[e.id] = detailBody(e.day)
+		}
+		m.pages = append(m.pages, strings.Join(items, ","))
+	}
+}
+
+func importBackfillFixture(t *testing.T, entries []backfillFixtureEntry, withPageHint bool) (int64, int64) {
+	t.Helper()
+	writer := newFakeWriter()
+	m := &countingMux{rangeMux: newRangeMux()}
+	loadBackfillFixture(m.rangeMux, entries)
+	p := newTestProvider(t, m, writer)
+	win := provider.DayWindow{From: "2026-01-01", To: "2026-08-18"}
+	input := provider.BackfillRangeOptions{Activities: &win, Budget: provider.BackfillBudget{MaxActivityFetches: 20}}
+	for range 25 {
+		rep, err := p.SyncBackfillRange(context.Background(), testUID, input, nil)
+		if err != nil || rep.Activities == nil {
+			t.Fatalf("backfill = %+v, err = %v", rep, err)
+		}
+		if rep.Activities.Fetches > 20 {
+			t.Fatalf("chunk exceeded detail request budget: %+v", rep.Activities)
+		}
+		if rep.Activities.Done {
+			for _, e := range entries {
+				if _, ok := writer.activities[e.id]; !ok {
+					t.Fatalf("activity %s missing at completion", e.id)
+				}
+			}
+			if got := len(writer.activities); got != len(entries) {
+				t.Fatalf("stored %d activities, want %d", got, len(entries))
+			}
+			return m.listCalls.Load(), m.details.Load()
+		}
+		checkpoint := parseActCheckpoint(rep.Activities.Checkpoint)
+		if !withPageHint {
+			checkpoint = backfillCheckpoint{day: checkpoint.day}
+		}
+		input.ActivitiesCheckpoint = checkpoint.encode()
+	}
+	t.Fatal("backfill did not finish within 25 chunks")
+	return 0, 0
+}
+
+func TestSyncBackfillRange_PageHintReducesListRequests(t *testing.T) {
+	entries := backfillFixture(263)
+	baselineLists, baselineDetails := importBackfillFixture(t, entries, false)
+	hintLists, hintDetails := importBackfillFixture(t, entries, true)
+	t.Logf("%d activities: list requests %d → %d, detail requests %d → %d", len(entries), baselineLists, hintLists, baselineDetails, hintDetails)
+	if hintLists*4 > baselineLists*3 {
+		t.Fatalf("expected the page checkpoint to cut list requests by at least 25%%, got %d vs %d", hintLists, baselineLists)
+	}
+	if baselineDetails != int64(len(entries)) || hintDetails != baselineDetails {
+		t.Fatal("each activity should be fetched exactly once regardless of the checkpoint format")
+	}
+}
+
+func TestSyncBackfillRange_PageHintRechecksChangedList(t *testing.T) {
+	for _, change := range []string{"head_shift", "overlap_shift", "later_disorder", "earlier_insert"} {
+		t.Run(change, func(t *testing.T) {
+			entries := backfillFixture(223)
+			writer := newFakeWriter()
+			m := &backfillPageCounter{countingMux: &countingMux{rangeMux: newRangeMux()}}
+			loadBackfillFixture(m.rangeMux, entries)
+			p := newTestProvider(t, m, writer)
+			win := provider.DayWindow{From: "2026-01-01", To: "2026-08-18"}
+			input := provider.BackfillRangeOptions{Activities: &win, Budget: provider.BackfillBudget{MaxActivityFetches: 20}}
+			for range 6 {
+				rep, err := p.SyncBackfillRange(context.Background(), testUID, input, nil)
+				if err != nil || rep.Activities == nil || rep.Activities.Done {
+					t.Fatalf("backfill = %+v, err = %v", rep, err)
+				}
+				input.ActivitiesCheckpoint = rep.Activities.Checkpoint
+			}
+			cp := parseActCheckpoint(input.ActivitiesCheckpoint)
+			if cp.page < 4 {
+				t.Fatalf("expected a deep overlap page after six chunks, checkpoint = %+v", cp)
+			}
+			switch change {
+			case "head_shift":
+				entries = slices.Insert(entries, 0, backfillFixtureEntry{"L-new", entries[0].day})
+			case "overlap_shift":
+				i := (cp.page-1)*rangePageSize + 2
+				entries = slices.Insert(entries, i, backfillFixtureEntry{"L-new", entries[i].day})
+			case "later_disorder":
+				i := cp.page*rangePageSize + 2
+				entries = slices.Insert(entries, i, backfillFixtureEntry{"L-new", entries[0].day})
+			case "earlier_insert":
+				entries[3*rangePageSize+1].id = "L-new"
+			}
+			loadBackfillFixture(m.rangeMux, entries)
+			previousSecondPage := m.secondPage.Load()
+			for i := range 20 {
+				rep, err := p.SyncBackfillRange(context.Background(), testUID, input, nil)
+				if err != nil || rep.Activities == nil {
+					t.Fatalf("backfill = %+v, err = %v", rep, err)
+				}
+				if i == 0 && change != "earlier_insert" && m.secondPage.Load() == previousSecondPage {
+					t.Fatal("expected a failed page validation to fall back to scanning past page 2")
+				}
+				if rep.Activities.Done {
+					for _, e := range entries {
+						if _, ok := writer.activities[e.id]; !ok {
+							t.Fatalf("activity %s missing from changed list after reconciliation", e.id)
+						}
+					}
+					return
+				}
+				input.ActivitiesCheckpoint = rep.Activities.Checkpoint
+			}
+			t.Fatal("backfill did not complete after list changed")
+		})
 	}
 }
 

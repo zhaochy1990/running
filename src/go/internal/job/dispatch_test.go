@@ -157,7 +157,12 @@ func leaseIsStale(j *Job, olderThan time.Time) bool {
 func (s *fakeStore) snapshot(id string) *Job {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.rows[id]
+	j := s.rows[id]
+	if j == nil {
+		return nil
+	}
+	copy := *j
+	return &copy
 }
 
 type fakePublisher struct {

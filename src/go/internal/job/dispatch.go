@@ -136,9 +136,10 @@ func (d *Dispatcher) Dispatch(ctx context.Context, m Message) error {
 	}
 
 	handler, ok := d.registry.Handler(j.Type)
-	if !ok {
+	if !ok && !j.Managed {
 		d.log.Error("no handler for job type", zap.String("job_id", j.ID), zap.String("type", j.Type))
-		return d.finishFailed(ctx, j, "no_handler", "no handler registered for job type "+j.Type)
+		_, err := d.finishFailed(ctx, j, "no_handler", "no handler registered for job type "+j.Type)
+		return err
 	}
 
 	// Claim is compare-and-swap in the durable store. Duplicate broker pointers
@@ -149,6 +150,11 @@ func (d *Dispatcher) Dispatch(ctx context.Context, m Message) error {
 	}
 	if !claimed {
 		return nil
+	}
+	if !ok {
+		d.log.Error("no handler for job type", zap.String("job_id", j.ID), zap.String("type", j.Type))
+		_, err := d.finishFailed(ctx, j, "no_handler", "no handler registered for job type "+j.Type)
+		return err
 	}
 
 	// Reflect the running state on the owning pipeline run (if any). Best-effort:
@@ -171,6 +177,12 @@ func (d *Dispatcher) Dispatch(ctx context.Context, m Message) error {
 
 	hb := func(stage string, pct int) error {
 		now := d.now()
+		if j.Managed {
+			_, err := d.managedTransition(ctx, j, JobTransition{
+				To: StatusRunning, Stage: &stage, ProgressPct: &pct, HeartbeatAt: &now,
+			})
+			return err
+		}
 		j.Stage = stage
 		j.ProgressPct = pct
 		j.UpdatedAt = now
@@ -181,7 +193,7 @@ func (d *Dispatcher) Dispatch(ctx context.Context, m Message) error {
 	// Renew the job's lease for as long as this process is running the handler,
 	// independent of handler progress, so a long silent fetch is still observably
 	// alive to the stale-running reclaim running on other replicas.
-	stopRenew := d.startLeaseRenewer(ctx, j.ID)
+	stopRenew := d.startLeaseRenewer(ctx, j)
 	result, herr := handler(ctx, j, hb)
 	stopRenew()
 	if herr == nil {
@@ -192,7 +204,7 @@ func (d *Dispatcher) Dispatch(ctx context.Context, m Message) error {
 
 // startLeaseRenewer refreshes jobID's lease on a ticker until the returned stop
 // func is called. A non-positive lease disables renewal.
-func (d *Dispatcher) startLeaseRenewer(ctx context.Context, jobID string) func() {
+func (d *Dispatcher) startLeaseRenewer(ctx context.Context, j *Job) func() {
 	if d.lease <= 0 {
 		return func() {}
 	}
@@ -211,13 +223,13 @@ func (d *Dispatcher) startLeaseRenewer(ctx context.Context, jobID string) func()
 				// A renewal is a running→running CAS: it touches only heartbeat_at/
 				// updated_at and refuses to act once another writer has moved the row
 				// off running. ErrStateChanged just means the job left running.
-				_, err := d.store.TransitionJob(rctx, jobID, JobTransition{
-					From:        statusPtr(StatusRunning),
-					To:          StatusRunning,
-					HeartbeatAt: &now,
-				})
+				tr := JobTransition{From: statusPtr(StatusRunning), To: StatusRunning, HeartbeatAt: &now}
+				if j.Managed {
+					tr.ClaimAttempt = &j.Attempts
+				}
+				_, err := d.store.TransitionJob(rctx, j.ID, tr)
 				if err != nil && !errors.Is(err, ErrStateChanged) {
-					d.log.Warn("lease renewal failed", zap.String("job_id", jobID), zap.Error(err))
+					d.log.Warn("lease renewal failed", zap.String("job_id", j.ID), zap.Error(err))
 				}
 			}
 		}
@@ -237,15 +249,29 @@ func (d *Dispatcher) finishDone(ctx context.Context, j *Job, result string) erro
 	wctx, cancel := durableCtx(ctx)
 	defer cancel()
 	now := d.now()
-	j.Status = StatusDone
-	j.ProgressPct = 100
-	j.ResultJSON = result
-	j.ErrorCode = ""
-	j.ErrorMessage = ""
-	j.CompletedAt = &now
-	j.UpdatedAt = now
-	if err := d.store.Update(wctx, j); err != nil {
-		return err
+	if j.Managed {
+		pct := 100
+		settled, err := d.managedTransition(wctx, j, JobTransition{
+			To: StatusDone, ProgressPct: &pct, ResultJSON: &result, ClearError: true, CompletedAt: &now,
+		})
+		if errors.Is(err, ErrStateChanged) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		j = settled
+	} else {
+		j.Status = StatusDone
+		j.ProgressPct = 100
+		j.ResultJSON = result
+		j.ErrorCode = ""
+		j.ErrorMessage = ""
+		j.CompletedAt = &now
+		j.UpdatedAt = now
+		if err := d.store.Update(wctx, j); err != nil {
+			return err
+		}
 	}
 	if err := d.lifecycle.OnJobCompleted(wctx, j); err != nil {
 		// The job is durably done, but its pipeline transition or completion listener
@@ -259,7 +285,8 @@ func (d *Dispatcher) finishDone(ctx context.Context, j *Job, result string) erro
 
 func (d *Dispatcher) handleFailure(ctx context.Context, j *Job, m Message, herr error) error {
 	if pe, ok := AsPermanent(herr); ok {
-		return d.finishFailed(ctx, j, pe.Code, pe.Error())
+		_, err := d.finishFailed(ctx, j, pe.Code, pe.Error())
+		return err
 	}
 	wctx, cancel := durableCtx(ctx)
 	defer cancel()
@@ -267,23 +294,38 @@ func (d *Dispatcher) handleFailure(ctx context.Context, j *Job, m Message, herr 
 	decision := DecideFailure(j.Attempts, d.policy.MaxAttempts, d.policy.BaseBackoff, d.policy.MaxBackoff)
 	switch decision.Outcome {
 	case OutcomeRetry:
-		j.Status = StatusQueued
-		j.ErrorCode = RetryableErrorCode
-		j.ErrorMessage = herr.Error()
-		j.UpdatedAt = d.now()
-		if err := d.store.Update(wctx, j); err != nil {
-			if errors.Is(err, ErrStateChanged) {
-				return nil
-			}
-			return err
+		var updateErr error
+		if j.Managed {
+			next := d.now().Add(decision.Delay)
+			errCode, errMessage := RetryableErrorCode, herr.Error()
+			_, updateErr = d.managedTransition(wctx, j, JobTransition{
+				To: StatusQueued, ErrorCode: &errCode, ErrorMessage: &errMessage, AvailableAt: &next, ResetPublish: true,
+			})
+		} else {
+			j.Status = StatusQueued
+			j.ErrorCode = RetryableErrorCode
+			j.ErrorMessage = herr.Error()
+			j.UpdatedAt = d.now()
+			updateErr = d.store.Update(wctx, j)
+		}
+		if errors.Is(updateErr, ErrStateChanged) {
+			return nil
+		}
+		if updateErr != nil {
+			return updateErr
 		}
 		if err := d.publisher.PublishRetry(wctx, m, decision.Delay); err != nil {
-			return err // could not schedule retry -> redeliver
+			if !j.Managed {
+				return err
+			}
+			d.log.Warn("managed job retry awaits publication", zap.String("job_id", j.ID), zap.Error(err))
+			return nil
 		}
 		d.log.Warn("job failed, scheduled retry", zap.String("job_id", j.ID), zap.Int("attempts", j.Attempts), zap.Duration("backoff", decision.Delay), zap.Error(herr))
 		return nil
 	default: // OutcomePoison
-		if err := d.finishFailed(ctx, j, "poison", herr.Error()); err != nil {
+		settled, err := d.finishFailed(ctx, j, "poison", herr.Error())
+		if err != nil || !settled {
 			return err
 		}
 		if err := d.publisher.PublishPoison(wctx, m); err != nil {
@@ -294,23 +336,42 @@ func (d *Dispatcher) handleFailure(ctx context.Context, j *Job, m Message, herr 
 	}
 }
 
-func (d *Dispatcher) finishFailed(ctx context.Context, j *Job, code, msg string) error {
+func (d *Dispatcher) finishFailed(ctx context.Context, j *Job, code, msg string) (bool, error) {
 	wctx, cancel := durableCtx(ctx)
 	defer cancel()
 	now := d.now()
-	j.Status = StatusFailed
-	j.ErrorCode = code
-	j.ErrorMessage = msg
-	j.CompletedAt = &now
-	j.UpdatedAt = now
-	if err := d.store.Update(wctx, j); err != nil {
-		return err
+	if j.Managed {
+		settled, err := d.managedTransition(wctx, j, JobTransition{
+			To: StatusFailed, ErrorCode: &code, ErrorMessage: &msg, CompletedAt: &now,
+		})
+		if errors.Is(err, ErrStateChanged) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		j = settled
+	} else {
+		j.Status = StatusFailed
+		j.ErrorCode = code
+		j.ErrorMessage = msg
+		j.CompletedAt = &now
+		j.UpdatedAt = now
+		if err := d.store.Update(wctx, j); err != nil {
+			return false, err
+		}
 	}
 	if err := d.lifecycle.OnJobFailed(wctx, j); err != nil {
-		return err
+		return false, err
 	}
 	d.failed.Add(1)
-	return nil
+	return true, nil
+}
+
+func (d *Dispatcher) managedTransition(ctx context.Context, j *Job, tr JobTransition) (*Job, error) {
+	tr.From = statusPtr(StatusRunning)
+	tr.ClaimAttempt = &j.Attempts
+	return d.store.TransitionJob(ctx, j.ID, tr)
 }
 
 // statusPtr returns a pointer to s, for a JobTransition guard field.
@@ -358,15 +419,22 @@ func (d *Dispatcher) ReclaimStale(ctx context.Context, lease time.Duration) (int
 
 // requeueStale re-enqueues a stale job that still has attempts remaining.
 func (d *Dispatcher) requeueStale(ctx context.Context, j *Job, cutoff, now time.Time) error {
-	if _, err := d.store.TransitionJob(ctx, j.ID, JobTransition{
-		From:        statusPtr(StatusRunning),
-		To:          StatusQueued,
-		LeaseBefore: &cutoff,
-		HeartbeatAt: &now,
-	}); err != nil {
+	transition := JobTransition{
+		From: statusPtr(StatusRunning), To: StatusQueued, LeaseBefore: &cutoff, HeartbeatAt: &now,
+	}
+	if j.Managed {
+		transition.ClaimAttempt = &j.Attempts
+		transition.AvailableAt = &now
+		transition.ResetPublish = true
+	}
+	if _, err := d.store.TransitionJob(ctx, j.ID, transition); err != nil {
 		return err
 	}
 	if err := d.publisher.PublishWork(ctx, Message{JobID: j.ID, UserID: j.UserID}); err != nil {
+		if j.Managed {
+			d.log.Warn("managed stale job awaits publication", zap.String("job_id", j.ID), zap.Error(err))
+			return nil
+		}
 		// Queued without a pointer. Put it back to running with a fresh lease so
 		// the next sweep retries instead of stranding it queued forever.
 		if _, rerr := d.store.TransitionJob(ctx, j.ID, JobTransition{
@@ -387,14 +455,14 @@ func (d *Dispatcher) requeueStale(ctx context.Context, j *Job, cutoff, now time.
 func (d *Dispatcher) failStale(ctx context.Context, j *Job, cutoff, now time.Time) error {
 	code := "stale_running"
 	message := "worker lost mid-run and the attempt budget is spent"
-	failed, err := d.store.TransitionJob(ctx, j.ID, JobTransition{
-		From:         statusPtr(StatusRunning),
-		To:           StatusFailed,
-		LeaseBefore:  &cutoff,
-		ErrorCode:    &code,
-		ErrorMessage: &message,
-		CompletedAt:  &now,
-	})
+	transition := JobTransition{
+		From: statusPtr(StatusRunning), To: StatusFailed, LeaseBefore: &cutoff,
+		ErrorCode: &code, ErrorMessage: &message, CompletedAt: &now,
+	}
+	if j.Managed {
+		transition.ClaimAttempt = &j.Attempts
+	}
+	failed, err := d.store.TransitionJob(ctx, j.ID, transition)
 	if err != nil {
 		return err
 	}
