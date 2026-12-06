@@ -300,7 +300,7 @@ func TestE2E_PointsShop_RedeemShipAndReplay(t *testing.T) {
 	}
 	code, deleted := e.send(t, http.MethodGet, "/api/admin/points/redemptions?deleted=true", admin, nil)
 	deletedRows, _ := deleted["redemptions"].([]any)
-	if code != http.StatusOK || len(deletedRows) == 0 || deletedRows[0].(map[string]any)["id"] != orderID {
+	if code != http.StatusOK || deleted["deleted"] != true || len(deletedRows) == 0 || deletedRows[0].(map[string]any)["id"] != orderID {
 		t.Fatalf("deleted orders = %d %v, want %s first", code, deleted, orderID)
 	}
 

@@ -246,6 +246,7 @@ type adminRedemptionResponse struct {
 type adminRedemptionsResponse struct {
 	Redemptions []adminRedemptionResponse `json:"redemptions"`
 	NextCursor  *string                   `json:"next_cursor"`
+	Deleted     bool                      `json:"deleted,omitempty"`
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -927,23 +928,21 @@ func (p *pointsRoutes) upload(c *gin.Context) {
 // Admin handlers: orders
 // ─────────────────────────────────────────────────────────────────────────────
 
-// adminListRedemptions serves GET /api/admin/points/redemptions?status=&limit&cursor
-// — the fulfillment queue, newest first, optionally filtered to one state.
-//
-//	@Summary		List redemption orders (admin)
-//	@Description	Returns redemption orders newest-first with an opaque next_cursor, optionally filtered by status (pending_shipment|shipped).
-//	@Tags			points-admin
-//	@Produce		json
-//	@Param			status	query	string	false	"Status filter (pending_shipment|shipped)"
-//	@Param			limit	query	int		false	"Page size (1-50; default 50)"
-//	@Param			cursor	query	string	false	"Opaque page cursor"
-//	@Success		200		{object}	adminRedemptionsResponse
-//	@Failure		400		{object}	errorResponse
-//	@Failure		403		{object}	errorResponse
-//	@Failure		422		{object}	errorResponse
-//	@Failure		500		{object}	errorResponse
-//	@Security		BearerAuth
-//	@Router			/api/admin/points/redemptions [get]
+// @Summary		List redemption orders (admin)
+// @Description	Orders are grouped by pending_shipment, pending_payment, shipped, cancelled, newest first within each status. Deleted orders are excluded unless deleted=true. Use the same filters with the returned next_cursor.
+// @Tags			points-admin
+// @Produce		json
+// @Param			status	query	string	false	"Order status" Enums(pending_shipment, pending_payment, shipped, cancelled)
+// @Param			deleted	query	boolean	false	"List only deleted orders" default(false)
+// @Param			limit	query	int		false	"Page size (1-50; default 50)"
+// @Param			cursor	query	string	false	"Opaque page cursor"
+// @Success		200		{object}	adminRedemptionsResponse
+// @Failure		400		{object}	errorResponse
+// @Failure		403		{object}	errorResponse
+// @Failure		422		{object}	errorResponse
+// @Failure		500		{object}	errorResponse
+// @Security		BearerAuth
+// @Router			/api/admin/points/redemptions [get]
 func (p *pointsRoutes) adminListRedemptions(c *gin.Context) {
 	if !requireAdmin(c) {
 		return
@@ -975,14 +974,36 @@ func (p *pointsRoutes) adminListRedemptions(c *gin.Context) {
 	if page.NextCursor != "" {
 		next = &page.NextCursor
 	}
-	c.JSON(http.StatusOK, adminRedemptionsResponse{Redemptions: items, NextCursor: next})
+	c.JSON(http.StatusOK, adminRedemptionsResponse{Redemptions: items, NextCursor: next, Deleted: deleted == "true"})
 }
 
+// @Summary		Soft-delete a redemption order (admin)
+// @Description	Moves a shipped or cancelled order to the admin deleted list. Repeated requests are safe. Order history, payment, points and inventory are preserved.
+// @Tags			points-admin
+// @Param			id	path	string	true	"Order id"
+// @Success		204
+// @Failure		403	{object}	errorResponse
+// @Failure		404	{object}	errorResponse
+// @Failure		409	{object}	errorResponse
+// @Failure		500	{object}	errorResponse
+// @Security		BearerAuth
+// @Router			/api/admin/points/redemptions/{id} [delete]
 func (p *pointsRoutes) adminDeleteRedemption(c *gin.Context) {
 	now := time.Now().UTC()
 	p.setRedemptionDeleted(c, &now)
 }
 
+// @Summary		Restore a redemption order (admin)
+// @Description	Moves a shipped or cancelled order from the admin deleted list to the regular list. Repeated requests are safe.
+// @Tags			points-admin
+// @Param			id	path	string	true	"Order id"
+// @Success		204
+// @Failure		403	{object}	errorResponse
+// @Failure		404	{object}	errorResponse
+// @Failure		409	{object}	errorResponse
+// @Failure		500	{object}	errorResponse
+// @Security		BearerAuth
+// @Router			/api/admin/points/redemptions/{id}/restore [post]
 func (p *pointsRoutes) adminRestoreRedemption(c *gin.Context) {
 	p.setRedemptionDeleted(c, nil)
 }

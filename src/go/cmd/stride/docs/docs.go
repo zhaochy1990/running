@@ -1723,7 +1723,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Returns redemption orders newest-first with an opaque next_cursor, optionally filtered by status (pending_shipment|shipped).",
+                "description": "Orders are grouped by pending_shipment, pending_payment, shipped, cancelled, newest first within each status. Deleted orders are excluded unless deleted=true. Use the same filters with the returned next_cursor.",
                 "produces": [
                     "application/json"
                 ],
@@ -1733,9 +1733,22 @@ const docTemplate = `{
                 "summary": "List redemption orders (admin)",
                 "parameters": [
                     {
+                        "enum": [
+                            "pending_shipment",
+                            "pending_payment",
+                            "shipped",
+                            "cancelled"
+                        ],
                         "type": "string",
-                        "description": "Status filter (pending_shipment|shipped)",
+                        "description": "Order status",
                         "name": "status",
+                        "in": "query"
+                    },
+                    {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "List only deleted orders",
+                        "name": "deleted",
                         "in": "query"
                     },
                     {
@@ -1772,6 +1785,110 @@ const docTemplate = `{
                     },
                     "422": {
                         "description": "Unprocessable Entity",
+                        "schema": {
+                            "$ref": "#/definitions/api.errorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/api.errorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/admin/points/redemptions/{id}": {
+            "delete": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Moves a shipped or cancelled order to the admin deleted list. Repeated requests are safe. Order history, payment, points and inventory are preserved.",
+                "tags": [
+                    "points-admin"
+                ],
+                "summary": "Soft-delete a redemption order (admin)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Order id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "No Content"
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.errorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/api.errorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "schema": {
+                            "$ref": "#/definitions/api.errorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/api.errorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/admin/points/redemptions/{id}/restore": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Moves a shipped or cancelled order from the admin deleted list to the regular list. Repeated requests are safe.",
+                "tags": [
+                    "points-admin"
+                ],
+                "summary": "Restore a redemption order (admin)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Order id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "No Content"
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.errorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/api.errorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
                         "schema": {
                             "$ref": "#/definitions/api.errorResponse"
                         }
@@ -10293,6 +10410,9 @@ const docTemplate = `{
         "api.adminRedemptionsResponse": {
             "type": "object",
             "properties": {
+                "deleted": {
+                    "type": "boolean"
+                },
                 "next_cursor": {
                     "type": "string"
                 },
