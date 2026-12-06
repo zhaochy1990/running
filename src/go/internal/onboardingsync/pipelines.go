@@ -45,7 +45,7 @@ func RegisterPipelines(reg *pipeline.Registry) {
 	shapes.ContinueOnFailure = true
 	reg.MustRegister(pipeline.Def{Name: storage.OnboardingBackfillPipeline, Managed: true, Steps: []pipeline.StepDef{
 		{Name: storage.OnboardingSyncStageRecentAnalysis, JobType: catalog.JobTypeOnboardingRecentAnalysis,
-			InputJSON: stageInputJSON(storage.OnboardingSyncStageRecentAnalysis)},
+			InputJSON: stageInputJSON(storage.OnboardingSyncStageRecentAnalysis), Continue: continueAnalysisWait, ContinuationDelay: analysisWaitDelay},
 		backfill(storage.OnboardingSyncStageExtendedRaw),
 		backfill(storage.OnboardingSyncStageHistoricalRaw),
 		{Name: analysisRefreshStep, JobType: catalog.JobTypeOnboardingRecentAnalysis, Background: true,
@@ -53,9 +53,9 @@ func RegisterPipelines(reg *pipeline.Registry) {
 		backfill(raceDetectionStep),
 		shapes,
 		{Name: calibrationStep, JobType: catalog.JobTypeHistoricalCalibrationRecompute, Background: true,
-			InputJSON: `{"run_id":"","chunk_seq":0,"request":true}`, Continue: continueHistoricalStage, ContinuationDelay: historicalContinuationDelay},
+			InputJSON: `{"run_id":"","chunk_seq":0,"request":true}`, Continue: continueHistoricalStage, ContinuationDelay: historicalContinuationDelay, Rewind: rewindHistoricalInputs},
 		{Name: metricsStep, JobType: catalog.JobTypeHistoricalMetricsRecompute, Background: true,
-			InputJSON: `{"run_id":"","chunk_seq":0,"request":true}`, Continue: continueHistoricalStage, ContinuationDelay: historicalContinuationDelay},
+			InputJSON: `{"run_id":"","chunk_seq":0,"request":true}`, Continue: continueHistoricalStage, ContinuationDelay: historicalContinuationDelay, Rewind: rewindHistoricalInputs},
 	}})
 }
 
@@ -79,6 +79,7 @@ type historicalStepResult struct {
 	CalibrationRunID string `json:"calibration_run_id,omitempty"`
 	ChunkSeq         int    `json:"chunk_seq,omitempty"`
 	Reason           string `json:"reason,omitempty"`
+	SupersedeReason  string `json:"supersede_reason,omitempty"`
 	AnalysisDay      string `json:"as_of_day,omitempty"`
 }
 
@@ -169,6 +170,7 @@ func ManagedStageHandler(store *storage.Store, orchestrator *pipeline.Orchestrat
 		if sess == nil || sess.UserID != j.UserID || sess.State == storage.OnboardingSyncStateSuperseded {
 			return `{"status":"superseded","reason":"binding_revision_changed"}`, nil
 		}
+		ctx = storage.WithManagedOnboardingWrite(ctx, j, sess.BindingRevision)
 		items, from, to, err := managedStageItems(sess, input.Stage)
 		if err != nil {
 			return "", job.NewPermanentError("bad_payload", err)
@@ -186,6 +188,9 @@ func ManagedStageHandler(store *storage.Store, orchestrator *pipeline.Orchestrat
 			}
 		}
 		result, err := next(ctx, j, hb)
+		if errors.Is(err, storage.ErrOnboardingAnalysisInputsChanged) && j.StepName != "recent_analysis_coalesced" {
+			return `{"status":"waiting_analysis"}`, nil
+		}
 		if err != nil {
 			return "", err
 		}
@@ -199,6 +204,10 @@ func ManagedStageHandler(store *storage.Store, orchestrator *pipeline.Orchestrat
 		if err := recordStageResult(ctx, store, sess.SessionID, input.Stage, result, &j.ID); err != nil {
 			return "", err
 		}
+		log.Info("onboarding pipeline checkpoint committed", zap.String("run_id", j.PipelineRunID),
+			zap.String("initial_run_id", sess.InitialRunID), zap.String("step", j.StepName),
+			zap.Int("chunk_seq", j.ChunkSeq), zap.String("job_id", j.ID), zap.String("status", coverage.Status),
+			zap.Time("checkpoint_at", time.Now().UTC()))
 		if input.Stage == storage.OnboardingSyncStageExtendedRaw ||
 			input.Stage == storage.OnboardingSyncStageHistoricalRaw && coverage.Status == StageStatusInProgress {
 			if err := refreshRecentAnalysis(ctx, store, orchestrator, sess, j, coverage.Status != StageStatusInProgress); err != nil {
@@ -249,9 +258,9 @@ func refreshRecentAnalysis(ctx context.Context, store *storage.Store, orch *pipe
 		return nil
 	}
 	input, _ := json.Marshal(stageInput{SessionID: sess.SessionID, Stage: storage.OnboardingSyncStageRecentAnalysis})
-	key := fmt.Sprintf("%s:recent-analysis:%d", j.PipelineRunID, now.Unix()/int64(analysisRefreshWindow/time.Second))
+	key := fmt.Sprintf("pipeline:%s:recent-analysis:%d", j.PipelineRunID, now.Unix()/int64(analysisRefreshWindow/time.Second))
 	if milestone {
-		key = j.PipelineRunID + ":recent-analysis:" + j.StepName
+		key = "pipeline:" + j.PipelineRunID + ":recent-analysis:" + j.StepName
 	}
 	reserved, err := store.ClaimOnboardingAnalysisRefresh(ctx, sess.SessionID, &job.Job{
 		ID: uuid.NewString(), UserID: sess.UserID, PipelineRunID: j.PipelineRunID, Type: catalog.JobTypeOnboardingRecentAnalysis,
@@ -387,4 +396,35 @@ func continueAnalysisWait(j *job.Job) (string, bool) {
 
 func analysisWaitDelay(_ *job.Job) time.Duration {
 	return 5 * time.Second
+}
+
+func (s *Service) sweepManagedAnalysisRefresh(ctx context.Context) {
+	store, ok := s.store.(*storage.Store)
+	if !ok || s.pipelines == nil {
+		return
+	}
+	now := time.Now().UTC()
+	before := now.Add(-30 * time.Second)
+	candidates, err := store.DueOnboardingAnalysisRefresh(ctx, before, s.limit)
+	if err != nil {
+		s.log.Warn("onboarding pipeline analysis scan failed", zap.Error(err))
+		return
+	}
+	for _, candidate := range candidates {
+		if err := s.checkManagedAnalysisRefresh(ctx, store, candidate, before, now); err != nil {
+			s.log.Warn("onboarding pipeline analysis check failed", zap.String("run_id", candidate.BackfillRunID), zap.Error(err))
+		}
+	}
+}
+
+func (s *Service) checkManagedAnalysisRefresh(ctx context.Context, store *storage.Store, candidate storage.OnboardingAnalysisRefreshCandidate, before, now time.Time) error {
+	claimed, err := store.ClaimOnboardingAnalysisRefreshCheck(ctx, candidate.InitialRunID, before, now)
+	if err != nil || !claimed {
+		return err
+	}
+	sess, err := store.GetOnboardingSyncSessionByID(ctx, candidate.InitialRunID)
+	if err != nil || sess == nil || sess.Terminal() || sess.BackfillRunID != candidate.BackfillRunID {
+		return err
+	}
+	return refreshRecentAnalysis(ctx, store, s.pipelines, sess, &job.Job{PipelineRunID: candidate.BackfillRunID}, false)
 }

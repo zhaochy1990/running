@@ -141,6 +141,11 @@ func (o *onboardingSyncRoutes) postSync(c *gin.Context) {
 	} else {
 		_, err = o.svc.CreateOrClaim(ctx, uid, provider)
 	}
+	if errors.Is(err, storage.ErrOnboardingSyncStaleBinding) || errors.Is(err, storage.ErrOnboardingPipelineKeyConflict) {
+		o.log.Warn("onboarding sync claim conflict", zapErr(err))
+		c.JSON(http.StatusConflict, errorResponse{Error: "onboarding_sync_conflict"})
+		return
+	}
 	if err != nil {
 		o.log.Error("onboarding sync create/claim failed", zapErr(err))
 		c.JSON(http.StatusInternalServerError, errorResponse{Error: "internal error"})

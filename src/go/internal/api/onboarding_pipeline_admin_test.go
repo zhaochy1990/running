@@ -27,9 +27,16 @@ func (f *onboardingPipelineAdminFixture) PipelineSuccessorIDs(_ context.Context,
 	return successors, nil
 }
 
-func (f *onboardingPipelineAdminFixture) PipelineJobs(_ context.Context, runID string, limit int) ([]*job.Job, error) {
-	jobs := f.jobs[runID]
-	return jobs[:min(len(jobs), limit)], nil
+func (f *onboardingPipelineAdminFixture) PipelineRecentStepJobs(_ context.Context, runID string, limit int) ([]*job.Job, error) {
+	var jobs []*job.Job
+	perStep := make(map[string]int)
+	for _, j := range f.jobs[runID] {
+		if perStep[j.StepName] < limit {
+			jobs = append(jobs, j)
+			perStep[j.StepName]++
+		}
+	}
+	return jobs, nil
 }
 
 func (f *onboardingPipelineAdminFixture) ListOnboardingSyncStageCoverage(_ context.Context, rootID string) ([]*storage.OnboardingSyncStageCoverage, error) {
@@ -77,8 +84,8 @@ func TestAdminOnboardingPipelineContract(t *testing.T) {
 		},
 		jobs: map[string][]*job.Job{
 			backfill.RunID: {
-				{ID: "continuation", StepName: storage.OnboardingSyncStageHistoricalRaw, Status: job.StatusQueued, ChunkSeq: 7, AvailableAt: &available},
-				{ID: "previous-chunk", StepName: storage.OnboardingSyncStageHistoricalRaw, Status: job.StatusDone, ChunkSeq: 6, CompletedAt: &checkpoint},
+				{ID: "continuation", StepName: storage.OnboardingSyncStageHistoricalRaw, Managed: true, Status: job.StatusQueued, ChunkSeq: 7, AvailableAt: &available},
+				{ID: "previous-chunk", StepName: storage.OnboardingSyncStageHistoricalRaw, Managed: true, Status: job.StatusDone, ChunkSeq: 6, CompletedAt: &checkpoint},
 				{ID: "shape-job", StepName: "route_shapes", Status: job.StatusFailed, ErrorMessage: "shape rejected"},
 			},
 		},
@@ -133,7 +140,7 @@ func TestAdminOnboardingPipelineContract(t *testing.T) {
 			t.Errorf("historical coverage = %+v", raw)
 		}
 		if len(raw.Jobs) != 2 || raw.Jobs[0].JobID != "continuation" || raw.Jobs[0].Status != job.StatusQueued ||
-			raw.Jobs[1].JobID != "previous-chunk" || raw.Jobs[1].ChunkSeq != 6 || raw.Jobs[1].Status != job.StatusDone {
+			raw.Jobs[1].JobID != "previous-chunk" || (raw.Jobs[1].ChunkSeq == nil || *raw.Jobs[1].ChunkSeq != 6) || raw.Jobs[1].Status != job.StatusDone {
 			t.Errorf("historical jobs = %+v", raw.Jobs)
 		}
 		if shapes := history.Steps[1]; shapes.ErrorMessage != "shape rejected" || len(shapes.Jobs) != 1 || shapes.Jobs[0].ErrorMessage != shapes.ErrorMessage {

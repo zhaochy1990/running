@@ -49,6 +49,10 @@ func (s *Service) createJob(c *gin.Context) {
 	userID := resolveUserID(caller, body.UserID)
 	createdBy := resolveCreatedBy(caller)
 	idem := c.GetHeader("Idempotency-Key")
+	if reservedJobIdempotencyKey(idem) {
+		c.JSON(http.StatusBadRequest, errorResponse{Error: reservedIdempotencyKeyError})
+		return
+	}
 
 	// Idempotency fast path: a matching key returns the existing job (200).
 	if idem != "" {

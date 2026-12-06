@@ -3,6 +3,7 @@ package onboardingsync
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -418,5 +419,100 @@ func TestOnboardingPipelineMySQL_MigratesTerminalLegacyWithoutDispatch(t *testin
 	again, err := h.service.Retry(ctx, uid)
 	if err != nil || again.BackfillRunID != resumed.BackfillRunID || h.pub.count() != before+1 {
 		t.Fatalf("repeat retry=%+v err=%v messages=%d", again, err, h.pub.count())
+	}
+}
+
+func TestOnboardingPipelineMySQL_FencesLateWrites(t *testing.T) {
+	h := newOnboardingPipelineHarness(t)
+	ctx := t.Context()
+	sess := h.claim(t)
+	initial := h.run(t, sess.InitialRunID)
+	h.dispatch(t, initial.Steps[0].JobID, sess.UserID)
+	child := h.child(t, initial.RunID)
+	jobs := h.store.Jobs()
+	jobID := child.Steps[0].JobID
+	claim, ok, err := jobs.Claim(ctx, jobID, time.Now().UTC())
+	if err != nil || !ok {
+		t.Fatalf("first claim = %+v, %v, %v", claim, ok, err)
+	}
+	if err := h.runner.OnJobStarted(ctx, claim); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishOnboardingAnalysisFixture(ctx, h.store, sess); err != nil {
+		t.Fatal(err)
+	}
+	published, err := h.store.GetOnboardingRecentAnalysis(ctx, sess.SessionID)
+	if err != nil || published == nil {
+		t.Fatalf("prior publication = %+v, %v", published, err)
+	}
+	candidate := *published
+	candidate.ComputedAt = published.ComputedAt.Add(time.Minute)
+	now := time.Now().UTC()
+	asOf := timefmt.ShanghaiToday()
+	from := asOf.AddDate(0, 0, -AnalysisDigestLookbackDays).Format(time.DateOnly)
+	if err := h.store.UpsertActivity(ctx, &storage.Activity{UserID: sess.UserID, LabelID: "arrived-after-analysis",
+		SportType: 1, Date: asOf.AddDate(0, 0, -1).Add(time.Hour), SyncedAt: now, Provider: sess.Provider}, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.PublishManagedRecentAnalysis(ctx, claim, sess.BindingRevision, from, &candidate); !errors.Is(err, storage.ErrOnboardingAnalysisInputsChanged) {
+		t.Fatalf("outdated evidence publication error = %v", err)
+	}
+	got, err := h.store.GetOnboardingRecentAnalysis(ctx, sess.SessionID)
+	if err != nil || got == nil || !got.ComputedAt.Equal(published.ComputedAt) {
+		t.Fatalf("late publication changed existing result: %+v, %v", got, err)
+	}
+
+	items, err := h.store.ListOnboardingSyncWorkItems(ctx, sess.SessionID, storage.OnboardingSyncStageRecentRaw)
+	if err != nil || len(items) == 0 {
+		t.Fatalf("recent items = %+v, %v", items, err)
+	}
+	running := job.StatusRunning
+	if _, err := jobs.TransitionJob(ctx, jobID, job.JobTransition{From: &running, To: job.StatusQueued, ClaimAttempt: &claim.Attempts}); err != nil {
+		t.Fatal(err)
+	}
+	newClaim, ok, err := jobs.Claim(ctx, jobID, time.Now().UTC())
+	if err != nil || !ok || newClaim.Attempts != claim.Attempts+1 {
+		t.Fatalf("new claim = %+v, %v, %v", newClaim, ok, err)
+	}
+	stale := storage.WithManagedOnboardingWrite(ctx, claim, sess.BindingRevision)
+	if err := h.store.SaveOnboardingSyncWorkItemCheckpoint(stale, items[0].ID, "stale-checkpoint"); !errors.Is(err, job.ErrStateChanged) {
+		t.Fatalf("old attempt checkpoint error = %v", err)
+	}
+
+	if err := h.store.DeleteCredential(ctx, sess.UserID, sess.Provider); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.runner.OnJobStarted(ctx, newClaim); err != nil {
+		t.Fatal(err)
+	}
+	superseded := h.run(t, child.RunID)
+	if superseded.Outcome != "superseded" || superseded.Steps[0].Outcome != "superseded" ||
+		superseded.Steps[0].Status != job.StatusFailed || superseded.Steps[1].Outcome != "skipped" {
+		t.Fatalf("superseded state = %+v", superseded)
+	}
+	current := storage.WithManagedOnboardingWrite(ctx, newClaim, sess.BindingRevision)
+	if err := h.store.SaveOnboardingSyncWorkItemCheckpoint(current, items[0].ID, "rebound-checkpoint"); !errors.Is(err, storage.ErrOnboardingSyncStaleBinding) {
+		t.Fatalf("rebound checkpoint error = %v", err)
+	}
+}
+
+func TestOnboardingPipelineMySQL_KeepsJobHistoryForEveryStep(t *testing.T) {
+	h := newOnboardingPipelineHarness(t)
+	ctx := t.Context()
+	sess := h.claim(t)
+	initial := h.run(t, sess.InitialRunID)
+	h.dispatch(t, initial.Steps[0].JobID, sess.UserID)
+	child := h.child(t, initial.RunID)
+	now := time.Now().UTC().Add(time.Second)
+	for index := range 12 {
+		created := now.Add(time.Duration(index) * time.Second)
+		if err := h.store.Jobs().Create(ctx, &job.Job{ID: uuid.NewString(), PipelineRunID: child.RunID, StepName: storage.OnboardingSyncStageHistoricalRaw,
+			UserID: sess.UserID, Type: catalog.JobTypeOnboardingRecentSync, Status: job.StatusDone, Managed: true, ChunkSeq: index, CreatedAt: created, UpdatedAt: created}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := h.store.PipelineRecentStepJobs(ctx, child.RunID, 2)
+	if err != nil || len(got) != 3 || got[0].ChunkSeq != 11 || got[1].ChunkSeq != 10 || got[2].ID != child.Steps[0].JobID {
+		t.Fatalf("per-step history = %+v, %v", got, err)
 	}
 }

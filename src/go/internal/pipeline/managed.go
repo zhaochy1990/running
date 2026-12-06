@@ -14,6 +14,7 @@ import (
 
 const managedRecoveryBatch = 100
 const maxStepChunks = 5000
+const maxManagedRewinds = 4
 
 var ErrNoFailedStep = errors.New("pipeline has no failed step to retry")
 
@@ -108,6 +109,9 @@ func (o *Orchestrator) RetryManaged(ctx context.Context, runID string) error {
 		step.Status = job.StatusQueued
 		step.ErrorCode, step.ErrorMessage, step.Outcome, step.Reason = "", "", "", ""
 		if run.Status == job.StatusFailed {
+			if run.Reason == "rewind_limit" {
+				run.RewindsSinceRetry = 0
+			}
 			run.Status = job.StatusRunning
 			run.Outcome, run.Reason, run.ErrorMessage, run.CompletedAt = "", "", "", nil
 		}
@@ -182,12 +186,16 @@ func (o *Orchestrator) ReconcileManaged(ctx context.Context) error {
 func (o *Orchestrator) managedStepJob(run *job.PipelineRun, def StepDef, i int, input string, now time.Time) *job.Job {
 	step := &run.Steps[i]
 	step.JobID = o.newJob()
+	key := fmt.Sprintf("pipeline:%s:%d:%d:%d", run.RunID, i, step.RetryGeneration, step.ChunkSeq)
+	if run.RewindGeneration > 0 {
+		key += fmt.Sprintf(":rewind:%d", run.RewindGeneration)
+	}
 	return &job.Job{
 		ID: step.JobID, UserID: run.UserID, Type: step.JobType, Status: job.StatusQueued,
 		InputJSON: input, PipelineRunID: run.RunID, Managed: true, Background: def.Background,
 		StepName: step.Name, ChunkSeq: step.ChunkSeq, RetryGeneration: step.RetryGeneration,
-		IdempotencyKey: fmt.Sprintf("pipeline:%s:%d:%d:%d", run.RunID, i, step.RetryGeneration, step.ChunkSeq),
-		CreatedAt:      now, UpdatedAt: now,
+		RewindGeneration: run.RewindGeneration, IdempotencyKey: key,
+		CreatedAt: now, UpdatedAt: now,
 	}
 }
 
@@ -229,7 +237,8 @@ func (o *Orchestrator) applyManagedResult(ctx context.Context, delivered *job.Jo
 	if err == nil && next != nil {
 		o.log.Info("managed pipeline job reserved", zap.String("run_id", next.PipelineRunID),
 			zap.String("predecessor_job_id", delivered.ID), zap.String("job_id", next.ID),
-			zap.String("step", next.StepName), zap.Int("chunk_seq", next.ChunkSeq))
+			zap.String("step", next.StepName), zap.Int("chunk_seq", next.ChunkSeq),
+			zap.Int("rewind_generation", next.RewindGeneration))
 		o.publishManaged(ctx, next.ID)
 	}
 	return err
@@ -241,12 +250,18 @@ func (o *Orchestrator) advanceManaged(ctx context.Context, tx job.ManagedPipelin
 	step.ErrorCode, step.ErrorMessage = j.ErrorCode, j.ErrorMessage
 	step.Outcome, step.Reason = managedOutcome(j)
 	run.UpdatedAt = now
+	stepDef := def.Steps[i]
+	if i == run.CurrentStep && run.Status == job.StatusRunning && stepDef.Rewind != nil {
+		target, input, delay := stepDef.Rewind(j)
+		if target != "" {
+			return o.rewindManaged(ctx, tx, run, def, i, target, input, delay, now)
+		}
+	}
 	if step.Outcome == "superseded" {
 		run.Status, run.Outcome, run.Reason, run.CompletedAt = job.StatusFailed, step.Outcome, step.Reason, &now
 		step.Status = job.StatusFailed
 		return nil, nil
 	}
-	stepDef := def.Steps[i]
 	if j.Status == job.StatusDone && stepDef.Continue != nil {
 		continuation, more := stepDef.Continue(j)
 		if more && step.ChunkSeq < maxStepChunks-1 {
@@ -296,6 +311,66 @@ func (o *Orchestrator) advanceManaged(ctx context.Context, tx job.ManagedPipelin
 	}
 	child.ParentRunID = run.RunID
 	return first, tx.CreateManaged(ctx, child, first)
+}
+
+func (o *Orchestrator) rewindManaged(ctx context.Context, tx job.ManagedPipelineTx, run *job.PipelineRun, def Def, current int, targetName, input string, delay time.Duration, now time.Time) (*job.Job, error) {
+	target := -1
+	for i := 0; i <= current; i++ {
+		if run.Steps[i].Name == targetName {
+			target = i
+			break
+		}
+	}
+	if target < 0 {
+		failManagedRewind(run, current, "rewind_invalid_target", fmt.Sprintf("cannot rewind pipeline to step %q", targetName), now)
+		return nil, nil
+	}
+	if run.RewindsSinceRetry >= maxManagedRewinds {
+		failManagedRewind(run, current, "rewind_limit", "automatic rewind budget exhausted; retry the pipeline step to continue", now)
+		return nil, nil
+	}
+
+	step := def.Steps[target]
+	upstream := ""
+	if target > 0 {
+		prior := run.Steps[target-1]
+		if prior.JobID != "" {
+			j, err := tx.ReadJob(ctx, prior.JobID)
+			if err != nil && !job.IsNotFound(err) {
+				return nil, err
+			}
+			if j != nil {
+				upstream = j.ResultJSON
+				if prior.Status == job.StatusFailed {
+					upstream = j.InputJSON
+				}
+			}
+		}
+	}
+	input = mergeStepInput(run.InputJSON, mergeStepInput(input, mergeStepInput(step.InputJSON, upstream)))
+	for i := target; i < len(run.Steps); i++ {
+		reset := &run.Steps[i]
+		reset.Status, reset.JobID, reset.ChunkSeq = job.StatusQueued, "", 0
+		reset.Outcome, reset.Reason, reset.ErrorCode, reset.ErrorMessage = "", "", "", ""
+	}
+	run.CurrentStep = target
+	run.RewindGeneration++
+	run.RewindsSinceRetry++
+	run.Outcome, run.Reason, run.ErrorMessage, run.CompletedAt = "", "", "", nil
+	next := o.managedStepJob(run, step, target, input, now)
+	if delay > 0 {
+		available := now.Add(delay)
+		next.AvailableAt = &available
+	}
+	return next, tx.CreateJob(ctx, next)
+}
+
+func failManagedRewind(run *job.PipelineRun, current int, code, message string, now time.Time) {
+	step := &run.Steps[current]
+	step.Status, step.Outcome, step.Reason = job.StatusFailed, "", code
+	step.ErrorCode, step.ErrorMessage = code, message
+	run.Status, run.Outcome, run.Reason = job.StatusFailed, "", code
+	run.ErrorMessage, run.CompletedAt = message, &now
 }
 
 func managedOutcome(j *job.Job) (string, string) {

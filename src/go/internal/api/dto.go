@@ -70,6 +70,7 @@ type jobStateResponse struct {
 
 // pipelineStepResponse is one step in a run's aggregate state.
 type pipelineStepResponse struct {
+	LegacyJobID  string                `json:"legacy_job_id,omitempty"`
 	ChunkSeq     *int                  `json:"chunk_seq,omitempty"`
 	Outcome      string                `json:"outcome,omitempty"`
 	Reason       string                `json:"reason,omitempty"`
@@ -92,12 +93,16 @@ type pipelineStepResponse struct {
 
 // runStateResponse is the GET /pipelines/{run_id} body.
 type pipelineJobResponse struct {
-	JobID        string     `json:"job_id"`
-	Status       job.Status `json:"status"`
-	ChunkSeq     int        `json:"chunk_seq"`
-	CreatedAt    time.Time  `json:"created_at"`
-	CompletedAt  *time.Time `json:"completed_at,omitempty"`
-	ErrorMessage string     `json:"error_message,omitempty"`
+	Attempt          int        `json:"attempt,omitempty"`
+	JobID            string     `json:"job_id"`
+	Status           job.Status `json:"status"`
+	ChunkSeq         *int       `json:"chunk_seq,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+	CompletedAt      *time.Time `json:"completed_at,omitempty"`
+	ErrorMessage     string     `json:"error_message,omitempty"`
+	RecomputeRunID   string     `json:"recompute_run_id,omitempty"`
+	CalibrationRunID string     `json:"calibration_run_id,omitempty"`
+	AnalysisAsOfDay  string     `json:"analysis_as_of_day,omitempty"`
 }
 
 type runStateResponse struct {
@@ -209,7 +214,7 @@ func toRunStateResponse(r *job.PipelineRun) runStateResponse {
 			Status:            string(s.Status),
 			JobID:             s.JobID,
 			ContinueOnFailure: s.ContinueOnFailure,
-			Outcome:           s.Outcome, Reason: s.Reason, ErrorMessage: s.ErrorMessage,
+			Outcome:           s.Outcome, Reason: s.Reason, ErrorMessage: s.ErrorMessage, LegacyJobID: s.LegacyJobID,
 		}
 		if r.Managed && s.JobID != "" {
 			steps[i].ChunkSeq = &s.ChunkSeq

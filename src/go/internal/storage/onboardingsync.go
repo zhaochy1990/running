@@ -316,9 +316,10 @@ func (OnboardingSyncStageCoverage) TableName() string { return "onboarding_sync_
 // published result keeps its real as-of until the refresh that supersedes it
 // lands.
 type OnboardingRecentAnalysis struct {
-	ID        int64  `gorm:"column:id;primaryKey"`
-	SessionID string `gorm:"column:session_id;type:char(36);not null;uniqueIndex"`
-	UserID    string `gorm:"column:user_id;type:char(36);not null;index"`
+	RefreshCheckedAt *time.Time `gorm:"column:refresh_checked_at;type:datetime(6);index"`
+	ID               int64      `gorm:"column:id;primaryKey"`
+	SessionID        string     `gorm:"column:session_id;type:char(36);not null;uniqueIndex"`
+	UserID           string     `gorm:"column:user_id;type:char(36);not null;index"`
 	// AsOfDay is the Shanghai natural day the analysis was computed for — the
 	// executor's run day, deliberately separate from the session's fixed scan
 	// AnchorDay (devops#1009: 固定扫描anchor与analysis_as_of_day分开).
@@ -507,12 +508,12 @@ func (s *Store) claimOrCreateOnboardingSyncSession(ctx context.Context, spec Onb
 		rev := binding.Revision
 		owner := &Store{db: tx}
 		run, err := owner.PipelineRunByIdempotencyKey(ctx, uid, onboardingPipelineKey(rev))
-		if err == nil {
+		if err == nil && run.Name == OnboardingInitialPipeline && run.Managed {
 			sess, err := owner.onboardingPipelineSession(ctx, run)
 			out.Session, out.Claimed = sess, sess != nil
 			return err
 		}
-		if !job.IsNotFound(err) {
+		if err != nil && !job.IsNotFound(err) {
 			return err
 		}
 
@@ -620,14 +621,14 @@ func (s *Store) GetOnboardingSyncSession(ctx context.Context, userID string) (*O
 	}
 	if binding != nil && binding.Provider != nil {
 		run, err := s.PipelineRunByIdempotencyKey(ctx, uid, onboardingPipelineKey(binding.Revision))
-		if err == nil {
+		if err == nil && run.Name == OnboardingInitialPipeline && run.Managed {
 			sess, err := s.onboardingPipelineSession(ctx, run)
 			if sess != nil && sess.State == OnboardingSyncStateSuperseded {
 				return nil, nil
 			}
 			return sess, err
 		}
-		if !job.IsNotFound(err) {
+		if err != nil && !job.IsNotFound(err) {
 			return nil, err
 		}
 	}
@@ -1119,19 +1120,21 @@ func (s *Store) MarkOnboardingSyncWorkItemWithGaps(ctx context.Context, id int64
 }
 
 func (s *Store) markOnboardingSyncWorkItem(ctx context.Context, id int64, status, credential string, errMsg, detail *string) error {
-	updates := map[string]any{"status": status, "updated_at": time.Now().UTC()}
-	if credential != "" {
-		updates["fetch_credential"] = credential
-	}
-	updates["error"] = errMsg
-	updates["range_gap_details"] = detail
-	res := s.db.WithContext(ctx).Model(&OnboardingSyncWorkItem{}).
-		Where("id = ? AND status = ?", id, OnboardingSyncItemPending).
-		Updates(updates)
-	if res.Error != nil {
-		return fmt.Errorf("storage: mark onboarding sync work item: %w", res.Error)
-	}
-	return nil
+	return s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		updates := map[string]any{"status": status, "updated_at": time.Now().UTC()}
+		if credential != "" {
+			updates["fetch_credential"] = credential
+		}
+		updates["error"] = errMsg
+		updates["range_gap_details"] = detail
+		res := db.Model(&OnboardingSyncWorkItem{}).
+			Where("id = ? AND status = ?", id, OnboardingSyncItemPending).
+			Updates(updates)
+		if res.Error != nil {
+			return fmt.Errorf("storage: mark onboarding sync work item: %w", res.Error)
+		}
+		return nil
+	})
 }
 
 // SaveOnboardingSyncWorkItemCheckpoint persists a chunked backfill item's
@@ -1139,14 +1142,16 @@ func (s *Store) markOnboardingSyncWorkItem(ctx context.Context, id int64, status
 // item — once an item is terminal its credential is the record, and a racing
 // chunk continuation must not resurrect it.
 func (s *Store) SaveOnboardingSyncWorkItemCheckpoint(ctx context.Context, id int64, checkpoint string) error {
-	primary, overflow := splitOnboardingSyncText(&checkpoint)
-	res := s.db.WithContext(ctx).Model(&OnboardingSyncWorkItem{}).
-		Where("id = ? AND status = ?", id, OnboardingSyncItemPending).
-		Updates(map[string]any{"checkpoint": primary, "checkpoint_overflow": overflow, "updated_at": time.Now().UTC()})
-	if res.Error != nil {
-		return fmt.Errorf("storage: save onboarding sync work item checkpoint: %w", res.Error)
-	}
-	return nil
+	return s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		primary, overflow := splitOnboardingSyncText(&checkpoint)
+		res := db.Model(&OnboardingSyncWorkItem{}).
+			Where("id = ? AND status = ?", id, OnboardingSyncItemPending).
+			Updates(map[string]any{"checkpoint": primary, "checkpoint_overflow": overflow, "updated_at": time.Now().UTC()})
+		if res.Error != nil {
+			return fmt.Errorf("storage: save onboarding sync work item checkpoint: %w", res.Error)
+		}
+		return nil
+	})
 }
 
 // ResetFailedOnboardingSyncWorkItems arms one stage's failed items for the
@@ -1154,7 +1159,13 @@ func (s *Store) SaveOnboardingSyncWorkItemCheckpoint(ctx context.Context, id int
 // the retry until the next attempt records its outcome. Done/gap items are
 // reused.
 func (s *Store) ResetFailedOnboardingSyncWorkItems(ctx context.Context, sessionID, stage string) (int64, error) {
-	return resetFailedOnboardingSyncWorkItems(s.db.WithContext(ctx), sessionID, stage)
+	var count int64
+	err := s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		var err error
+		count, err = resetFailedOnboardingSyncWorkItems(db, sessionID, stage)
+		return err
+	})
+	return count, err
 }
 
 func resetFailedOnboardingSyncWorkItems(db *gorm.DB, sessionID, stage string) (int64, error) {
@@ -1203,18 +1214,20 @@ func (s *Store) ListOnboardingSyncStageCoverage(ctx context.Context, sessionID s
 // written; the caller (the sweep, in one transaction per stage) owns
 // consistency.
 func (s *Store) UpdateOnboardingSyncStageCoverage(ctx context.Context, cov *OnboardingSyncStageCoverage) error {
-	cov.UpdatedAt = time.Now().UTC()
-	primary, overflow := splitOnboardingSyncText(cov.GapsJSON)
-	if err := s.db.WithContext(ctx).Model(&OnboardingSyncStageCoverage{}).
-		Where("id = ?", cov.ID).Updates(map[string]any{
-		"status": cov.Status, "scanned_from": cov.ScannedFrom, "scanned_to": cov.ScannedTo,
-		"observed_from": cov.ObservedFrom, "observed_to": cov.ObservedTo,
-		"gaps_json": primary, "gaps_json_overflow": overflow, "job_id": cov.JobID, "last_error": cov.LastError,
-		"updated_at": cov.UpdatedAt,
-	}).Error; err != nil {
-		return fmt.Errorf("storage: update onboarding sync stage coverage: %w", err)
-	}
-	return nil
+	return s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		cov.UpdatedAt = time.Now().UTC()
+		primary, overflow := splitOnboardingSyncText(cov.GapsJSON)
+		if err := db.Model(&OnboardingSyncStageCoverage{}).
+			Where("id = ?", cov.ID).Updates(map[string]any{
+			"status": cov.Status, "scanned_from": cov.ScannedFrom, "scanned_to": cov.ScannedTo,
+			"observed_from": cov.ObservedFrom, "observed_to": cov.ObservedTo,
+			"gaps_json": primary, "gaps_json_overflow": overflow, "job_id": cov.JobID, "last_error": cov.LastError,
+			"updated_at": cov.UpdatedAt,
+		}).Error; err != nil {
+			return fmt.Errorf("storage: update onboarding sync stage coverage: %w", err)
+		}
+		return nil
+	})
 }
 
 // ActivityShanghaiDaysInRange returns the sorted distinct Shanghai natural
@@ -1314,28 +1327,30 @@ func (s *Store) EnsureOnboardingSyncStage(ctx context.Context, sessionID, stage,
 // touched here: it is extended only after the top-up fetch succeeded, so a
 // failed top-up never retracts the raw stage's readiness.
 func (s *Store) AppendOnboardingSyncWorkItems(ctx context.Context, sessionID, stage string, specs []OnboardingSyncWorkItemSpec) error {
-	now := time.Now().UTC()
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		for _, spec := range specs {
-			var count int64
-			if err := tx.Model(&OnboardingSyncWorkItem{}).
-				Where("session_id = ? AND stage = ? AND kind = ? AND range_from = ? AND range_to = ?",
-					sessionID, stage, spec.Kind, spec.RangeFrom, spec.RangeTo).
-				Count(&count).Error; err != nil {
-				return fmt.Errorf("storage: append work item probe: %w", err)
+	return s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		now := time.Now().UTC()
+		return db.Transaction(func(tx *gorm.DB) error {
+			for _, spec := range specs {
+				var count int64
+				if err := tx.Model(&OnboardingSyncWorkItem{}).
+					Where("session_id = ? AND stage = ? AND kind = ? AND range_from = ? AND range_to = ?",
+						sessionID, stage, spec.Kind, spec.RangeFrom, spec.RangeTo).
+					Count(&count).Error; err != nil {
+					return fmt.Errorf("storage: append work item probe: %w", err)
+				}
+				if count > 0 {
+					continue
+				}
+				if err := tx.Create(&OnboardingSyncWorkItem{
+					SessionID: sessionID, Stage: stage, Kind: spec.Kind,
+					RangeFrom: spec.RangeFrom, RangeTo: spec.RangeTo,
+					Status: OnboardingSyncItemPending, CreatedAt: now, UpdatedAt: now,
+				}).Error; err != nil {
+					return fmt.Errorf("storage: append work item: %w", err)
+				}
 			}
-			if count > 0 {
-				continue
-			}
-			if err := tx.Create(&OnboardingSyncWorkItem{
-				SessionID: sessionID, Stage: stage, Kind: spec.Kind,
-				RangeFrom: spec.RangeFrom, RangeTo: spec.RangeTo,
-				Status: OnboardingSyncItemPending, CreatedAt: now, UpdatedAt: now,
-			}).Error; err != nil {
-				return fmt.Errorf("storage: append work item: %w", err)
-			}
-		}
-		return nil
+			return nil
+		})
 	})
 }
 
@@ -1343,18 +1358,20 @@ func (s *Store) AppendOnboardingSyncWorkItems(ctx context.Context, sessionID, st
 // to newTo (guarded: only forward). The analysis top-up calls it after the
 // extension fetch succeeded, so scanned/observed/target move together.
 func (s *Store) ExtendOnboardingSyncStageTarget(ctx context.Context, sessionID, stage, newTo string) error {
-	res := s.db.WithContext(ctx).Model(&OnboardingSyncStageCoverage{}).
-		Where("session_id = ? AND stage = ? AND target_to < ?", sessionID, stage, newTo).
-		Update("target_to", newTo)
-	if res.Error != nil {
-		return fmt.Errorf("storage: extend stage target: %w", res.Error)
-	}
-	if res.RowsAffected > 0 {
-		return s.db.WithContext(ctx).Model(&OnboardingSyncStageCoverage{}).
-			Where("session_id = ? AND stage = ?", sessionID, stage).
-			Update("updated_at", time.Now().UTC()).Error
-	}
-	return nil
+	return s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		res := db.Model(&OnboardingSyncStageCoverage{}).
+			Where("session_id = ? AND stage = ? AND target_to < ?", sessionID, stage, newTo).
+			Update("target_to", newTo)
+		if res.Error != nil {
+			return fmt.Errorf("storage: extend stage target: %w", res.Error)
+		}
+		if res.RowsAffected > 0 {
+			return db.Model(&OnboardingSyncStageCoverage{}).
+				Where("session_id = ? AND stage = ?", sessionID, stage).
+				Update("updated_at", time.Now().UTC()).Error
+		}
+		return nil
+	})
 }
 
 // GetOnboardingRecentAnalysis returns the session's published recent-analysis

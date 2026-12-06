@@ -43,11 +43,13 @@ func legacyRuns(reg *pipeline.Registry, e storage.OnboardingLegacyEvidence) (*jo
 		return run
 	}
 	initial := makeRun(storage.OnboardingInitialPipeline, s.SessionID, storage.OnboardingInitialPipeline+":"+strconv.FormatInt(s.BindingRevision, 10))
-	if e.Coverage[storage.OnboardingSyncStageRecentRaw] == nil {
+	recent := e.Coverage[storage.OnboardingSyncStageRecentRaw]
+	if recent == nil {
 		return nil, nil, errors.New("legacy onboarding has no recorded recent data stage")
 	}
-	copyLegacyCoverage(&initial.Steps[0], e.Coverage[storage.OnboardingSyncStageRecentRaw])
-	settleLegacyRun(initial, s.UpdatedAt, s.State == storage.OnboardingSyncStateSuperseded)
+	copyLegacyCoverage(&initial.Steps[0], recent, e.Dispatches[recent.Stage])
+	initial.UpdatedAt = recent.UpdatedAt
+	settleLegacyRun(initial, recent.UpdatedAt, s.State == storage.OnboardingSyncStateSuperseded)
 	if initial.Steps[0].Status != job.StatusDone {
 		return initial, nil, nil
 	}
@@ -57,20 +59,30 @@ func legacyRuns(reg *pipeline.Registry, e storage.OnboardingLegacyEvidence) (*jo
 	}
 	history := makeRun(storage.OnboardingBackfillPipeline, backID.String(), "pipeline-child:"+s.SessionID)
 	history.ParentRunID = s.SessionID
+	history.CreatedAt = time.Time{}
 	didStart := false
+	recordHistoryTime := func(createdAt, updatedAt time.Time) {
+		didStart = true
+		if history.CreatedAt.IsZero() || createdAt.Before(history.CreatedAt) {
+			history.CreatedAt = createdAt
+		}
+		if updatedAt.After(history.UpdatedAt) {
+			history.UpdatedAt = updatedAt
+		}
+	}
+	calibrated := e.Calibration != nil && (e.Calibration.State == storage.HistoricalRecomputeStateCompleted ||
+		e.Calibration.State == storage.HistoricalRecomputeStateCompletedWithGaps)
 	for i := range history.Steps {
 		step := &history.Steps[i]
 		if c := e.Coverage[step.Name]; c != nil {
-			didStart = true
-			copyLegacyCoverage(step, c)
-			if c.CreatedAt.Before(history.CreatedAt) || history.CreatedAt.Equal(s.CreatedAt) {
-				history.CreatedAt = c.CreatedAt
-			}
+			recordHistoryTime(c.CreatedAt, c.UpdatedAt)
+			copyLegacyCoverage(step, c, e.Dispatches[step.Name])
 		}
 		switch step.Name {
 		case raceDetectionStep, routeShapesStep:
 			if item := e.Auxiliary[step.Name]; item != nil {
-				didStart = true
+				recordHistoryTime(item.CreatedAt, item.UpdatedAt)
+				copyLegacyJobID(step, e.Coverage[storage.OnboardingSyncStageAuxiliary], e.Dispatches[storage.OnboardingSyncStageAuxiliary])
 				switch item.Status {
 				case storage.OnboardingSyncItemDone:
 					step.Status = job.StatusDone
@@ -84,29 +96,46 @@ func legacyRuns(reg *pipeline.Registry, e storage.OnboardingLegacyEvidence) (*jo
 				}
 			}
 		case analysisRefreshStep:
-			if c := e.Coverage[storage.OnboardingSyncStageRecentAnalysis]; c != nil {
-				copyLegacyCoverage(step, c)
-			}
+			step.Status, step.Outcome, step.Reason = job.StatusDone, "skipped", "legacy_refresh_not_recorded"
 		case calibrationStep:
+			candidate := e.HistoricalJobs[step.JobType]
 			if run := e.Calibration; run != nil {
-				didStart = true
-				copyLegacyHistoricalStep(step, run.State, run.LastError)
+				recordHistoryTime(run.CreatedAt, run.UpdatedAt)
+				copyLegacyHistoricalStep(step, run.State, run.LastError, run.LastJobID)
 			}
+			if candidate != nil {
+				recordHistoryTime(candidate.CreatedAt, candidate.UpdatedAt)
+			}
+			settleLegacyHistoricalStep(step, candidate, s.HistoricalAnalysisReason, !calibrated && e.Metrics == nil)
 		case metricsStep:
+			candidate := e.HistoricalJobs[step.JobType]
 			if run := e.Metrics; run != nil {
-				didStart = true
-				copyLegacyHistoricalStep(step, run.State, run.LastError)
+				recordHistoryTime(run.CreatedAt, run.UpdatedAt)
+				copyLegacyHistoricalStep(step, run.State, run.LastError, run.LastJobID)
 			}
+			if candidate != nil {
+				recordHistoryTime(candidate.CreatedAt, candidate.UpdatedAt)
+			}
+			settleLegacyHistoricalStep(step, candidate, s.HistoricalAnalysisReason, calibrated || e.Metrics != nil)
 		}
 	}
 	if !didStart {
 		return initial, nil, nil
 	}
-	settleLegacyRun(history, s.UpdatedAt, s.State == storage.OnboardingSyncStateSuperseded)
+	settleLegacyRun(history, history.UpdatedAt, s.State == storage.OnboardingSyncStateSuperseded)
 	return initial, history, nil
 }
 
-func copyLegacyCoverage(step *job.PipelineStep, c *storage.OnboardingSyncStageCoverage) {
+func copyLegacyJobID(step *job.PipelineStep, coverage *storage.OnboardingSyncStageCoverage, dispatch *storage.OnboardingSyncDispatch) {
+	if dispatch != nil && dispatch.JobID != nil {
+		step.LegacyJobID = *dispatch.JobID
+	} else if coverage != nil && coverage.JobID != nil {
+		step.LegacyJobID = *coverage.JobID
+	}
+}
+
+func copyLegacyCoverage(step *job.PipelineStep, c *storage.OnboardingSyncStageCoverage, d *storage.OnboardingSyncDispatch) {
+	copyLegacyJobID(step, c, d)
 	switch c.Status {
 	case storage.OnboardingSyncCoverageCompleted:
 		step.Status = job.StatusDone
@@ -120,7 +149,10 @@ func copyLegacyCoverage(step *job.PipelineStep, c *storage.OnboardingSyncStageCo
 	}
 }
 
-func copyLegacyHistoricalStep(step *job.PipelineStep, state string, message *string) {
+func copyLegacyHistoricalStep(step *job.PipelineStep, state string, message, jobID *string) {
+	if jobID != nil {
+		step.LegacyJobID = *jobID
+	}
 	switch state {
 	case "completed", "completed_with_gaps":
 		step.Status, step.Outcome = job.StatusDone, state
@@ -129,6 +161,27 @@ func copyLegacyHistoricalStep(step *job.PipelineStep, state string, message *str
 		if message != nil {
 			step.ErrorMessage = *message
 		}
+	}
+}
+
+func settleLegacyHistoricalStep(step *job.PipelineStep, candidate *job.Job, reason *string, ownsFailure bool) {
+	if step.LegacyJobID == "" && candidate != nil {
+		step.LegacyJobID = candidate.ID
+	}
+	if step.Status == job.StatusDone {
+		return
+	}
+	if reason != nil && *reason != "" && ownsFailure {
+		step.Status, step.ErrorCode = job.StatusFailed, *reason
+	}
+	if candidate != nil && candidate.Status == job.StatusFailed {
+		step.Status, step.ErrorCode, step.ErrorMessage = job.StatusFailed, candidate.ErrorCode, candidate.ErrorMessage
+	}
+	if step.Status == job.StatusFailed && step.ErrorMessage == "" {
+		step.ErrorMessage = step.ErrorCode
+	}
+	if step.Status == job.StatusQueued {
+		step.Status, step.Outcome, step.Reason = job.StatusDone, "skipped", "legacy_recompute_not_recorded"
 	}
 }
 
@@ -145,7 +198,7 @@ func settleLegacyRun(run *job.PipelineRun, at time.Time, superseded bool) {
 			if step.Status == job.StatusQueued {
 				step.Status, step.ErrorCode, step.ErrorMessage = job.StatusFailed, "legacy_work_incomplete", "Legacy data is incomplete and can resume from its saved checkpoint."
 			}
-			run.Status, run.Outcome, run.ErrorMessage = job.StatusFailed, "", step.ErrorMessage
+			run.Status, run.Outcome, run.Reason, run.ErrorMessage = job.StatusFailed, "", step.ErrorCode, step.ErrorMessage
 			return
 		}
 		if step.Outcome == "completed_with_gaps" || step.Status == job.StatusFailed {

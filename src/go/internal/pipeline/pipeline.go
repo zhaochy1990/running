@@ -26,6 +26,7 @@ type StepDef struct {
 	InputJSON         string
 	Continue          func(*job.Job) (string, bool)
 	ContinuationDelay func(*job.Job) time.Duration
+	Rewind            func(*job.Job) (targetStep string, inputJSON string, delay time.Duration)
 	Background        bool
 }
 
@@ -229,7 +230,7 @@ func (o *Orchestrator) OnJobStarted(ctx context.Context, j *job.Job) error {
 	// delivery from rewinding it. Mutate supplies cross-process serialization.
 	changed, err := o.store.Mutate(ctx, j.PipelineRunID, func(run *job.PipelineRun) (bool, error) {
 		i := stepIndexByJobID(run, j.ID)
-		if i < 0 || run.Steps[i].Status != job.StatusQueued {
+		if i < 0 || run.Managed && run.Status.Terminal() || run.Steps[i].Status != job.StatusQueued {
 			return false, nil
 		}
 		run.Steps[i].Status = job.StatusRunning

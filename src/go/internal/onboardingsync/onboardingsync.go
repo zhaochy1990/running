@@ -589,6 +589,7 @@ func (s *Service) Sweep(ctx context.Context) {
 	s.advanceBackfillStages(ctx) // chunk continuation + background stage chain (devops#1010)
 	s.finalizeSessions(ctx)
 	s.sweepAnalysisRefresh(ctx)
+	s.sweepManagedAnalysisRefresh(ctx)
 	s.sweepHistoricalAnalysis(ctx)
 }
 

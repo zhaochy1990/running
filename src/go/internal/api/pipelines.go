@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/zhaochy1990/stride/internal/catalog"
 	"github.com/zhaochy1990/stride/internal/job"
 	"github.com/zhaochy1990/stride/internal/storage"
 )
@@ -62,6 +64,10 @@ func (s *Service) startPipeline(c *gin.Context) {
 	userID := resolveUserID(caller, body.UserID)
 	createdBy := resolveCreatedBy(caller)
 	idem := c.GetHeader("Idempotency-Key")
+	if reservedPipelineIdempotencyKey(idem) {
+		c.JSON(http.StatusBadRequest, errorResponse{Error: reservedIdempotencyKeyError})
+		return
+	}
 
 	if idem != "" {
 		if existing, err := s.runsIdem.PipelineRunByIdempotencyKey(c.Request.Context(), userID, idem); err == nil {
@@ -292,7 +298,7 @@ func (s *Service) getAdminPipelineRun(c *gin.Context) {
 
 type onboardingPipelineAdminStore interface {
 	PipelineSuccessorIDs(context.Context, []string) (map[string]string, error)
-	PipelineJobs(context.Context, string, int) ([]*job.Job, error)
+	PipelineRecentStepJobs(context.Context, string, int) ([]*job.Job, error)
 	ListOnboardingSyncStageCoverage(context.Context, string) ([]*storage.OnboardingSyncStageCoverage, error)
 }
 
@@ -313,7 +319,7 @@ func addOnboardingPipelineDetails(ctx context.Context, store onboardingPipelineA
 	if err != nil {
 		return err
 	}
-	jobs, err := store.PipelineJobs(ctx, run.RunID, 100)
+	jobs, err := store.PipelineRecentStepJobs(ctx, run.RunID, 10)
 	if err != nil {
 		return err
 	}
@@ -332,15 +338,51 @@ func addOnboardingPipelineDetails(ctx context.Context, store onboardingPipelineA
 				step.CheckpointAt = &cov.UpdatedAt
 			}
 		}
+		if step.LegacyJobID != "" {
+			if legacy, ok := store.(interface {
+				JobByID(context.Context, string) (*job.Job, error)
+			}); ok {
+				j, err := legacy.JobByID(ctx, step.LegacyJobID)
+				if err != nil && !job.IsNotFound(err) {
+					return err
+				}
+				if j != nil && j.UserID == run.UserID {
+					step.Jobs = append(step.Jobs, toOnboardingPipelineJob(j))
+				}
+			}
+		}
 		for _, j := range jobs {
-			if j.StepName != step.Name || len(step.Jobs) >= 10 {
+			jobStep := j.StepName
+			if jobStep == "recent_analysis_coalesced" {
+				jobStep = "recent_analysis_refresh"
+			}
+			if jobStep != step.Name || len(step.Jobs) >= 10 && j.ID != step.JobID {
 				continue
 			}
-			step.Jobs = append(step.Jobs, pipelineJobResponse{JobID: j.ID, Status: j.Status, ChunkSeq: j.ChunkSeq, CreatedAt: j.CreatedAt, CompletedAt: j.CompletedAt, ErrorMessage: j.ErrorMessage})
+			step.Jobs = append(step.Jobs, toOnboardingPipelineJob(j))
 			if j.ID == step.JobID && j.Status == job.StatusQueued && j.AvailableAt != nil && j.AvailableAt.After(now) {
 				step.Outcome = "waiting_recovery"
 			}
 		}
 	}
 	return nil
+}
+
+func toOnboardingPipelineJob(j *job.Job) pipelineJobResponse {
+	r := pipelineJobResponse{JobID: j.ID, Status: j.Status, Attempt: j.Attempts, CreatedAt: j.CreatedAt,
+		CompletedAt: j.CompletedAt, ErrorMessage: j.ErrorMessage}
+	if j.Managed {
+		r.ChunkSeq = &j.ChunkSeq
+	}
+	if j.Type == catalog.JobTypeHistoricalCalibrationRecompute || j.Type == catalog.JobTypeHistoricalMetricsRecompute {
+		var evidence struct {
+			RunID            string `json:"run_id"`
+			CalibrationRunID string `json:"calibration_run_id"`
+			AnalysisAsOfDay  string `json:"as_of_day"`
+		}
+		if json.Unmarshal([]byte(j.ResultJSON), &evidence) == nil {
+			r.RecomputeRunID, r.CalibrationRunID, r.AnalysisAsOfDay = evidence.RunID, evidence.CalibrationRunID, evidence.AnalysisAsOfDay
+		}
+	}
+	return r
 }

@@ -25,6 +25,17 @@ func (s *Store) PipelineChild(ctx context.Context, parentRunID string) (*job.Pip
 	return m.toDomain()
 }
 
+func (s *Store) ManagedPipelineFailureRetries(ctx context.Context, runID string) (int, error) {
+	if runID == "" {
+		return 0, nil
+	}
+	var count int
+	err := s.db.WithContext(ctx).Model(&jobModel{}).
+		Where("pipeline_run_id = ? AND managed = ?", runID, true).
+		Select("COALESCE(SUM(failure_retries), 0)").Scan(&count).Error
+	return count, err
+}
+
 func (s *Store) PipelineJobs(ctx context.Context, runID string, limit int) ([]*job.Job, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 200
@@ -32,6 +43,21 @@ func (s *Store) PipelineJobs(ctx context.Context, runID string, limit int) ([]*j
 	var rows []jobModel
 	err := s.db.WithContext(ctx).Where("pipeline_run_id = ?", runID).
 		Order("created_at DESC, id DESC").Limit(limit).Find(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	return domainJobs(rows), nil
+}
+
+// PipelineRecentStepJobs applies the history limit independently to each step.
+func (s *Store) PipelineRecentStepJobs(ctx context.Context, runID string, limit int) ([]*job.Job, error) {
+	db := s.db.WithContext(ctx)
+	ranked := db.Model(&jobModel{}).
+		Select("jobs.*, ROW_NUMBER() OVER (PARTITION BY step_name ORDER BY created_at DESC, id DESC) AS step_rank").
+		Where("pipeline_run_id = ?", runID)
+	var rows []jobModel
+	err := db.Table("(?) AS ranked_jobs", ranked).Where("step_rank <= ?", limit).
+		Order("created_at DESC, id DESC").Find(&rows).Error
 	if err != nil {
 		return nil, err
 	}

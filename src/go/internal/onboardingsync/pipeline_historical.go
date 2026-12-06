@@ -168,3 +168,20 @@ func historicalContinuationDelay(j *job.Job) time.Duration {
 	}
 	return 0
 }
+
+func rewindHistoricalInputs(j *job.Job) (string, string, time.Duration) {
+	var state historicalStepResult
+	reason := j.ErrorCode
+	if json.Unmarshal([]byte(j.ResultJSON), &state) == nil && state.Status == "superseded" {
+		reason = state.SupersedeReason
+		if reason == "" {
+			reason = state.Reason
+		}
+	}
+	switch reason {
+	case "data_revision_changed", "policy_revision_changed", "calibration_bundle_changed", "calibration_run_active":
+		return calibrationStep, `{"request":true,"run_id":"","chunk_seq":0,"as_of_day":""}`, 5 * time.Second
+	default:
+		return "", "", 0
+	}
+}

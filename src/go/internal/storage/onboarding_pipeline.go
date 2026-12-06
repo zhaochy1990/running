@@ -11,12 +11,16 @@ import (
 	"gorm.io/gorm/clause"
 
 	"github.com/zhaochy1990/stride/internal/job"
+	"github.com/zhaochy1990/stride/internal/utils/timefmt"
 )
 
 const (
 	OnboardingInitialPipeline  = "onboarding_initial_sync"
 	OnboardingBackfillPipeline = "onboarding_backfill"
 )
+
+var ErrOnboardingPipelineKeyConflict = errors.New("reserved onboarding run key is held by an unrelated pipeline")
+var ErrOnboardingAnalysisInputsChanged = errors.New("recent analysis inputs changed before publication")
 
 type OnboardingPipelineInput struct {
 	SessionID       string    `json:"session_id"`
@@ -54,8 +58,13 @@ func (s *Store) ClaimOnboardingPipeline(ctx context.Context, userID, provider st
 			}
 			store := &Store{db: tx}
 			run, err = store.PipelineRunByIdempotencyKey(ctx, uid, onboardingPipelineKey(binding.Revision))
-			if err == nil {
-				return nil
+			keyConflict := err == nil
+			if keyConflict {
+				if run.Name == OnboardingInitialPipeline && run.Managed {
+					return nil
+				}
+				run = nil
+				err = &job.ErrNotFound{Key: onboardingPipelineKey(binding.Revision)}
 			}
 			if !job.IsNotFound(err) {
 				return err
@@ -75,6 +84,9 @@ func (s *Store) ClaimOnboardingPipeline(ctx context.Context, userID, provider st
 			var full int64
 			if err := tx.Model(&pipelineRunModel{}).Where("user_id = ? AND name = ? AND status IN ?", uid, "onboarding", []job.Status{job.StatusQueued, job.StatusRunning}).Count(&full).Error; err != nil || full > 0 {
 				return err
+			}
+			if keyConflict {
+				return ErrOnboardingPipelineKeyConflict
 			}
 			prepared, j, err := prepare(onboardingPipelineKey(binding.Revision), binding.Revision)
 			if err != nil {
@@ -123,10 +135,20 @@ func (s *Store) onboardingPipelineSession(ctx context.Context, run *job.Pipeline
 	} else if err != nil && !job.IsNotFound(err) {
 		return nil, err
 	}
+	autoRetries, err := s.ManagedPipelineFailureRetries(ctx, run.RunID)
+	if err != nil {
+		return nil, err
+	}
+	sess.FailRetryCount = autoRetries
 	for _, step := range run.Steps {
 		sess.FailRetryCount += step.RetryGeneration
 	}
 	if active != run {
+		autoRetries, err := s.ManagedPipelineFailureRetries(ctx, active.RunID)
+		if err != nil {
+			return nil, err
+		}
+		sess.FailRetryCount += autoRetries
 		for _, step := range active.Steps {
 			sess.FailRetryCount += step.RetryGeneration
 		}
@@ -148,39 +170,48 @@ func (s *Store) onboardingPipelineSession(ctx context.Context, run *job.Pipeline
 }
 
 func (s *Store) PrepareOnboardingPipelineStage(ctx context.Context, sessionID, stage string, items []OnboardingSyncWorkItemSpec, from, to string) error {
+	prepare := func(tx *gorm.DB) error {
+		var cov OnboardingSyncStageCoverage
+		err := tx.Where("session_id = ? AND stage = ?", sessionID, stage).First(&cov).Error
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		now := time.Now().UTC()
+		for _, item := range items {
+			if from == "" || item.RangeFrom < from {
+				from = item.RangeFrom
+			}
+			if item.RangeTo > to {
+				to = item.RangeTo
+			}
+			if err := tx.Create(&OnboardingSyncWorkItem{
+				SessionID: sessionID, Stage: stage, Kind: item.Kind, RangeFrom: item.RangeFrom,
+				RangeTo: item.RangeTo, Status: OnboardingSyncItemPending, CreatedAt: now, UpdatedAt: now,
+			}).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Create(&OnboardingSyncStageCoverage{
+			SessionID: sessionID, Stage: stage, Status: OnboardingSyncCoveragePending,
+			TargetFrom: from, TargetTo: to, CreatedAt: now, UpdatedAt: now,
+		}).Error
+	}
+	if claim, ok := ctx.Value(managedOnboardingWriteKey{}).(managedOnboardingWrite); ok {
+		// The binding lock serializes all preparations for this athlete.
+		return s.withManagedOnboardingClaim(ctx, claim.job, claim.revision, func(scoped *Store) error {
+			return prepare(scoped.db)
+		})
+	}
 	return withDeadlockRetry(func() error {
 		return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			var run pipelineRunModel
 			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("run_id = ?", sessionID).First(&run).Error; err != nil {
 				return err
 			}
-			var cov OnboardingSyncStageCoverage
-			err := tx.Where("session_id = ? AND stage = ?", sessionID, stage).First(&cov).Error
-			if err == nil {
-				return nil
-			}
-			if !errors.Is(err, gorm.ErrRecordNotFound) {
-				return err
-			}
-			now := time.Now().UTC()
-			for _, item := range items {
-				if from == "" || item.RangeFrom < from {
-					from = item.RangeFrom
-				}
-				if item.RangeTo > to {
-					to = item.RangeTo
-				}
-				if err := tx.Create(&OnboardingSyncWorkItem{
-					SessionID: sessionID, Stage: stage, Kind: item.Kind, RangeFrom: item.RangeFrom,
-					RangeTo: item.RangeTo, Status: OnboardingSyncItemPending, CreatedAt: now, UpdatedAt: now,
-				}).Error; err != nil {
-					return err
-				}
-			}
-			return tx.Create(&OnboardingSyncStageCoverage{
-				SessionID: sessionID, Stage: stage, Status: OnboardingSyncCoveragePending,
-				TargetFrom: from, TargetTo: to, CreatedAt: now, UpdatedAt: now,
-			}).Error
+			return prepare(tx)
 		})
 	})
 }
@@ -258,15 +289,127 @@ func supersedeActiveOnboardingPipelines(tx *gorm.DB, uid string, now time.Time) 
 		return nil
 	}
 	names := []string{OnboardingInitialPipeline, OnboardingBackfillPipeline}
-	var ids []string
-	if err := tx.Model(&pipelineRunModel{}).Where("user_id = ? AND managed = ? AND name IN ? AND status IN ?", uid, true, names, []job.Status{job.StatusQueued, job.StatusRunning}).
-		Clauses(clause.Locking{Strength: "UPDATE"}).Order("run_id").Pluck("run_id", &ids).Error; err != nil || len(ids) == 0 {
+	var rows []pipelineRunModel
+	if err := tx.Where("user_id = ? AND managed = ? AND name IN ? AND status IN ?", uid, true, names, []job.Status{job.StatusQueued, job.StatusRunning}).
+		Clauses(clause.Locking{Strength: "UPDATE"}).Order("run_id").Find(&rows).Error; err != nil {
 		return err
 	}
-	if err := tx.Model(&jobModel{}).Where("pipeline_run_id IN ? AND status = ?", ids, job.StatusQueued).
-		UpdateColumns(map[string]any{"status": job.StatusFailed, "error_code": "binding_revision_changed", "completed_at": now, "updated_at": now, "applied_at": now}).Error; err != nil {
-		return err
+	const reason = "binding_revision_changed"
+	for _, row := range rows {
+		run, err := row.toDomain()
+		if err != nil {
+			return err
+		}
+		for i := range run.Steps {
+			step := &run.Steps[i]
+			if step.Status.Terminal() {
+				continue
+			}
+			step.Status, step.Outcome, step.Reason = job.StatusDone, "skipped", reason
+			if step.JobID != "" {
+				step.Status, step.Outcome = job.StatusFailed, "superseded"
+			}
+		}
+		steps, err := json.Marshal(run.Steps)
+		if err != nil {
+			return err
+		}
+		if err := tx.Model(&jobModel{}).Where("pipeline_run_id = ? AND status = ?", row.RunID, job.StatusQueued).
+			UpdateColumns(map[string]any{"status": job.StatusFailed, "error_code": reason, "completed_at": now, "updated_at": now, "applied_at": now}).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&row).UpdateColumns(map[string]any{"status": job.StatusFailed, "outcome": "superseded", "reason": reason,
+			"steps_json": string(steps), "completed_at": now, "updated_at": now}).Error; err != nil {
+			return err
+		}
 	}
-	return tx.Model(&pipelineRunModel{}).Where("run_id IN ?", ids).
-		UpdateColumns(map[string]any{"status": job.StatusFailed, "outcome": "superseded", "reason": "binding_revision_changed", "completed_at": now, "updated_at": now}).Error
+	return nil
+}
+
+type managedOnboardingWriteKey struct{}
+
+type managedOnboardingWrite struct {
+	job      *job.Job
+	revision int64
+}
+
+// WithManagedOnboardingWrite fences domain checkpoints written by one claimed
+// attempt. Legacy sync calls use the same stores without a claim.
+func WithManagedOnboardingWrite(ctx context.Context, claim *job.Job, revision int64) context.Context {
+	return context.WithValue(ctx, managedOnboardingWriteKey{}, managedOnboardingWrite{job: claim, revision: revision})
+}
+
+func (s *Store) onboardingWrite(ctx context.Context, write func(*gorm.DB) error) error {
+	if claim, ok := ctx.Value(managedOnboardingWriteKey{}).(managedOnboardingWrite); ok {
+		return s.withManagedOnboardingClaim(ctx, claim.job, claim.revision, func(scoped *Store) error {
+			return write(scoped.db)
+		})
+	}
+	return write(s.db.WithContext(ctx))
+}
+
+func (s *Store) PublishManagedRecentAnalysis(ctx context.Context, claim *job.Job, revision int64, fromDay string, result *OnboardingRecentAnalysis) error {
+	return s.withManagedOnboardingClaim(ctx, claim, revision, func(scoped *Store) error {
+		policy, err := scoped.CalibrationPolicy(ctx)
+		if err != nil {
+			return err
+		}
+		digest, err := scoped.OnboardingAnalysisDigest(ctx, claim.UserID, fromDay, result.AsOfDay)
+		if err != nil {
+			return err
+		}
+		if result.AsOfDay != timefmt.ShanghaiToday().Format("2006-01-02") ||
+			result.InputFingerprint != AnalysisFingerprint(result.AnchorDay, result.AsOfDay, revision, policy, digest) {
+			return ErrOnboardingAnalysisInputsChanged
+		}
+		return scoped.UpsertOnboardingRecentAnalysis(ctx, result)
+	})
+}
+
+func (s *Store) withManagedOnboardingClaim(ctx context.Context, claim *job.Job, revision int64, write func(*Store) error) error {
+	return withDeadlockRetry(func() error {
+		return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			var binding WatchBindingState
+			err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("user_id = ?", claim.UserID).First(&binding).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) || err == nil && (binding.Provider == nil || binding.Revision != revision) {
+				return job.NewPermanentError("binding_revision_changed", ErrOnboardingSyncStaleBinding)
+			}
+			if err != nil {
+				return err
+			}
+			var row jobModel
+			err = tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				Where("id = ? AND status = ? AND attempts = ?", claim.ID, job.StatusRunning, claim.Attempts).Take(&row).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return job.ErrStateChanged
+			}
+			if err != nil {
+				return err
+			}
+			return write(&Store{db: tx})
+		})
+	})
+}
+
+type OnboardingAnalysisRefreshCandidate struct {
+	InitialRunID  string
+	BackfillRunID string
+}
+
+func (s *Store) DueOnboardingAnalysisRefresh(ctx context.Context, before time.Time, limit int) ([]OnboardingAnalysisRefreshCandidate, error) {
+	var rows []OnboardingAnalysisRefreshCandidate
+	err := s.db.WithContext(ctx).Table("onboarding_recent_analysis AS a").
+		Select("a.session_id AS initial_run_id, r.run_id AS backfill_run_id").
+		Joins("JOIN pipeline_runs AS r ON r.parent_run_id = a.session_id AND r.name = ?", OnboardingBackfillPipeline).
+		Where("r.managed = ? AND r.status IN ?", true, []job.Status{job.StatusQueued, job.StatusRunning}).
+		Where("a.refresh_checked_at IS NULL OR a.refresh_checked_at <= ?", before).
+		Order("a.refresh_checked_at, a.session_id").Limit(limit).Scan(&rows).Error
+	return rows, err
+}
+
+func (s *Store) ClaimOnboardingAnalysisRefreshCheck(ctx context.Context, id string, before, now time.Time) (bool, error) {
+	update := s.db.WithContext(ctx).Model(&OnboardingRecentAnalysis{}).
+		Where("session_id = ? AND (refresh_checked_at IS NULL OR refresh_checked_at <= ?)", id, before).
+		UpdateColumn("refresh_checked_at", now)
+	return update.RowsAffected != 0, update.Error
 }

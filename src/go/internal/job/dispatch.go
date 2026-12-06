@@ -299,7 +299,7 @@ func (d *Dispatcher) handleFailure(ctx context.Context, j *Job, m Message, herr 
 			next := d.now().Add(decision.Delay)
 			errCode, errMessage := RetryableErrorCode, herr.Error()
 			_, updateErr = d.managedTransition(wctx, j, JobTransition{
-				To: StatusQueued, ErrorCode: &errCode, ErrorMessage: &errMessage, AvailableAt: &next, ResetPublish: true,
+				To: StatusQueued, ErrorCode: &errCode, ErrorMessage: &errMessage, AvailableAt: &next, ResetPublish: true, FailureRetry: true,
 			})
 		} else {
 			j.Status = StatusQueued

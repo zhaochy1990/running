@@ -429,6 +429,9 @@ func (s *jobStore) transition(ctx context.Context, jobID string, tr job.JobTrans
 	if tr.ResetPublish {
 		updates["publish_after"] = nil
 	}
+	if tr.FailureRetry {
+		updates["failure_retries"] = gorm.Expr("failure_retries + 1")
+	}
 	if tr.Attempts != nil {
 		updates["attempts"] = *tr.Attempts
 	}
