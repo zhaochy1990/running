@@ -5,6 +5,8 @@ import (
 	"fmt"
 
 	"github.com/zhaochy1990/stride/internal/thumbnail"
+
+	"gorm.io/gorm"
 )
 
 // RouteThumbShapeCandidates returns the label IDs of a user's activities that
@@ -87,8 +89,10 @@ func (s *Store) SetActivityRouteThumbJSON(ctx context.Context, userID, labelID, 
 	if err != nil {
 		return err
 	}
-	return s.db.WithContext(ctx).
-		Model(&Activity{}).
-		Where("user_id = ? AND label_id = ?", uid, labelID).
-		Update("route_thumb_json", thumbJSON).Error
+	return s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		return db.
+			Model(&Activity{}).
+			Where("user_id = ? AND label_id = ?", uid, labelID).
+			Update("route_thumb_json", thumbJSON).Error
+	})
 }

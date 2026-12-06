@@ -130,7 +130,7 @@ type Store interface {
 	ListPendingOnboardingSyncDispatches(ctx context.Context, grace time.Duration, limit int) ([]*storage.OnboardingSyncDispatch, error)
 	ListDispatchedOnboardingSyncDispatches(ctx context.Context, limit int) ([]*storage.OnboardingSyncDispatch, error)
 	MarkOnboardingSyncDispatchDispatched(ctx context.Context, d *storage.OnboardingSyncDispatch, jobID string) (bool, error)
-	MarkOnboardingSyncDispatchDone(ctx context.Context, id int64, jobID string) (bool, error)
+	ApplyLegacyOnboardingDispatchDone(ctx context.Context, dispatch *storage.OnboardingSyncDispatch, jobID string, apply func(*storage.Store) error) error
 	RecordOnboardingSyncDispatchFailure(ctx context.Context, d *storage.OnboardingSyncDispatch, message string) error
 	TouchOnboardingSyncDispatch(ctx context.Context, id int64) error
 	RetryFailedOnboardingSyncDispatches(ctx context.Context, sessionID string, failed []*storage.OnboardingSyncDispatch, keyFor func(stage string, generation int) string) (bool, error)
@@ -510,7 +510,7 @@ func (s *Service) DispatchSession(ctx context.Context, sessionID string) error {
 	if err != nil {
 		return err
 	}
-	if sess == nil || sess.State == storage.OnboardingSyncStateSuperseded ||
+	if sess == nil || sess.InitialRunID != "" || sess.State == storage.OnboardingSyncStateSuperseded ||
 		sess.State == storage.OnboardingSyncStateWaitingLegacy {
 		return nil
 	}
@@ -531,6 +531,9 @@ func (s *Service) DispatchSession(ctx context.Context, sessionID string) error {
 			Type: s.jobTypeFor(d.Stage), UserID: sess.UserID,
 			InputJSON: string(input), IdempotencyKey: d.IdempotencyKey,
 		})
+		if errors.Is(err, storage.ErrLegacyOnboardingOwnerChanged) {
+			continue
+		}
 		if errors.Is(err, job.ErrConflict) {
 			// A crash between the enqueue and the dispatched-mark: the job
 			// exists; adopt it instead of double-enqueueing.
@@ -622,7 +625,7 @@ func (s *Service) reconcileLegacy(ctx context.Context) {
 			continue // still running: keep waiting, reconcile on the next pass
 		}
 		if err := s.store.SetOnboardingSyncSessionState(ctx, sess.SessionID,
-			storage.OnboardingSyncStateDispatching, nil); err != nil {
+			storage.OnboardingSyncStateDispatching, nil, storage.OnboardingSyncStateWaitingLegacy); err != nil {
 			s.log.Warn("onboardingsync: legacy session advance failed", zap.Error(err))
 			continue
 		}
@@ -685,11 +688,11 @@ func (s *Service) sweepDispatched(ctx context.Context) {
 		}
 		switch j.Status {
 		case job.StatusDone:
-			current, err := s.store.MarkOnboardingSyncDispatchDone(ctx, d.ID, j.ID)
+			err := s.store.ApplyLegacyOnboardingDispatchDone(ctx, d, j.ID, func(store *storage.Store) error {
+				return recordStageResult(ctx, store, d.SessionID, d.Stage, j.ResultJSON, nil)
+			})
 			if err != nil {
-				s.log.Warn("onboardingsync: dispatch done mark failed", zap.Error(err))
-			} else if current {
-				s.applyStageResult(ctx, d, j)
+				s.log.Warn("onboardingsync: dispatch completion write failed", zap.Error(err))
 			}
 		case job.StatusFailed:
 			if err := s.store.RecordOnboardingSyncDispatchFailure(ctx, d, j.ErrorMessage); err != nil {
@@ -697,17 +700,6 @@ func (s *Service) sweepDispatched(ctx context.Context) {
 			}
 		}
 	}
-}
-
-// applyStageResult persists the executor's coverage report onto the stage
-// coverage row (scanned/observed/gaps stay separate; a report that carries no
-// observed window never reads as coverage). The job's terminal success
-// supersedes whatever an earlier failed attempt left on the row: the stale
-// error note and gap record must not outlive the retry that replaced them
-// (devops#1008 D2 — a completed stage never reads as still carrying its
-// first-attempt failure).
-func (s *Service) applyStageResult(ctx context.Context, d *storage.OnboardingSyncDispatch, j *job.Job) {
-	ApplyStageResult(ctx, s.store, d.SessionID, d.Stage, j.ResultJSON, s.log)
 }
 
 // StageCoverageStore is the minimal surface ApplyStageResult needs; satisfied
@@ -784,24 +776,8 @@ func recordStageResult(ctx context.Context, store StageCoverageStore, sessionID,
 
 // failStage records an exhausted chunk continuation on coverage and the session.
 func (s *Service) failStage(ctx context.Context, d *storage.OnboardingSyncDispatch, msg string) {
-	if cov, err := s.store.GetOnboardingSyncStageCoverage(ctx, d.SessionID, d.Stage); err == nil && cov != nil {
-		m := msg
-		if m == "" {
-			m = "stage job failed"
-		}
-		cov.Status = storage.OnboardingSyncCoverageFailed
-		cov.LastError = &m
-		if err := s.store.UpdateOnboardingSyncStageCoverage(ctx, cov); err != nil {
-			s.log.Warn("onboardingsync: coverage failure update failed", zap.Error(err))
-		}
-	}
-	m := msg
-	if m == "" {
-		m = "stage job failed"
-	}
-	if err := s.store.SetOnboardingSyncSessionState(ctx, d.SessionID,
-		storage.OnboardingSyncStateFailed, &m); err != nil {
-		s.log.Warn("onboardingsync: session failure mark failed", zap.Error(err))
+	if err := s.store.RecordOnboardingSyncDispatchFailure(ctx, d, msg); err != nil {
+		s.log.Warn("onboardingsync: stage failure write failed", zap.Error(err))
 	}
 }
 
@@ -869,7 +845,8 @@ func (s *Service) finalizeSessions(ctx context.Context) {
 		if state == "" {
 			continue
 		}
-		if err := s.store.SetOnboardingSyncSessionState(ctx, sess.SessionID, state, nil); err != nil {
+		if err := s.store.SetOnboardingSyncSessionState(ctx, sess.SessionID, state, nil,
+			storage.OnboardingSyncStateRunning, storage.OnboardingSyncStateDispatching); err != nil {
 			s.log.Warn("onboardingsync: session finalize failed", zap.Error(err))
 		}
 	}

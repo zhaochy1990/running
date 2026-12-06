@@ -363,6 +363,40 @@ func TestOnboardingPipelineMySQL_RecentRefreshCoalescesChangedEvidence(t *testin
 	}
 }
 
+func TestOnboardingPipelineMySQL_FinalAnalysisOwnsRefresh(t *testing.T) {
+	h := newOnboardingPipelineHarness(t)
+	ctx := t.Context()
+	sess := h.claim(t)
+	parent := h.run(t, sess.InitialRunID)
+	h.dispatch(t, parent.Steps[0].JobID, sess.UserID)
+	backfill := h.child(t, parent.RunID)
+	for range 4 {
+		h.dispatch(t, backfill.Steps[backfill.CurrentStep].JobID, sess.UserID)
+		backfill = h.run(t, backfill.RunID)
+	}
+	final := backfill.Steps[backfill.CurrentStep]
+	if final.Name != analysisRefreshStep {
+		t.Fatalf("expected active final refresh, got %+v", final)
+	}
+	at := timefmt.ShanghaiToday().AddDate(0, 0, -1).Add(time.Hour)
+	if err := h.store.UpsertActivity(ctx, &storage.Activity{UserID: sess.UserID, LabelID: "new-at-boundary",
+		SportType: 1, Date: at, SyncedAt: time.Now().UTC(), Provider: sess.Provider}, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	before := h.pub.count()
+	if err := refreshRecentAnalysis(ctx, h.store, h.runner, sess, &job.Job{PipelineRunID: backfill.RunID}, false); err != nil {
+		t.Fatal(err)
+	}
+	if h.pub.count() != before {
+		t.Fatal("background sweep published a duplicate of the active final analysis")
+	}
+	h.dispatch(t, final.JobID, sess.UserID)
+	published, err := h.store.GetOnboardingRecentAnalysis(ctx, sess.SessionID)
+	if err != nil || published == nil || published.Stale {
+		t.Fatalf("final publication = %+v, %v", published, err)
+	}
+}
+
 func TestOnboardingPipelineMySQL_MigratesTerminalLegacyWithoutDispatch(t *testing.T) {
 	h := newOnboardingPipelineHarness(t)
 	ctx := t.Context()
@@ -477,6 +511,13 @@ func TestOnboardingPipelineMySQL_FencesLateWrites(t *testing.T) {
 	stale := storage.WithManagedOnboardingWrite(ctx, claim, sess.BindingRevision)
 	if err := h.store.SaveOnboardingSyncWorkItemCheckpoint(stale, items[0].ID, "stale-checkpoint"); !errors.Is(err, job.ErrStateChanged) {
 		t.Fatalf("old attempt checkpoint error = %v", err)
+	}
+	pbs := []storage.PersonalBest{{Distance: "1km", PBTimeSec: 240}}
+	if err := h.store.UpsertPersonalBests(stale, sess.UserID, pbs); !errors.Is(err, job.ErrStateChanged) {
+		t.Fatalf("old attempt PB publication error = %v", err)
+	}
+	if err := h.store.UpsertDailyHealth(stale, &storage.DailyHealth{UserID: sess.UserID, Date: sess.AnchorDay}); !errors.Is(err, job.ErrStateChanged) {
+		t.Fatalf("old attempt health publication error = %v", err)
 	}
 
 	if err := h.store.DeleteCredential(ctx, sess.UserID, sess.Provider); err != nil {

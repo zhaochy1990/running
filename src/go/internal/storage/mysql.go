@@ -302,6 +302,13 @@ func (s *Store) Close() error {
 type jobStore struct{ db *gorm.DB }
 
 func (s *jobStore) Create(ctx context.Context, j *job.Job) error {
+	if strings.HasPrefix(j.IdempotencyKey, OnboardingSyncJobKeyPrefix) {
+		return s.createLegacyOnboardingJob(ctx, j)
+	}
+	return s.create(ctx, j)
+}
+
+func (s *jobStore) create(ctx context.Context, j *job.Job) error {
 	err := s.db.WithContext(ctx).Create(toJobModel(j)).Error
 	if isDuplicateKey(err) {
 		return job.ErrConflict

@@ -89,9 +89,11 @@ func (s *Store) ReplaceActivityTrainingLoad(ctx context.Context, userID string, 
 	if len(rows) == 0 {
 		return nil
 	}
-	return s.db.WithContext(ctx).
-		Clauses(clause.OnConflict{UpdateAll: true}).
-		CreateInBatches(&rows, 200).Error
+	return s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		return db.
+			Clauses(clause.OnConflict{UpdateAll: true}).
+			CreateInBatches(&rows, 200).Error
+	})
 }
 
 // ReplaceDailyTrainingLoad upserts daily PMC rows (on user_id,date).
@@ -110,9 +112,11 @@ func (s *Store) ReplaceDailyTrainingLoad(ctx context.Context, userID string, row
 	if len(rows) == 0 {
 		return nil
 	}
-	return s.db.WithContext(ctx).
-		Clauses(clause.OnConflict{UpdateAll: true}).
-		CreateInBatches(&rows, 200).Error
+	return s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		return db.
+			Clauses(clause.OnConflict{UpdateAll: true}).
+			CreateInBatches(&rows, 200).Error
+	})
 }
 
 // ReplaceCalibrationZones replaces the zone rows for one snapshot across the two
@@ -170,7 +174,7 @@ func (s *Store) ReplaceActivityZones(ctx context.Context, userID, labelID string
 		rows[i].UserID = uid
 		rows[i].LabelID = labelID
 	}
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return s.onboardingTransaction(ctx, func(tx *gorm.DB) error {
 		if err := tx.Where("user_id = ? AND label_id = ?", uid, labelID).
 			Delete(&ActivityZone{}).Error; err != nil {
 			return err
@@ -199,7 +203,7 @@ func (s *Store) ReplacePersonalBests(ctx context.Context, userID string, pbs []P
 			pbs[i].UpdatedAt = now
 		}
 	}
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return s.onboardingTransaction(ctx, func(tx *gorm.DB) error {
 		if err := tx.Where("user_id = ?", uid).Delete(&PersonalBest{}).Error; err != nil {
 			return err
 		}
@@ -229,7 +233,9 @@ func (s *Store) UpsertPersonalBests(ctx context.Context, userID string, pbs []Pe
 			pbs[i].UpdatedAt = now
 		}
 	}
-	return s.db.WithContext(ctx).
-		Clauses(clause.OnConflict{UpdateAll: true}).
-		CreateInBatches(&pbs, 100).Error
+	return s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		return db.
+			Clauses(clause.OnConflict{UpdateAll: true}).
+			CreateInBatches(&pbs, 100).Error
+	})
 }

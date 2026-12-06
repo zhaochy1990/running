@@ -34,6 +34,7 @@ func ManagedHistoricalHandler(store *storage.Store, next job.Handler, auto bool,
 		if sess == nil || sess.UserID != j.UserID || sess.State == storage.OnboardingSyncStateSuperseded {
 			return `{"status":"superseded","reason":"binding_revision_changed"}`, nil
 		}
+		ctx = storage.WithManagedOnboardingWrite(ctx, j, sess.BindingRevision)
 		input := map[string]any{}
 		if err := json.Unmarshal([]byte(j.InputJSON), &input); err != nil {
 			return "", job.NewPermanentError("bad_payload", err)
@@ -84,6 +85,18 @@ func resolveHistoricalStep(ctx context.Context, store *storage.Store, sess *stor
 	runs, err := store.ReadOnboardingHistoricalRuns(ctx, sess)
 	if err != nil {
 		return "", false, err
+	}
+	if run := runs.ActiveCalibration; run != nil && run.BindingRevision < sess.BindingRevision {
+		if err := store.SupersedeHistoricalRecomputeRun(ctx, run.RunID, "binding_revision_changed"); err != nil {
+			return "", false, err
+		}
+		runs.ActiveCalibration = nil
+	}
+	if run := runs.ActiveMetrics; run != nil && run.BindingRevision < sess.BindingRevision {
+		if err := store.SupersedeHistoricalMetricsRun(ctx, run.RunID, "binding_revision_changed"); err != nil {
+			return "", false, err
+		}
+		runs.ActiveMetrics = nil
 	}
 	asOf, _ := input["as_of_day"].(string)
 	if asOf == "" {
@@ -179,7 +192,7 @@ func rewindHistoricalInputs(j *job.Job) (string, string, time.Duration) {
 		}
 	}
 	switch reason {
-	case "data_revision_changed", "policy_revision_changed", "calibration_bundle_changed", "calibration_run_active":
+	case "data_revision_changed", "input_revision_changed", "policy_revision_changed", "calibration_bundle_changed", "calibration_run_active":
 		return calibrationStep, `{"request":true,"run_id":"","chunk_seq":0,"as_of_day":""}`, 5 * time.Second
 	default:
 		return "", "", 0

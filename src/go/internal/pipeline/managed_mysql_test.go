@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"sync"
@@ -646,4 +647,77 @@ func settleManagedForTest(t *testing.T, s *storage.Store, o *Orchestrator, run *
 		t.Fatal(err)
 	}
 	return j
+}
+
+func TestManagedOnboardingRetryChecksLockedBinding(t *testing.T) {
+	s := managedMySQL(t)
+	ctx := t.Context()
+	if err := s.AutoMigrateWatch(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pub := &managedTestPublisher{}
+	reg := NewRegistry()
+	reg.MustRegister(Def{Name: storage.OnboardingInitialPipeline, Managed: true, Steps: []StepDef{
+		{Name: "raw", JobType: "raw_sync"},
+	}})
+	o := New(s.Pipelines(), job.NewStoreEnqueuer(s.Jobs(), pub), reg)
+	for _, rebind := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rebind=%v", rebind), func(t *testing.T) {
+			ctx := t.Context()
+			uid := uuid.NewString()
+			account := "watch-account-one"
+			credential := &storage.ProviderCredential{
+				UserID: uid, Provider: "coros", ProviderUserID: &account, UpdatedAt: time.Now().UTC(),
+			}
+			if err := s.SaveCredential(ctx, credential); err != nil {
+				t.Fatal(err)
+			}
+			binding, err := s.GetWatchBinding(ctx, uid)
+			if err != nil || binding == nil {
+				t.Fatalf("watch binding = %+v, %v", binding, err)
+			}
+			input := fmt.Sprintf(`{"provider":"coros","binding_revision":%d}`, binding.Revision)
+			run, err := o.StartManaged(ctx, storage.OnboardingInitialPipeline, uid, uid, "binding-retry", input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldJob := settleManagedForTest(t, s, o, run, job.StatusFailed, "")
+			retry := func(revision int64) error {
+				return o.RetryManagedWithReservation(ctx, run.RunID, func(ctx context.Context, runID string, callback func(*job.PipelineRun, job.ManagedPipelineTx) (bool, error)) error {
+					return s.MutateManagedOnboardingRetry(ctx, runID, uid, credential.Provider, revision, callback)
+				})
+			}
+			if rebind {
+				replacement := "watch-account-two"
+				credential.ProviderUserID = &replacement
+				if err := s.SaveCredential(ctx, credential); err != nil {
+					t.Fatal(err)
+				}
+				if err := retry(binding.Revision); !errors.Is(err, storage.ErrOnboardingSyncStaleBinding) {
+					t.Fatalf("stale request reserved retry: %v", err)
+				}
+				if err := retry(binding.Revision + 1); !errors.Is(err, storage.ErrOnboardingSyncStaleBinding) {
+					t.Fatalf("current binding retried old run: %v", err)
+				}
+				current, err := s.Pipelines().Get(ctx, run.RunID)
+				if err != nil || current.Status != job.StatusFailed || current.Steps[0].JobID != oldJob.ID ||
+					current.Steps[0].RetryGeneration != 0 {
+					t.Fatalf("stale retry mutated run: %+v, %v", current, err)
+				}
+				jobs, err := s.PipelineJobs(ctx, run.RunID, 0)
+				if err != nil || len(jobs) != 1 {
+					t.Fatalf("stale retry persisted a new job: %+v, %v", jobs, err)
+				}
+				return
+			}
+			if err := retry(binding.Revision); err != nil {
+				t.Fatal(err)
+			}
+			current, err := s.Pipelines().Get(ctx, run.RunID)
+			if err != nil || current.Status != job.StatusRunning || current.Steps[0].JobID == oldJob.ID ||
+				current.Steps[0].RetryGeneration != 1 || pub.published(current.Steps[0].JobID) != 1 {
+				t.Fatalf("valid retry did not reserve and publish: %+v, %v", current, err)
+			}
+		})
+	}
 }

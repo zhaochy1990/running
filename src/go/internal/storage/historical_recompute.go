@@ -256,7 +256,7 @@ func (s *Store) ClaimOrCreateHistoricalRecomputeRun(ctx context.Context, spec Hi
 		return nil
 	}
 	txErr := withDeadlockRetry(func() error {
-		return s.db.WithContext(ctx).Transaction(claim)
+		return s.onboardingTransaction(ctx, claim)
 	})
 	if txErr != nil {
 		return nil, txErr
@@ -357,7 +357,7 @@ func (s *Store) AdoptHistoricalRecomputeRun(ctx context.Context, runID, jobID st
 		return nil, errors.New("storage: historical recompute adoption requires a job id")
 	}
 	var out HistoricalRecomputeRun
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := s.onboardingTransaction(ctx, func(tx *gorm.DB) error {
 		run, err := lockHistoricalRecomputeRun(tx, runID)
 		if err != nil {
 			return err
@@ -498,7 +498,7 @@ func (s *Store) CommitHistoricalRecomputeBatch(ctx context.Context, runID, jobID
 	var out HistoricalRecomputeBatchOutcome
 	commit := func() error {
 		out = HistoricalRecomputeBatchOutcome{}
-		return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return s.onboardingTransaction(ctx, func(tx *gorm.DB) error {
 			run, err := lockHistoricalRecomputeRun(tx, runID)
 			if err != nil {
 				return err
@@ -581,7 +581,7 @@ func historicalRecomputeTargetDayCount(run *HistoricalRecomputeRun) (int, error)
 
 func (s *Store) FreezeHistoricalRecomputeRun(ctx context.Context, runID, jobID string) (*HistoricalRecomputeRun, error) {
 	var out HistoricalRecomputeRun
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := s.onboardingTransaction(ctx, func(tx *gorm.DB) error {
 		run, err := lockHistoricalRecomputeRun(tx, runID)
 		if err != nil {
 			return err
@@ -638,21 +638,25 @@ func (s *Store) FreezeHistoricalRecomputeRun(ctx context.Context, runID, jobID s
 // SupersedeHistoricalRecomputeRun marks an active run superseded with a
 // reason. Idempotent; only active states transition.
 func (s *Store) SupersedeHistoricalRecomputeRun(ctx context.Context, runID, reason string) error {
-	return s.db.WithContext(ctx).Model(&HistoricalRecomputeRun{}).
-		Where("run_id = ? AND state IN ?", runID,
-			[]string{HistoricalRecomputeStatePending, HistoricalRecomputeStateRunning}).
-		Updates(map[string]any{"state": HistoricalRecomputeStateSuperseded,
-			"supersede_reason": reason, "updated_at": time.Now().UTC()}).Error
+	return s.onboardingWrite(ctx, func(tx *gorm.DB) error {
+		return tx.Model(&HistoricalRecomputeRun{}).
+			Where("run_id = ? AND state IN ?", runID,
+				[]string{HistoricalRecomputeStatePending, HistoricalRecomputeStateRunning}).
+			Updates(map[string]any{"state": HistoricalRecomputeStateSuperseded,
+				"supersede_reason": reason, "updated_at": time.Now().UTC()}).Error
+	})
 }
 
 // FailHistoricalRecomputeRun records a terminal failure (chunk budget or
 // unrecoverable executor error).
 func (s *Store) FailHistoricalRecomputeRun(ctx context.Context, runID, msg string) error {
-	return s.db.WithContext(ctx).Model(&HistoricalRecomputeRun{}).
-		Where("run_id = ? AND state IN ?", runID,
-			[]string{HistoricalRecomputeStatePending, HistoricalRecomputeStateRunning}).
-		Updates(map[string]any{"state": HistoricalRecomputeStateFailed,
-			"last_error": msg, "updated_at": time.Now().UTC()}).Error
+	return s.onboardingWrite(ctx, func(tx *gorm.DB) error {
+		return tx.Model(&HistoricalRecomputeRun{}).
+			Where("run_id = ? AND state IN ?", runID,
+				[]string{HistoricalRecomputeStatePending, HistoricalRecomputeStateRunning}).
+			Updates(map[string]any{"state": HistoricalRecomputeStateFailed,
+				"last_error": msg, "updated_at": time.Now().UTC()}).Error
+	})
 }
 
 // HistoricalRecomputeFingerprint pins one explicit recompute run's input

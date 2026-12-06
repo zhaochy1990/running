@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -200,7 +201,6 @@ func (s *Store) PrepareOnboardingPipelineStage(ctx context.Context, sessionID, s
 		}).Error
 	}
 	if claim, ok := ctx.Value(managedOnboardingWriteKey{}).(managedOnboardingWrite); ok {
-		// The binding lock serializes all preparations for this athlete.
 		return s.withManagedOnboardingClaim(ctx, claim.job, claim.revision, func(scoped *Store) error {
 			return prepare(scoped.db)
 		})
@@ -255,7 +255,7 @@ func (s *Store) ClaimOnboardingAnalysisRefresh(ctx context.Context, initialID st
 			}
 			var active int64
 			if err := tx.Model(&jobModel{}).Where("pipeline_run_id = ? AND step_name IN ? AND status IN ?",
-				candidate.PipelineRunID, []string{"recent_analysis", candidate.StepName}, []job.Status{job.StatusQueued, job.StatusRunning}).Count(&active).Error; err != nil || active > 0 {
+				candidate.PipelineRunID, []string{"recent_analysis", "recent_analysis_refresh", candidate.StepName}, []job.Status{job.StatusQueued, job.StatusRunning}).Count(&active).Error; err != nil || active > 0 {
 				return err
 			}
 			if !milestone {
@@ -333,8 +333,6 @@ type managedOnboardingWrite struct {
 	revision int64
 }
 
-// WithManagedOnboardingWrite fences domain checkpoints written by one claimed
-// attempt. Legacy sync calls use the same stores without a claim.
 func WithManagedOnboardingWrite(ctx context.Context, claim *job.Job, revision int64) context.Context {
 	return context.WithValue(ctx, managedOnboardingWriteKey{}, managedOnboardingWrite{job: claim, revision: revision})
 }
@@ -346,6 +344,15 @@ func (s *Store) onboardingWrite(ctx context.Context, write func(*gorm.DB) error)
 		})
 	}
 	return write(s.db.WithContext(ctx))
+}
+
+func (s *Store) onboardingTransaction(ctx context.Context, write func(*gorm.DB) error, options ...*sql.TxOptions) error {
+	if claim, ok := ctx.Value(managedOnboardingWriteKey{}).(managedOnboardingWrite); ok {
+		return s.withManagedOnboardingClaim(ctx, claim.job, claim.revision, func(scoped *Store) error {
+			return write(scoped.db)
+		}, options...)
+	}
+	return s.db.WithContext(ctx).Transaction(write, options...)
 }
 
 func (s *Store) PublishManagedRecentAnalysis(ctx context.Context, claim *job.Job, revision int64, fromDay string, result *OnboardingRecentAnalysis) error {
@@ -366,7 +373,7 @@ func (s *Store) PublishManagedRecentAnalysis(ctx context.Context, claim *job.Job
 	})
 }
 
-func (s *Store) withManagedOnboardingClaim(ctx context.Context, claim *job.Job, revision int64, write func(*Store) error) error {
+func (s *Store) withManagedOnboardingClaim(ctx context.Context, claim *job.Job, revision int64, write func(*Store) error, options ...*sql.TxOptions) error {
 	return withDeadlockRetry(func() error {
 		return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			var binding WatchBindingState
@@ -377,18 +384,22 @@ func (s *Store) withManagedOnboardingClaim(ctx context.Context, claim *job.Job, 
 			if err != nil {
 				return err
 			}
-			var row jobModel
-			err = tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-				Where("id = ? AND status = ? AND attempts = ?", claim.ID, job.StatusRunning, claim.Attempts).Take(&row).Error
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return job.ErrStateChanged
-			}
-			if err != nil {
+			if err := validateManagedOnboardingAttempt(tx, claim); err != nil {
 				return err
 			}
 			return write(&Store{db: tx})
-		})
+		}, options...)
 	})
+}
+
+func validateManagedOnboardingAttempt(tx *gorm.DB, claim *job.Job) error {
+	var row jobModel
+	err := tx.Select("id").Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("id = ? AND user_id = ? AND managed = ? AND status = ? AND attempts = ?", claim.ID, claim.UserID, true, job.StatusRunning, claim.Attempts).Take(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return job.ErrStateChanged
+	}
+	return err
 }
 
 type OnboardingAnalysisRefreshCandidate struct {

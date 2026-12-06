@@ -131,7 +131,16 @@ func (s *Service) retryManaged(ctx context.Context, sess *storage.OnboardingSync
 	if s.pipelines == nil {
 		return nil, errors.New("onboarding pipeline runner unavailable")
 	}
-	if err := s.pipelines.RetryManaged(ctx, id); err != nil {
+	guardedStore, ok := s.store.(interface {
+		MutateManagedOnboardingRetry(context.Context, string, string, string, int64, func(*job.PipelineRun, job.ManagedPipelineTx) (bool, error)) error
+	})
+	if !ok {
+		return nil, errors.New("onboarding pipeline retry reservation unavailable")
+	}
+	reserve := func(ctx context.Context, runID string, fn func(*job.PipelineRun, job.ManagedPipelineTx) (bool, error)) error {
+		return guardedStore.MutateManagedOnboardingRetry(ctx, runID, sess.UserID, sess.Provider, sess.BindingRevision, fn)
+	}
+	if err := s.pipelines.RetryManagedWithReservation(ctx, id, reserve); err != nil {
 		if !errors.Is(err, pipeline.ErrNoFailedStep) {
 			return nil, err
 		}

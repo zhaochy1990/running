@@ -47,8 +47,6 @@ func (s *Store) MigrateLegacyOnboarding(ctx context.Context, id string, apply bo
 				}
 				return err
 			}
-			// Check for an existing conversion after locking the legacy owner. A
-			// concurrent migration or sweep may have committed while we waited.
 			if run, err := store.PipelineRunByID(ctx, id); err == nil {
 				if run.Name != OnboardingInitialPipeline || !run.Managed {
 					return fmt.Errorf("legacy onboarding ID matches an unrelated run")
@@ -203,8 +201,6 @@ func migrateLegacyAuxiliaryEvidence(tx *gorm.DB, evidence OnboardingLegacyEviden
 	return nil
 }
 
-// ReserveLegacyOnboardingHistoricalJob serializes a legacy sweep's new job
-// with migration. A still-queued job makes migration wait for the old owner.
 func (s *Store) ReserveLegacyOnboardingHistoricalJob(ctx context.Context, sessionID string, candidate *job.Job) (bool, error) {
 	reserved := false
 	err := withDeadlockRetry(func() error {

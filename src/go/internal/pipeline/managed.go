@@ -89,8 +89,12 @@ func (o *Orchestrator) RetryManaged(ctx context.Context, runID string) error {
 	if err != nil {
 		return err
 	}
+	return o.RetryManagedWithReservation(ctx, runID, store.MutateManaged)
+}
+
+func (o *Orchestrator) RetryManagedWithReservation(ctx context.Context, runID string, reserve func(context.Context, string, func(*job.PipelineRun, job.ManagedPipelineTx) (bool, error)) error) error {
 	var next *job.Job
-	err = store.MutateManaged(ctx, runID, func(run *job.PipelineRun, tx job.ManagedPipelineTx) (bool, error) {
+	err := reserve(ctx, runID, func(run *job.PipelineRun, tx job.ManagedPipelineTx) (bool, error) {
 		def, ok := o.reg.Get(run.Name)
 		if !run.Managed || !ok || !def.Managed || run.Outcome == "superseded" {
 			return false, ErrNoFailedStep

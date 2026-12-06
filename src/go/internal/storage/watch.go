@@ -239,6 +239,14 @@ func (s *Store) publishActivity(ctx context.Context, sess *PublishSession, a *Ac
 		if err := validatePublishFence(tx, uid, sess); err != nil {
 			return err
 		}
+		if claim, ok := ctx.Value(managedOnboardingWriteKey{}).(managedOnboardingWrite); ok {
+			if claim.job.UserID != uid || claim.revision != sess.BindingRevision {
+				return ErrOnboardingSyncStaleBinding
+			}
+			if err := validateManagedOnboardingAttempt(tx, claim.job); err != nil {
+				return err
+			}
+		}
 		return writeActivityInTx(tx, a, laps, len(ts), zones, blobWritten, preserveEmpty)
 	})
 	if intentKey != "" {
@@ -392,7 +400,9 @@ func (s *Store) UpsertDailyHealth(ctx context.Context, h *DailyHealth) error {
 		return err
 	}
 	h.UserID = uid
-	return s.db.WithContext(ctx).Clauses(clause.OnConflict{UpdateAll: true}).Create(h).Error
+	return s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		return db.Clauses(clause.OnConflict{UpdateAll: true}).Create(h).Error
+	})
 }
 
 // UpsertDashboard upserts the per-user dashboard row.
@@ -402,7 +412,9 @@ func (s *Store) UpsertDashboard(ctx context.Context, d *Dashboard) error {
 		return err
 	}
 	d.UserID = uid
-	return s.db.WithContext(ctx).Clauses(clause.OnConflict{UpdateAll: true}).Create(d).Error
+	return s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		return db.Clauses(clause.OnConflict{UpdateAll: true}).Create(d).Error
+	})
 }
 
 // UpsertDashboardPreservingNil updates only metrics present in the response.
@@ -428,7 +440,7 @@ func (s *Store) UpsertDashboardPreservingNil(ctx context.Context, d *Dashboard) 
 			updates[key] = value
 		}
 	}
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return s.onboardingTransaction(ctx, func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(d).Error; err != nil {
 			return err
 		}
@@ -443,7 +455,9 @@ func (s *Store) UpsertDailyHRV(ctx context.Context, h *DailyHRV) error {
 		return err
 	}
 	h.UserID = uid
-	return s.db.WithContext(ctx).Clauses(clause.OnConflict{UpdateAll: true}).Create(h).Error
+	return s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		return db.Clauses(clause.OnConflict{UpdateAll: true}).Create(h).Error
+	})
 }
 
 // UpsertRacePrediction upserts a race_predictions row.
@@ -453,7 +467,9 @@ func (s *Store) UpsertRacePrediction(ctx context.Context, p *RacePrediction) err
 		return err
 	}
 	p.UserID = uid
-	return s.db.WithContext(ctx).Clauses(clause.OnConflict{UpdateAll: true}).Create(p).Error
+	return s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		return db.Clauses(clause.OnConflict{UpdateAll: true}).Create(p).Error
+	})
 }
 
 // MetaKeyLastSyncTime is the sync_meta key holding the RFC3339 UTC timestamp of

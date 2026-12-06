@@ -2,6 +2,8 @@ package storage
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"time"
 
 	"gorm.io/gorm"
@@ -49,7 +51,6 @@ func (s *Store) PipelineJobs(ctx context.Context, runID string, limit int) ([]*j
 	return domainJobs(rows), nil
 }
 
-// PipelineRecentStepJobs applies the history limit independently to each step.
 func (s *Store) PipelineRecentStepJobs(ctx context.Context, runID string, limit int) ([]*job.Job, error) {
 	db := s.db.WithContext(ctx)
 	ranked := db.Model(&jobModel{}).
@@ -100,6 +101,41 @@ func (s *pipelineStore) MutateManaged(ctx context.Context, runID string, fn func
 		return fn(run, &pipelineStore{db: tx})
 	})
 	return err
+}
+
+func (s *Store) MutateManagedOnboardingRetry(ctx context.Context, runID, userID, provider string, revision int64, fn func(*job.PipelineRun, job.ManagedPipelineTx) (bool, error)) error {
+	uid, err := canonicalUserID(userID)
+	if err != nil {
+		return err
+	}
+	return withDeadlockRetry(func() error {
+		return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			var binding WatchBindingState
+			err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("user_id = ?", uid).First(&binding).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrOnboardingSyncStaleBinding
+			}
+			if err != nil {
+				return err
+			}
+			if binding.Provider == nil || *binding.Provider != provider || binding.Revision != revision {
+				return ErrOnboardingSyncStaleBinding
+			}
+			return (&pipelineStore{db: tx}).MutateManaged(ctx, runID, func(run *job.PipelineRun, work job.ManagedPipelineTx) (bool, error) {
+				if run.UserID != uid || !run.Managed || (run.Name != OnboardingInitialPipeline && run.Name != OnboardingBackfillPipeline) {
+					return false, ErrOnboardingSyncStaleBinding
+				}
+				var input OnboardingPipelineInput
+				if err := json.Unmarshal([]byte(run.InputJSON), &input); err != nil {
+					return false, err
+				}
+				if input.Provider != provider || input.BindingRevision != revision {
+					return false, ErrOnboardingSyncStaleBinding
+				}
+				return fn(run, work)
+			})
+		})
+	})
 }
 
 func (s *pipelineStore) ManagedPending(ctx context.Context, now time.Time, limit int) ([]*job.Job, error) {
