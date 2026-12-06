@@ -12,6 +12,9 @@ import (
 
 func historicalRecomputeTestRun(t *testing.T, st *Store, uid, owner, from, to string) *HistoricalRecomputeRun {
 	t.Helper()
+	if err := st.AutoMigrateWatch(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	claim, err := st.ClaimOrCreateHistoricalRecomputeRun(t.Context(), HistoricalRecomputeClaimSpec{
 		RunID: uuid.NewString(), UserID: uid, Provider: "coros",
 		AnalysisAsOfDay: to, TargetFromDay: from, TargetToDay: to,

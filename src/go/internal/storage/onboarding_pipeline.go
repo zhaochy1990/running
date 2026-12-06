@@ -337,40 +337,67 @@ func WithManagedOnboardingWrite(ctx context.Context, claim *job.Job, revision in
 	return context.WithValue(ctx, managedOnboardingWriteKey{}, managedOnboardingWrite{job: claim, revision: revision})
 }
 
+type managedAnalysisInputsKey struct{}
+
+type managedAnalysisInputs struct {
+	fromDay, asOfDay, anchorDay, fingerprint string
+}
+
+func WithManagedOnboardingAnalysisInputs(ctx context.Context, fromDay, asOfDay, anchorDay, fingerprint string) context.Context {
+	return context.WithValue(ctx, managedAnalysisInputsKey{}, managedAnalysisInputs{
+		fromDay: fromDay, asOfDay: asOfDay, anchorDay: anchorDay, fingerprint: fingerprint,
+	})
+}
+
 func (s *Store) onboardingWrite(ctx context.Context, write func(*gorm.DB) error) error {
 	if claim, ok := ctx.Value(managedOnboardingWriteKey{}).(managedOnboardingWrite); ok {
-		return s.withManagedOnboardingClaim(ctx, claim.job, claim.revision, func(scoped *Store) error {
-			return write(scoped.db)
-		})
+		return s.onboardingWriteWithClaim(ctx, claim, write)
 	}
 	return write(s.db.WithContext(ctx))
 }
 
 func (s *Store) onboardingTransaction(ctx context.Context, write func(*gorm.DB) error, options ...*sql.TxOptions) error {
 	if claim, ok := ctx.Value(managedOnboardingWriteKey{}).(managedOnboardingWrite); ok {
-		return s.withManagedOnboardingClaim(ctx, claim.job, claim.revision, func(scoped *Store) error {
-			return write(scoped.db)
-		}, options...)
+		return s.onboardingWriteWithClaim(ctx, claim, write, options...)
 	}
 	return s.db.WithContext(ctx).Transaction(write, options...)
 }
 
+func (s *Store) onboardingWriteWithClaim(ctx context.Context, claim managedOnboardingWrite, write func(*gorm.DB) error, options ...*sql.TxOptions) error {
+	return s.withManagedOnboardingClaim(ctx, claim.job, claim.revision, func(scoped *Store) error {
+		if inputs, ok := ctx.Value(managedAnalysisInputsKey{}).(managedAnalysisInputs); ok {
+			if err := scoped.validateManagedRecentAnalysisInputs(ctx, claim.job.UserID, claim.revision, inputs); err != nil {
+				return err
+			}
+		}
+		return write(scoped.db)
+	}, options...)
+}
+
 func (s *Store) PublishManagedRecentAnalysis(ctx context.Context, claim *job.Job, revision int64, fromDay string, result *OnboardingRecentAnalysis) error {
 	return s.withManagedOnboardingClaim(ctx, claim, revision, func(scoped *Store) error {
-		policy, err := scoped.CalibrationPolicy(ctx)
-		if err != nil {
+		inputs := managedAnalysisInputs{fromDay: fromDay, asOfDay: result.AsOfDay, anchorDay: result.AnchorDay, fingerprint: result.InputFingerprint}
+		if err := scoped.validateManagedRecentAnalysisInputs(ctx, claim.UserID, revision, inputs); err != nil {
 			return err
-		}
-		digest, err := scoped.OnboardingAnalysisDigest(ctx, claim.UserID, fromDay, result.AsOfDay)
-		if err != nil {
-			return err
-		}
-		if result.AsOfDay != timefmt.ShanghaiToday().Format("2006-01-02") ||
-			result.InputFingerprint != AnalysisFingerprint(result.AnchorDay, result.AsOfDay, revision, policy, digest) {
-			return ErrOnboardingAnalysisInputsChanged
 		}
 		return scoped.UpsertOnboardingRecentAnalysis(ctx, result)
 	})
+}
+
+func (s *Store) validateManagedRecentAnalysisInputs(ctx context.Context, userID string, revision int64, inputs managedAnalysisInputs) error {
+	policy, err := s.CalibrationPolicy(ctx)
+	if err != nil {
+		return err
+	}
+	digest, err := s.OnboardingAnalysisDigest(ctx, userID, inputs.fromDay, inputs.asOfDay)
+	if err != nil {
+		return err
+	}
+	if inputs.asOfDay != timefmt.ShanghaiToday().Format(time.DateOnly) ||
+		inputs.fingerprint != AnalysisFingerprint(inputs.anchorDay, inputs.asOfDay, revision, policy, digest) {
+		return ErrOnboardingAnalysisInputsChanged
+	}
+	return nil
 }
 
 func (s *Store) withManagedOnboardingClaim(ctx context.Context, claim *job.Job, revision int64, write func(*Store) error, options ...*sql.TxOptions) error {

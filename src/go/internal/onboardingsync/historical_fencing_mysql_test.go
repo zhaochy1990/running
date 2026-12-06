@@ -178,3 +178,75 @@ func reclaimedHistoricalClaim(t *testing.T, h *onboardingPipelineHarness, sess *
 	}
 	return runID, old, storage.WithManagedOnboardingWrite(ctx, current, sess.BindingRevision)
 }
+
+func TestOnboardingPipelineMySQL_HistoricalReservationWaitsForConcurrentManualRun(t *testing.T) {
+	h := newOnboardingPipelineHarness(t)
+	for _, tc := range []struct{ step, jobType, manualStep string }{
+		{calibrationStep, catalog.JobTypeHistoricalCalibrationRecompute, calibrationStep},
+		{calibrationStep, catalog.JobTypeHistoricalCalibrationRecompute, metricsStep},
+		{metricsStep, catalog.JobTypeHistoricalMetricsRecompute, calibrationStep},
+		{metricsStep, catalog.JobTypeHistoricalMetricsRecompute, metricsStep},
+	} {
+		t.Run(tc.step+"/manual_"+tc.manualStep, func(t *testing.T) {
+			ctx := t.Context()
+			sess := h.claim(t)
+			autoID, prior, _ := reclaimedHistoricalClaim(t, h, sess, tc.step, tc.jobType)
+			current, err := h.store.JobByID(ctx, prior.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload, err := json.Marshal(map[string]string{"session_id": sess.SessionID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			current.InputJSON = string(payload)
+
+			manualID, manualJobID := uuid.NewString(), uuid.NewString()
+			reserve := func(ctx context.Context, step, runID, jobID, actor, fingerprint string) error {
+				day := sess.AnchorDay
+				if step == calibrationStep {
+					_, err := h.store.ClaimOrCreateHistoricalRecomputeRun(ctx, storage.HistoricalRecomputeClaimSpec{
+						RunID: runID, UserID: sess.UserID, Provider: sess.Provider, JobID: jobID,
+						CreatedBy: actor, BindingRevision: sess.BindingRevision, AnalysisAsOfDay: day, TargetFromDay: day, TargetToDay: day,
+						InputFingerprint: fingerprint,
+					})
+					return err
+				}
+				_, err := h.store.ClaimOrCreateHistoricalMetricsRun(ctx, storage.HistoricalMetricsClaimSpec{
+					RunID: runID, UserID: sess.UserID, Provider: sess.Provider, JobID: jobID,
+					CreatedBy: actor, BindingRevision: sess.BindingRevision, AnalysisAsOfDay: day, TargetFromDay: day, TargetToDay: day,
+					InputFingerprint: fingerprint,
+				})
+				return err
+			}
+			entered := false
+			handler := ManagedHistoricalHandler(h.store, func(claimCtx context.Context, _ *job.Job, _ job.Heartbeat) (string, error) {
+				entered = true
+				if err := reserve(ctx, tc.manualStep, manualID, manualJobID, sess.UserID, "manual-input"); err != nil {
+					return "", fmt.Errorf("manual claim: %w", err)
+				}
+				return "", reserve(claimCtx, tc.step, autoID, current.ID, storage.OnboardingHistoricalActor, "auto-claim-different-input")
+			}, true, HistoricalInputsValidator{})
+			got, err := handler(ctx, current, nil)
+			if err != nil || !entered || got != `{"status":"waiting_recompute"}` {
+				t.Fatalf("automatic claim = %q, %v, entered=%v", got, err, entered)
+			}
+			runs, err := h.store.ReadOnboardingHistoricalRuns(ctx, sess)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.manualStep == calibrationStep {
+				if active := runs.ActiveCalibration; active == nil || active.RunID != manualID || active.LastJobID == nil || *active.LastJobID != manualJobID {
+					t.Fatalf("manual calibration state = %+v", active)
+				}
+				if runs.ActiveMetrics != nil {
+					t.Fatalf("unexpected automatic metrics run = %+v", runs.ActiveMetrics)
+				}
+			} else if active := runs.ActiveMetrics; active == nil || active.RunID != manualID || active.LastJobID == nil || *active.LastJobID != manualJobID {
+				t.Fatalf("manual metrics state = %+v", active)
+			} else if runs.ActiveCalibration != nil {
+				t.Fatalf("unexpected automatic calibration run = %+v", runs.ActiveCalibration)
+			}
+		})
+	}
+}

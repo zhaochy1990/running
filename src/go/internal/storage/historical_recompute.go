@@ -206,6 +206,9 @@ func (s *Store) ClaimOrCreateHistoricalRecomputeRun(ctx context.Context, spec Hi
 	res := &HistoricalRecomputeClaimResult{}
 	claim := func(tx *gorm.DB) error {
 		*res = HistoricalRecomputeClaimResult{}
+		if err := guardHistoricalReservation(ctx, tx, spec.UserID, spec.BindingRevision, &HistoricalMetricsRun{}); err != nil {
+			return err
+		}
 		var active []HistoricalRecomputeRun
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("user_id = ? AND state IN ?", spec.UserID,
@@ -217,6 +220,9 @@ func (s *Store) ClaimOrCreateHistoricalRecomputeRun(ctx context.Context, spec Hi
 			spec.BindingRevision, spec.PolicyVersion, spec.PolicyRevision, spec.InputFingerprint)
 		for i := range active {
 			a := active[i]
+			if managedHistoricalClaimConflicts(ctx, a.BindingRevision, a.LastJobID) {
+				return ErrManagedHistoricalRunBusy
+			}
 			if historicalRecomputeIdentity(a) == newIdentity {
 				res.Run, res.Created = &active[i], false
 				return nil // merge: same pinned revision → same logical run
@@ -326,7 +332,30 @@ var (
 	ErrHistoricalRecomputeNotActive        = errors.New("storage: historical recompute run is not active")
 	ErrHistoricalRecomputeIncomplete       = errors.New("storage: historical recompute ledger does not cover the target window")
 	ErrHistoricalRecomputeDayOutsideWindow = errors.New("storage: historical recompute day is outside the target window")
+	ErrManagedHistoricalRunBusy            = errors.New("storage: historical recompute for this binding is already active")
 )
+
+func managedHistoricalClaimConflicts(ctx context.Context, revision int64, owner *string) bool {
+	claim, managed := ctx.Value(managedOnboardingWriteKey{}).(managedOnboardingWrite)
+	return managed && claim.revision == revision && derefString(owner) != claim.job.ID
+}
+
+func guardHistoricalReservation(ctx context.Context, tx *gorm.DB, userID string, revision int64, opposite any) error {
+	if _, managed := ctx.Value(managedOnboardingWriteKey{}).(managedOnboardingWrite); !managed {
+		var binding WatchBindingState
+		return tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("user_id").Where("user_id = ?", userID).Find(&binding).Error
+	}
+	var active bool
+	err := tx.Model(opposite).Select("1").Where("user_id = ? AND binding_revision = ? AND state IN ?", userID, revision,
+		[]string{HistoricalRecomputeStatePending, HistoricalRecomputeStateRunning}).Limit(1).Scan(&active).Error
+	if err != nil {
+		return err
+	}
+	if active {
+		return ErrManagedHistoricalRunBusy
+	}
+	return nil
+}
 
 type HistoricalRecomputeDayPublication struct {
 	Day    string

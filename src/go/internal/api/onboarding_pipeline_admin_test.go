@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zhaochy1990/stride/internal/catalog"
 	"github.com/zhaochy1990/stride/internal/job"
 	"github.com/zhaochy1990/stride/internal/storage"
 )
@@ -47,7 +48,7 @@ func TestAdminOnboardingPipelineContract(t *testing.T) {
 	h := newPipelineAdminHarness(t)
 	admin := h.bearerWithClaims(t, "operator", testAdminAudience, "admin")
 	checkpoint := time.Date(2026, time.December, 6, 7, 22, 30, 0, time.UTC)
-	available := time.Now().UTC().Add(time.Hour)
+	available := time.Now().UTC().Add(-time.Minute)
 	initial := &job.PipelineRun{
 		RunID: "initial", UserID: "athlete", Managed: true, Name: storage.OnboardingInitialPipeline,
 		Status: job.StatusDone, Outcome: "completed_with_gaps",
@@ -57,8 +58,9 @@ func TestAdminOnboardingPipelineContract(t *testing.T) {
 		RunID: "backfill", UserID: initial.UserID, Managed: true, Name: storage.OnboardingBackfillPipeline,
 		ParentRunID: initial.RunID, Status: job.StatusRunning,
 		Steps: []job.PipelineStep{
-			{Name: storage.OnboardingSyncStageHistoricalRaw, JobID: "continuation", Status: job.StatusQueued, ChunkSeq: 7},
+			{Name: storage.OnboardingSyncStageHistoricalRaw, JobID: "continuation", Status: job.StatusRunning, ChunkSeq: 7},
 			{Name: "route_shapes", Status: job.StatusFailed, ErrorMessage: "shape rejected"},
+			{Name: "historical_calibration", Status: job.StatusDone},
 		},
 	}
 	for _, run := range []*job.PipelineRun{
@@ -84,9 +86,10 @@ func TestAdminOnboardingPipelineContract(t *testing.T) {
 		},
 		jobs: map[string][]*job.Job{
 			backfill.RunID: {
-				{ID: "continuation", StepName: storage.OnboardingSyncStageHistoricalRaw, Managed: true, Status: job.StatusQueued, ChunkSeq: 7, AvailableAt: &available},
+				{ID: "continuation", StepName: storage.OnboardingSyncStageHistoricalRaw, Managed: true, Status: job.StatusQueued, Attempts: 1, ChunkSeq: 7, AvailableAt: &available},
 				{ID: "previous-chunk", StepName: storage.OnboardingSyncStageHistoricalRaw, Managed: true, Status: job.StatusDone, ChunkSeq: 6, CompletedAt: &checkpoint},
 				{ID: "shape-job", StepName: "route_shapes", Status: job.StatusFailed, ErrorMessage: "shape rejected"},
+				{ID: "calibration-job", StepName: "historical_calibration", Type: catalog.JobTypeHistoricalCalibrationRecompute, Status: job.StatusDone, CompletedAt: &checkpoint, ResultJSON: `{"status":"completed","run_id":"cal-run","as_of_day":"2026-12-05"}`},
 			},
 		},
 	}
@@ -127,7 +130,7 @@ func TestAdminOnboardingPipelineContract(t *testing.T) {
 			t.Fatalf("backfill detail: code %d, body %s", w.Code, w.Body)
 		}
 		history := decode[runStateResponse](t, w.Body.String())
-		if history.ParentRunID != initial.RunID || len(history.Steps) != 2 {
+		if history.ParentRunID != initial.RunID || len(history.Steps) != 3 {
 			t.Fatalf("backfill detail = %+v", history)
 		}
 		raw := history.Steps[0]
@@ -145,6 +148,11 @@ func TestAdminOnboardingPipelineContract(t *testing.T) {
 		}
 		if shapes := history.Steps[1]; shapes.ErrorMessage != "shape rejected" || len(shapes.Jobs) != 1 || shapes.Jobs[0].ErrorMessage != shapes.ErrorMessage {
 			t.Errorf("shape diagnostics = %+v", shapes)
+		}
+		calibration := history.Steps[2]
+		if calibration.CheckpointAt == nil || !calibration.CheckpointAt.Equal(checkpoint) ||
+			len(calibration.Jobs) != 1 || calibration.Jobs[0].RecomputeRunID != "cal-run" || calibration.Jobs[0].AnalysisAsOfDay != "2026-12-05" {
+			t.Errorf("calibration checkpoint = %+v", calibration)
 		}
 	})
 

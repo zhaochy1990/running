@@ -201,6 +201,10 @@ func New(cfg Config) job.Handler {
 			}
 		}
 
+		if j.Managed {
+			ctx = storage.WithManagedOnboardingAnalysisInputs(ctx, fromDay, asOfDay, sess.AnchorDay, fingerprint)
+		}
+
 		// Run the canonical analysis steps against the pinned inputs.
 		domains := map[string]domainOutcome{}
 		running, err := cfg.Store.AllRunningActivities(ctx, sess.UserID)

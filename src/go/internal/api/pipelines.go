@@ -359,9 +359,17 @@ func addOnboardingPipelineDetails(ctx context.Context, store onboardingPipelineA
 			if jobStep != step.Name || len(step.Jobs) >= 10 && j.ID != step.JobID {
 				continue
 			}
-			step.Jobs = append(step.Jobs, toOnboardingPipelineJob(j))
-			if j.ID == step.JobID && j.Status == job.StatusQueued && j.AvailableAt != nil && j.AvailableAt.After(now) {
-				step.Outcome = "waiting_recovery"
+			detail := toOnboardingPipelineJob(j)
+			step.Jobs = append(step.Jobs, detail)
+			if j.ID == step.JobID && j.Status == job.StatusQueued {
+				step.Status = string(job.StatusQueued)
+				if j.Attempts > 0 || j.AvailableAt != nil && j.AvailableAt.After(now) {
+					step.Outcome = "waiting_recovery"
+				}
+			}
+			if detail.recomputeCheckpoint && j.Status == job.StatusDone && j.CompletedAt != nil &&
+				(step.CheckpointAt == nil || j.CompletedAt.After(*step.CheckpointAt)) {
+				step.CheckpointAt = j.CompletedAt
 			}
 		}
 	}
@@ -376,12 +384,15 @@ func toOnboardingPipelineJob(j *job.Job) pipelineJobResponse {
 	}
 	if j.Type == catalog.JobTypeHistoricalCalibrationRecompute || j.Type == catalog.JobTypeHistoricalMetricsRecompute {
 		var evidence struct {
+			Status           string `json:"status"`
 			RunID            string `json:"run_id"`
 			CalibrationRunID string `json:"calibration_run_id"`
 			AnalysisAsOfDay  string `json:"as_of_day"`
 		}
 		if json.Unmarshal([]byte(j.ResultJSON), &evidence) == nil {
 			r.RecomputeRunID, r.CalibrationRunID, r.AnalysisAsOfDay = evidence.RunID, evidence.CalibrationRunID, evidence.AnalysisAsOfDay
+			r.recomputeCheckpoint = evidence.RunID != "" &&
+				(evidence.Status == "in_progress" || evidence.Status == "completed" || evidence.Status == "completed_with_gaps")
 		}
 	}
 	return r

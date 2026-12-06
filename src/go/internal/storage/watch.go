@@ -6,6 +6,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
+	"github.com/zhaochy1990/stride/internal/job"
 	"github.com/zhaochy1990/stride/internal/tsstore"
 )
 
@@ -496,7 +498,9 @@ func (s *Store) SetMeta(ctx context.Context, userID, key, value string) error {
 	}
 	v := value
 	row := &SyncMeta{UserID: uid, Key: key, Value: &v}
-	return s.db.WithContext(ctx).Clauses(clause.OnConflict{UpdateAll: true}).Create(row).Error
+	return s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		return db.Clauses(clause.OnConflict{UpdateAll: true}).Create(row).Error
+	})
 }
 
 // validateFenceUnlocked is the lock-free fence probe for hint-class writes:
@@ -584,6 +588,9 @@ func (s *Store) saveCredential(ctx context.Context, c *ProviderCredential, verif
 		return err
 	}
 	c.UserID = uid
+	if claim, ok := ctx.Value(managedOnboardingWriteKey{}).(managedOnboardingWrite); ok && !verifiedLogin {
+		return s.refreshManagedOnboardingCredential(ctx, claim, c)
+	}
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if verifiedLogin {
 			fence, err := lockAccountWrites(tx, uid)
@@ -611,6 +618,48 @@ func (s *Store) saveCredential(ctx context.Context, c *ProviderCredential, verif
 			return markWatchReady(tx, uid, now)
 		}
 		return nil
+	})
+}
+
+func (s *Store) refreshManagedOnboardingCredential(ctx context.Context, claim managedOnboardingWrite, c *ProviderCredential) error {
+	staleBinding := job.NewPermanentError("binding_revision_changed", ErrOnboardingSyncStaleBinding)
+	if claim.job.UserID != c.UserID {
+		return staleBinding
+	}
+	return withDeadlockRetry(func() error {
+		return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			var stored ProviderCredential
+			err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				Where("user_id = ? AND provider = ?", c.UserID, c.Provider).First(&stored).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return staleBinding
+			}
+			if err != nil {
+				return err
+			}
+			var binding WatchBindingState
+			err = tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("user_id = ?", c.UserID).First(&binding).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return staleBinding
+			}
+			if err != nil {
+				return err
+			}
+			if binding.Provider == nil || *binding.Provider != c.Provider || binding.Revision != claim.revision {
+				return staleBinding
+			}
+			if c.ProviderUserID != nil &&
+				((stored.ProviderUserID != nil && *stored.ProviderUserID != *c.ProviderUserID) ||
+					(binding.ProviderAccountID != nil && *binding.ProviderAccountID != *c.ProviderUserID)) {
+				return staleBinding
+			}
+			if err := validateManagedOnboardingAttempt(tx, claim.job); err != nil {
+				return err
+			}
+			return tx.Model(&stored).UpdateColumns(map[string]any{
+				"secret": c.Secret, "region": c.Region, "updated_at": c.UpdatedAt,
+			}).Error
+		})
 	})
 }
 

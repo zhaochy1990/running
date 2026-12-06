@@ -232,6 +232,9 @@ func (s *Store) ClaimOrCreateHistoricalMetricsRun(ctx context.Context, spec Hist
 	res := &HistoricalMetricsClaimResult{}
 	claim := func(tx *gorm.DB) error {
 		*res = HistoricalMetricsClaimResult{}
+		if err := guardHistoricalReservation(ctx, tx, spec.UserID, spec.BindingRevision, &HistoricalRecomputeRun{}); err != nil {
+			return err
+		}
 		var active []HistoricalMetricsRun
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("user_id = ? AND state IN ?", spec.UserID,
@@ -243,6 +246,9 @@ func (s *Store) ClaimOrCreateHistoricalMetricsRun(ctx context.Context, spec Hist
 			spec.BindingRevision, spec.PolicyVersion, spec.PolicyRevision, spec.InputFingerprint,
 			spec.CalibrationRunID, spec.CalibrationBundleFingerprint)
 		for i := range active {
+			if managedHistoricalClaimConflicts(ctx, active[i].BindingRevision, active[i].LastJobID) {
+				return ErrManagedHistoricalRunBusy
+			}
 			if historicalMetricsIdentity(active[i]) == newIdentity {
 				res.Run, res.Created = &active[i], false
 				return nil // merge: same pinned revision → same logical run

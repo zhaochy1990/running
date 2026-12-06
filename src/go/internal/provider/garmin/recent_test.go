@@ -9,8 +9,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -316,9 +318,14 @@ func TestSyncRecentRange_DetailFailureFailsRunResumeSkipsExisting(t *testing.T) 
 	// the retried run skips the existing rows without re-downloading their
 	// details (不重复下载成功详情).
 	base := garminMux()
-	failID := "9007"
+	var hitsMu sync.Mutex
 	detailHits := map[string]int{}
-	newList := func() *http.ServeMux {
+	snapshotHits := func() map[string]int {
+		hitsMu.Lock()
+		defer hitsMu.Unlock()
+		return maps.Clone(detailHits)
+	}
+	newList := func(failID string) *http.ServeMux {
 		m := http.NewServeMux()
 		m.HandleFunc("/activitylist-service/activities/search/activities", recentListHandler(map[string]string{
 			"0": "[" + recentActivityJSON(9005, "2026-10-01 02:00:00") + "," + recentActivityJSON(9006, "2026-10-05 02:00:00") + "," + recentActivityJSON(9007, "2026-10-09 02:00:00") + "]",
@@ -327,7 +334,9 @@ func TestSyncRecentRange_DetailFailureFailsRunResumeSkipsExisting(t *testing.T) 
 			parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/activity-service/activity/"), "/")
 			aid, suffix := parts[0], parts[len(parts)-1]
 			if suffix == "details" {
+				hitsMu.Lock()
 				detailHits[aid]++
+				hitsMu.Unlock()
 			}
 			if aid == failID && suffix == "details" {
 				http.Error(w, "boom", http.StatusInternalServerError)
@@ -338,7 +347,7 @@ func TestSyncRecentRange_DetailFailureFailsRunResumeSkipsExisting(t *testing.T) 
 		m.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { base.ServeHTTP(w, r) })
 		return m
 	}
-	failMux := newList()
+	failMux := newList("9007")
 	p, fw := newTestProvider(t, failMux, loggedInCreds())
 
 	opts := recentOpts("2026-09-01", "2026-11-07")
@@ -354,16 +363,11 @@ func TestSyncRecentRange_DetailFailureFailsRunResumeSkipsExisting(t *testing.T) 
 	if got := len(fw.activities); got != 0 {
 		t.Fatalf("committed prefix = %d activities, want 0 (新→旧在最新的失败项处立即止步)", got)
 	}
-	hitsBefore := map[string]int{}
-	for k, v := range detailHits {
-		hitsBefore[k] = v
-	}
+	hitsBefore := snapshotHits()
 
 	// Retry: the 5xx is gone; nothing was committed by the failed run, so all
 	// three are fetched fresh and written.
-	p2, fw2 := newTestProvider(t, newList(), loggedInCreds())
-	failID = "" // the retried server is healthy
-	_ = failID
+	p2, fw2 := newTestProvider(t, newList(""), loggedInCreds())
 	for k, v := range fw.activities {
 		fw2.activities[k] = v // the retry resumes against the committed prefix
 	}
@@ -384,13 +388,14 @@ func TestSyncRecentRange_DetailFailureFailsRunResumeSkipsExisting(t *testing.T) 
 	// Nothing was committed by the failed run, so the retry re-fetches all
 	// three details; counts grow for every id (the transport may retry the
 	// 5xx in place, so "grows" not an exact count).
+	hitsAfter := snapshotHits()
 	for id := range hitsBefore {
-		if detailHits[id] <= hitsBefore[id] {
-			t.Errorf("detail hits[%s] = %d, want > %d (re-fetched fresh after a zero-commit run)", id, detailHits[id], hitsBefore[id])
+		if hitsAfter[id] <= hitsBefore[id] {
+			t.Errorf("detail hits[%s] = %d, want > %d (re-fetched fresh after a zero-commit run)", id, hitsAfter[id], hitsBefore[id])
 		}
 	}
-	if detailHits["9007"] <= hitsBefore["9007"] {
-		t.Errorf("detail hits[9007] = %d, want > %d (the failed activity is re-fetched)", detailHits["9007"], hitsBefore["9007"])
+	if hitsAfter["9007"] <= hitsBefore["9007"] {
+		t.Errorf("detail hits[9007] = %d, want > %d (the failed activity is re-fetched)", hitsAfter["9007"], hitsBefore["9007"])
 	}
 }
 

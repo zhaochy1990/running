@@ -488,6 +488,12 @@ func TestOnboardingPipelineMySQL_FencesLateWrites(t *testing.T) {
 		SportType: 1, Date: asOf.AddDate(0, 0, -1).Add(time.Hour), SyncedAt: now, Provider: sess.Provider}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
+	analysisCtx := storage.WithManagedOnboardingWrite(ctx, claim, sess.BindingRevision)
+	analysisCtx = storage.WithManagedOnboardingAnalysisInputs(analysisCtx, from, candidate.AsOfDay, candidate.AnchorDay, candidate.InputFingerprint)
+	if err := h.store.UpsertPersonalBests(analysisCtx, sess.UserID, []storage.PersonalBest{{Distance: "1km", PBTimeSec: 240}}); !errors.Is(err, storage.ErrOnboardingAnalysisInputsChanged) {
+		t.Fatalf("outdated PB publication error = %v", err)
+	}
+
 	if err := h.store.PublishManagedRecentAnalysis(ctx, claim, sess.BindingRevision, from, &candidate); !errors.Is(err, storage.ErrOnboardingAnalysisInputsChanged) {
 		t.Fatalf("outdated evidence publication error = %v", err)
 	}

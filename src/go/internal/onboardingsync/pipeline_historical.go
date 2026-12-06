@@ -3,6 +3,7 @@ package onboardingsync
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/zhaochy1990/stride/internal/job"
@@ -51,6 +52,9 @@ func ManagedHistoricalHandler(store *storage.Store, next job.Handler, auto bool,
 		managed.InputJSON = string(b)
 		managed.CreatedBy = storage.OnboardingHistoricalActor
 		result, err = next(ctx, &managed, hb)
+		if errors.Is(err, storage.ErrManagedHistoricalRunBusy) {
+			return `{"status":"waiting_recompute"}`, nil
+		}
 		if err != nil {
 			return "", err
 		}
@@ -110,6 +114,9 @@ func resolveHistoricalStep(ctx context.Context, store *storage.Store, sess *stor
 	if j.StepName == calibrationStep {
 		if run := runs.ActiveCalibration; run != nil {
 			return adoptHistoricalWork(ctx, store, j, run.RunID, run.LastJobID, run.ChunkSeq, input)
+		}
+		if runs.ActiveMetrics != nil {
+			return `{"status":"waiting_recompute"}`, true, nil
 		}
 		r := runs.Calibration
 		if r != nil && r.BundleFingerprint != nil && (r.State == storage.HistoricalRecomputeStateCompleted || r.State == storage.HistoricalRecomputeStateCompletedWithGaps) &&

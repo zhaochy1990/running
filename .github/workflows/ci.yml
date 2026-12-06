@@ -189,7 +189,7 @@ jobs:
           STRIDE_WORKER_TEST_MYSQL_DSN: "root:root@tcp(127.0.0.1:3306)/stride_test?parseTime=true&loc=UTC&charset=utf8mb4"
           STRIDE_WORKER_TEST_AMQP_URL: "amqp://stride_ci:stride_ci@127.0.0.1:5672/"
         run: >-
-          go test -p 1 ./internal/pipeline/... ./internal/onboardingsync/...
+          go test -p 1 ./internal/pipeline/... ./internal/onboardingsync/... ./internal/storage
           -run '^TestManaged|^TestOnboardingPipelineMySQL|^TestOnboardingAnalysisRefreshCadenceMySQL' -count=1 -v
       # The compliance-declaration surface is verified only at the HTTP seam
       # (real gin router + real MySQL), so without the DSN below it skips inside
