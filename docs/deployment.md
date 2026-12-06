@@ -266,9 +266,9 @@ commit 前必须用已人工审阅 manifest 的 hash 重新核对 Azure 源和 M
 
 ### 运动员基线校准（calibration）
 
-`calibration` 是 `onboarding` 与 `data_sync` 两条同步 pipeline 的内置步骤
-（race_detection 之后、compute 之前，`ContinueOnFailure`）：每次数据同步都会重算
-180 天窗口并 upsert 当天的 `running_calibration_snapshot` + zones（同日多次同步
+`calibration` 是手动全量 `onboarding` 和增量 `data_sync` 的内置步骤
+（race_detection 之后、compute 之前）。增量同步允许使用上一次有效的校准结果继续执行。
+校准重算 180 天窗口并 upsert 当天的 `running_calibration_snapshot` + zones（同日多次同步
 原地覆写，行 id 稳定）。独立的周度触发 workflow（`weekly-running-calibration.yml`）
 已随 devops#921 删除——data_sync 每日 cron 覆盖全部绑表用户，周度批完全冗余。
 
@@ -385,16 +385,20 @@ docker run -p 8080:8080 -v ./data:/app/data stride
 ```
 
 
+## 首次同步部署
+
+首次同步使用 `onboarding_initial_sync`，近期原始数据发布后由 Runner 启动关联的 `onboarding_backfill`。现有 `sync_data_at_onboarding` 控制手表同步能力。后台运行和重试使用 `pipeline_runs` 与 `jobs`，覆盖、分析结果和检查点沿用现有表。
+
+在已运行支持这两条 Pipeline 的 Worker 的环境中，先更新 API，使新请求直接创建新版 Run。升级 Worker 前，用当前已部署的 Worker 跑完仍在执行的旧 session 和已排队的旧独立 Onboarding Job。新版 Worker 要求首次同步 Job 归属 Pipeline。升级保留现有数据表和历史记录。
+
+在 Admin Dashboard 核对「首次同步」和「历史补齐」两条 Run 已关联，再用 `GET /api/users/me/onboarding/sync` 核对近期数据、历史数据和历史分析的 readiness。
+
 ## 首次同步后的历史重算
 
-自动派发由 worker 的 `STRIDE_WORKER_RUNTIME_ONBOARDING_HISTORICAL_AUTO` 控制，默认关闭。放量时，先确认全部 worker 副本已运行支持此功能的版本，并开启 `STRIDE_WORKER_RUNTIME_HISTORICAL_RECOMPUTE_ENABLED` 和 `STRIDE_WORKER_RUNTIME_HISTORICAL_METRICS_RECOMPUTE_ENABLED`。三个开关齐备后，巡检在历史数据和辅助任务均完成时派发历史校准，再用冻结的校准结果派发历史指标。缺项完成也允许接力。
+当 Worker 的 `STRIDE_WORKER_RUNTIME_HISTORICAL_RECOMPUTE_ENABLED` 和 `STRIDE_WORKER_RUNTIME_HISTORICAL_METRICS_RECOMPUTE_ENABLED` 均开启时，`onboarding_backfill` 在历史数据与辅助步骤完成后运行历史校准和历史指标重算。两个步骤沿用同一上海日期与冻结校准结果，缺项完成允许接力。任一执行开关关闭时，流水线标记相应历史分析步骤为跳过。
 
-每次新的校准尝试使用派发当天的上海日期。指标接力沿用该校准的日期，以覆盖同一批自然日，跨午夜也保持两个窗口一致。自动批次的输入检查覆盖已导入的全部原始数据，跨午夜同步进窗口外的新活动也会使当前尝试作废。数据变化导致任务作废后，巡检从校准恢复。每个首次同步会话最多自动接受 20 次作废，随后状态显示「待人工处理」。运维可按结构化日志 `onboardingsync: historical analysis requires operator intervention` 定位会话，查看 `reason`、`interruptions` 和两个重算运行表中的 `supersede_reason`。执行失败耗尽作业重试时也会进入待人工处理。启用自动派发时，可在 Grafana 的 Loki 数据源配置告警并绑定运维通知渠道。下面的规则在最近 10 分钟出现需要人工处理的事件时触发。
+新数据导致历史重算输入作废时，Runner 可在同一 Run 内从历史校准重新推进。超过自动重跑预算或 Job 重试耗尽时，在 Admin Dashboard 查看 Run 的失败步骤和错误码，结合重算表的 `supersede_reason` 定位原因。确认绑定和数据稳定后，可用 `POST /api/users/me/onboarding/sync` 的 `{"retry":true}` 重试。单独运行历史重算的内部 Job API 仍可使用。
 
-```logql
-sum(count_over_time({namespace="stride", pod=~"stride-worker-.*"} |= "onboardingsync: historical analysis requires operator intervention" [10m])) > 0
-```
+在 `historical_metrics_recompute_runs` 核对 `published_at`、`output_fingerprint` 和终态，然后用首次同步状态接口验证 `readiness.historical_analysis`。同一绑定、日期和输入的有效发布结果可以被复用。发布结果的缺项会显示为「已就绪（有缺项）」。
 
-手动恢复沿用内部任务 API。确认用户当前绑定和数据稳定后，按 [首跑操作手册](https://github.com/zhaochy1990/stride-devops/blob/master/docs/runbooks/onboarding-staged-sync.md) 先发 `historical_calibration_recompute`，回读已完成运行的 `bundle_fingerprint`，再用同一天发 `historical_metrics_recompute`。在 `historical_metrics_recompute_runs` 核对 `published_at`、`output_fingerprint` 和终态，之后读取 `GET /api/users/me/onboarding/sync` 验证 `readiness.historical_analysis`。同一绑定已发布的结果会被复用，超过 72 小时的旧会话也能读取，已发布的缺项会显示为「已就绪（有缺项）」。
-
-历史校准由单个作业从头跑到尾：每 30 个自然日把快照、配速与心率区间、逐日台账和检查点放在一个事务里提交，worker 中断后从最后一个已提交的日期续跑。一次校准里每条曲线最多读取一次；再次运行直接复用已备妥的活动证据，不再读曲线。排查耗时看该作业的 `result_json.stats`：`queue_wait_ms`、`evidence_prep_ms`、`day_compute_ms`、`batch_write_ms`、`final_freeze_ms` 五个阶段耗时，以及 `curve_reads`、`unique_curves`、`evidence_reused`、`evidence_built` 四个计数。中断后续跑的作业只统计本次执行。
+历史校准每 30 个自然日把快照、配速与心率区间、逐日台账和检查点放在一个事务里提交，Worker 中断后从最后一个已提交的日期续跑。一次校准里每条曲线最多读取一次；再次运行直接复用已备妥的活动证据，不再读曲线。排查耗时看该作业的 `result_json.stats`：`queue_wait_ms`、`evidence_prep_ms`、`day_compute_ms`、`batch_write_ms`、`final_freeze_ms` 五个阶段耗时，以及 `curve_reads`、`unique_curves`、`evidence_reused`、`evidence_built` 四个计数。中断后续跑的作业只统计本次执行。

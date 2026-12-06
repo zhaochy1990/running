@@ -597,6 +597,33 @@ func TestDeleteUserData_RemovesOwnedRowsAndPreservesOtherUsers(t *testing.T) {
 	}
 }
 
+type legacyOnboardingSessionFixture struct {
+	SessionID       string    `gorm:"type:char(36);primaryKey"`
+	UserID          string    `gorm:"type:char(36);not null"`
+	Provider        string    `gorm:"type:varchar(32);not null"`
+	BindingRevision int64     `gorm:"not null"`
+	AnchorDay       string    `gorm:"type:char(10);not null"`
+	AnchorAtUTC     time.Time `gorm:"column:anchor_at_utc;type:datetime(6);not null"`
+	State           string    `gorm:"type:varchar(32);not null"`
+	ShellReady      bool
+	CreatedAt       time.Time `gorm:"type:datetime(6);not null"`
+	UpdatedAt       time.Time `gorm:"type:datetime(6);not null"`
+}
+
+func (legacyOnboardingSessionFixture) TableName() string { return "onboarding_sync_sessions" }
+
+type legacyOnboardingDispatchFixture struct {
+	ID             int64  `gorm:"primaryKey"`
+	SessionID      string `gorm:"type:char(36);not null"`
+	Stage          string `gorm:"type:varchar(32);not null"`
+	IdempotencyKey string `gorm:"type:varchar(191);not null"`
+	Status         string `gorm:"type:varchar(16);not null"`
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
+func (legacyOnboardingDispatchFixture) TableName() string { return "onboarding_sync_dispatches" }
+
 // TestDeleteUserData_CoversSensitiveTables guards the tables the model list
 // used to miss, including the two without a user_id column: body-composition
 // segments (deleted via scan_id) and team_likes (deleted by owner/liker). The
@@ -623,11 +650,15 @@ func TestDeleteUserData_CoversSensitiveTables(t *testing.T) {
 		st.AutoMigratePlanAdjustment,
 		st.AutoMigratePlanInjury,
 		st.AutoMigratePoints,
-		st.AutoMigrateOnboardingSync, // first-sync tables (devops#1006/#1009)
+		st.AutoMigrateOnboardingSync,
 	} {
 		if err := migrate(ctx); err != nil {
 			t.Fatalf("migrate: %v", err)
 		}
+	}
+
+	if err := st.db.AutoMigrate(&legacyOnboardingSessionFixture{}, &legacyOnboardingDispatchFixture{}); err != nil {
+		t.Fatal(err)
 	}
 
 	deletedUID, keptUID := uuid.NewString(), uuid.NewString()
@@ -641,27 +672,28 @@ func TestDeleteUserData_CoversSensitiveTables(t *testing.T) {
 	} {
 		addUserTableCleanup(t, st, table, deletedUID, keptUID)
 	}
-	// Onboarding sync rows: the user-owned tables by user_id; the session-scoped
-	// tables (no user_id column) by this test's session ids.
 	addUserTableCleanup(t, st, "onboarding_sync_sessions", deletedUID, keptUID)
 	addUserTableCleanup(t, st, "onboarding_recent_analysis", deletedUID, keptUID)
+	addUserTableCleanup(t, st, "pipeline_runs", deletedUID, keptUID)
 	onbSessions := map[string]string{}
+	onbRuns := map[string]string{}
 	t.Cleanup(func() {
-		ids := make([]string, 0, len(onbSessions))
-		for _, id := range onbSessions {
-			ids = append(ids, id)
+		ids := make([]string, 0, len(onbSessions)+len(onbRuns))
+		for _, owners := range []map[string]string{onbSessions, onbRuns} {
+			for _, id := range owners {
+				ids = append(ids, id)
+			}
 		}
 		if len(ids) == 0 {
 			return
 		}
-		for _, table := range []string{
-			"onboarding_sync_dispatches", "onboarding_sync_work_items", "onboarding_sync_stage_coverage",
-		} {
+		for _, table := range []string{"onboarding_sync_dispatches", "onboarding_sync_work_items", "onboarding_sync_stage_coverage"} {
 			if err := st.db.Exec("DELETE FROM "+table+" WHERE session_id IN ?", ids).Error; err != nil {
 				t.Errorf("cleanup %s: %v", table, err)
 			}
 		}
 	})
+
 	t.Cleanup(func() {
 		if err := st.db.Exec("DELETE FROM team_likes WHERE owner_user_id IN ? OR liker_user_id IN ?",
 			[]string{deletedUID, keptUID}, []string{deletedUID, keptUID}).Error; err != nil {
@@ -710,45 +742,49 @@ func TestDeleteUserData_CoversSensitiveTables(t *testing.T) {
 		}
 	}
 
-	// First-sync onboarding rows (devops#1006/#1009): one session per user with
-	// one row in each session-scoped table plus the published recent-analysis
-	// row — the guarded erasure block must sweep all five.
 	for _, uid := range []string{deletedUID, keptUID} {
-		sessID := uuid.NewString()
-		onbSessions[uid] = sessID
-		if err := st.db.Create(&OnboardingSyncSession{
+		sessID, runID := uuid.NewString(), uuid.NewString()
+		onbSessions[uid], onbRuns[uid] = sessID, runID
+		if err := st.db.Create(&legacyOnboardingSessionFixture{
 			SessionID: sessID, UserID: uid, Provider: "coros", BindingRevision: 1,
-			AnchorDay: "2026-01-01", AnchorAtUTC: now, State: OnboardingSyncStateCompleted,
+			AnchorDay: "2026-01-01", AnchorAtUTC: now, State: "completed",
 			ShellReady: true, CreatedAt: now, UpdatedAt: now,
 		}).Error; err != nil {
 			t.Fatalf("seed onboarding session: %v", err)
 		}
-		if err := st.db.Create(&OnboardingSyncDispatch{
+		if err := st.db.Create(&legacyOnboardingDispatchFixture{
 			SessionID: sessID, Stage: OnboardingSyncStageRecentRaw,
-			IdempotencyKey: "onb-del-" + sessID, Status: OnboardingSyncDispatchDone,
-			CreatedAt: now, UpdatedAt: now,
+			IdempotencyKey: "onb-del-" + sessID, Status: "done", CreatedAt: now, UpdatedAt: now,
 		}).Error; err != nil {
 			t.Fatalf("seed onboarding dispatch: %v", err)
 		}
-		if err := st.db.Create(&OnboardingSyncWorkItem{
-			SessionID: sessID, Stage: OnboardingSyncStageRecentRaw,
-			Kind: OnboardingSyncItemKindActivities, RangeFrom: "2025-10-04", RangeTo: "2026-01-01",
-			Status: OnboardingSyncItemDone, CreatedAt: now, UpdatedAt: now,
-		}).Error; err != nil {
-			t.Fatalf("seed onboarding work item: %v", err)
+		if err := st.Pipelines().Create(ctx, &job.PipelineRun{
+			RunID: runID, UserID: uid, Name: OnboardingInitialPipeline, Managed: true,
+			Status: job.StatusDone, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatalf("seed onboarding pipeline: %v", err)
 		}
-		if err := st.db.Create(&OnboardingSyncStageCoverage{
-			SessionID: sessID, Stage: OnboardingSyncStageRecentRaw, Status: OnboardingSyncCoverageCompleted,
-			TargetFrom: "2025-10-04", TargetTo: "2026-01-01", CreatedAt: now, UpdatedAt: now,
-		}).Error; err != nil {
-			t.Fatalf("seed onboarding coverage: %v", err)
-		}
-		if err := st.db.Create(&OnboardingRecentAnalysis{
-			SessionID: sessID, UserID: uid, AsOfDay: "2026-01-02", AnchorDay: "2026-01-01",
-			InputFingerprint: strings.Repeat("a", 64), PolicyVersion: 1, PolicyRevision: 1,
-			Status: OnboardingAnalysisStatusReady, ComputedAt: now, CreatedAt: now, UpdatedAt: now,
-		}).Error; err != nil {
-			t.Fatalf("seed onboarding recent analysis: %v", err)
+		for _, ownerID := range []string{sessID, runID} {
+			if err := st.db.Create(&OnboardingSyncWorkItem{
+				SessionID: ownerID, Stage: OnboardingSyncStageRecentRaw,
+				Kind: OnboardingSyncItemKindActivities, RangeFrom: "2025-10-04", RangeTo: "2026-01-01",
+				Status: OnboardingSyncItemDone, CreatedAt: now, UpdatedAt: now,
+			}).Error; err != nil {
+				t.Fatalf("seed onboarding work item: %v", err)
+			}
+			if err := st.db.Create(&OnboardingSyncStageCoverage{
+				SessionID: ownerID, Stage: OnboardingSyncStageRecentRaw, Status: OnboardingSyncCoverageCompleted,
+				TargetFrom: "2025-10-04", TargetTo: "2026-01-01", CreatedAt: now, UpdatedAt: now,
+			}).Error; err != nil {
+				t.Fatalf("seed onboarding coverage: %v", err)
+			}
+			if err := st.db.Create(&OnboardingRecentAnalysis{
+				SessionID: ownerID, UserID: uid, AsOfDay: "2026-01-02", AnchorDay: "2026-01-01",
+				InputFingerprint: strings.Repeat("a", 64), PolicyVersion: 1, PolicyRevision: 1,
+				Status: OnboardingAnalysisStatusReady, ComputedAt: now, CreatedAt: now, UpdatedAt: now,
+			}).Error; err != nil {
+				t.Fatalf("seed onboarding recent analysis: %v", err)
+			}
 		}
 	}
 
@@ -943,20 +979,25 @@ func TestDeleteUserData_CoversSensitiveTables(t *testing.T) {
 	}
 	// The deleted user's first-sync onboarding rows are gone, including the
 	// session-scoped children swept through the session subquery.
-	if n := count(&OnboardingSyncSession{}, "user_id = ?", deletedUID); n != 0 {
+	if n := count(&legacyOnboardingSessionFixture{}, "user_id = ?", deletedUID); n != 0 {
 		t.Errorf("onboarding_sync_sessions rows survived: %d", n)
 	}
 	if n := count(&OnboardingRecentAnalysis{}, "user_id = ?", deletedUID); n != 0 {
 		t.Errorf("onboarding_recent_analysis rows survived: %d", n)
 	}
-	if n := count(&OnboardingSyncDispatch{}, "session_id = ?", onbSessions[deletedUID]); n != 0 {
+	if n := count(&legacyOnboardingDispatchFixture{}, "session_id = ?", onbSessions[deletedUID]); n != 0 {
 		t.Errorf("onboarding_sync_dispatches rows survived: %d", n)
 	}
-	if n := count(&OnboardingSyncWorkItem{}, "session_id = ?", onbSessions[deletedUID]); n != 0 {
-		t.Errorf("onboarding_sync_work_items rows survived: %d", n)
+	for _, ownerID := range []string{onbSessions[deletedUID], onbRuns[deletedUID]} {
+		if n := count(&OnboardingSyncWorkItem{}, "session_id = ?", ownerID); n != 0 {
+			t.Errorf("onboarding work items for %s = %d, want 0", ownerID, n)
+		}
+		if n := count(&OnboardingSyncStageCoverage{}, "session_id = ?", ownerID); n != 0 {
+			t.Errorf("onboarding coverage for %s = %d, want 0", ownerID, n)
+		}
 	}
-	if n := count(&OnboardingSyncStageCoverage{}, "session_id = ?", onbSessions[deletedUID]); n != 0 {
-		t.Errorf("onboarding_sync_stage_coverage rows survived: %d", n)
+	if n := count(&pipelineRunModel{}, "run_id = ?", onbRuns[deletedUID]); n != 0 {
+		t.Errorf("onboarding pipeline for %s = %d, want 0", deletedUID, n)
 	}
 
 	// The other user's rows must be untouched.
@@ -976,20 +1017,25 @@ func TestDeleteUserData_CoversSensitiveTables(t *testing.T) {
 		t.Errorf("other user's home city history = %d, want 1", n)
 	}
 	// The other user's onboarding rows are untouched.
-	if n := count(&OnboardingSyncSession{}, "user_id = ?", keptUID); n != 1 {
+	if n := count(&legacyOnboardingSessionFixture{}, "user_id = ?", keptUID); n != 1 {
 		t.Errorf("other user's onboarding sessions = %d, want 1", n)
 	}
-	if n := count(&OnboardingRecentAnalysis{}, "user_id = ?", keptUID); n != 1 {
-		t.Errorf("other user's onboarding analyses = %d, want 1", n)
+	if n := count(&OnboardingRecentAnalysis{}, "user_id = ?", keptUID); n != 2 {
+		t.Errorf("other user's onboarding analyses = %d, want 2", n)
 	}
-	if n := count(&OnboardingSyncDispatch{}, "session_id = ?", onbSessions[keptUID]); n != 1 {
+	if n := count(&legacyOnboardingDispatchFixture{}, "session_id = ?", onbSessions[keptUID]); n != 1 {
 		t.Errorf("other user's onboarding dispatches = %d, want 1", n)
 	}
-	if n := count(&OnboardingSyncWorkItem{}, "session_id = ?", onbSessions[keptUID]); n != 1 {
-		t.Errorf("other user's onboarding work items = %d, want 1", n)
+	for _, ownerID := range []string{onbSessions[keptUID], onbRuns[keptUID]} {
+		if n := count(&OnboardingSyncWorkItem{}, "session_id = ?", ownerID); n != 1 {
+			t.Errorf("onboarding work items for %s = %d, want 1", ownerID, n)
+		}
+		if n := count(&OnboardingSyncStageCoverage{}, "session_id = ?", ownerID); n != 1 {
+			t.Errorf("onboarding coverage for %s = %d, want 1", ownerID, n)
+		}
 	}
-	if n := count(&OnboardingSyncStageCoverage{}, "session_id = ?", onbSessions[keptUID]); n != 1 {
-		t.Errorf("other user's onboarding coverage = %d, want 1", n)
+	if n := count(&pipelineRunModel{}, "run_id = ?", onbRuns[keptUID]); n != 1 {
+		t.Errorf("onboarding pipeline for %s = %d, want 1", keptUID, n)
 	}
 }
 

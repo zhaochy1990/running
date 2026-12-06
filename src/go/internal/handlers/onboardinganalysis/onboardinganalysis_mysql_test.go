@@ -124,9 +124,6 @@ func rawStageResult(sessionID string, from, to string) string {
 	return string(b)
 }
 
-// seedSession claims a session anchored on anchorDay, hand-completes its raw
-// coverage (the orchestrator suite covers the real completion path) and arms
-// the analysis stage rows exactly like the sweep's advance pass.
 func seedSession(t *testing.T, st *storage.Store, uid, anchorDay string) *storage.OnboardingSyncSession {
 	t.Helper()
 	ctx := context.Background()
@@ -136,25 +133,37 @@ func seedSession(t *testing.T, st *storage.Store, uid, anchorDay string) *storag
 	}
 	actFrom := anchor.AddDate(0, 0, -89).Format("2006-01-02")
 	hlthFrom := anchor.AddDate(0, 0, -27).Format("2006-01-02")
-	res, err := st.ClaimOrCreateOnboardingSyncSession(ctx, storage.OnboardingSyncClaimSpec{
-		UserID: uid, Provider: "coros",
-		AnchorDay: anchorDay, AnchorAtUTC: anchor,
-		StageNames: []string{storage.OnboardingSyncStageRecentRaw},
-		WorkItems: map[string][]storage.OnboardingSyncWorkItemSpec{
-			storage.OnboardingSyncStageRecentRaw: {
-				{Kind: "activities", RangeFrom: actFrom, RangeTo: anchorDay},
-				{Kind: "health", RangeFrom: hlthFrom, RangeTo: anchorDay},
-				{Kind: "dashboard", RangeFrom: anchorDay, RangeTo: anchorDay},
-			},
-		},
-		IdempotencyKey: func(stage, sessionID string, rev int64) string {
-			return fmt.Sprintf("t1009:%s:%s:rev%d", sessionID, stage, rev)
-		},
+	if err := st.SaveCredential(ctx, &storage.ProviderCredential{UserID: uid, Provider: "coros", UpdatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	binding, err := st.GetWatchBinding(ctx, uid)
+	if err != nil || binding == nil {
+		t.Fatalf("binding = %+v, %v", binding, err)
+	}
+	runID := uuid.NewString()
+	input, err := json.Marshal(storage.OnboardingPipelineInput{
+		SessionID: runID, Provider: "coros", BindingRevision: binding.Revision, AnchorDay: anchorDay, AnchorAtUTC: anchor,
 	})
 	if err != nil {
-		t.Fatalf("claim: %v", err)
+		t.Fatal(err)
 	}
-	sess := res.Session
+	run := &job.PipelineRun{RunID: runID, Name: storage.OnboardingInitialPipeline, Managed: true, UserID: uid,
+		Status: job.StatusDone, InputJSON: string(input), CreatedAt: anchor, UpdatedAt: anchor}
+	if err := st.Pipelines().Create(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := st.GetOnboardingSyncSessionByID(ctx, runID)
+	if err != nil || sess == nil {
+		t.Fatalf("initial Run = %+v, %v", sess, err)
+	}
+	items := []storage.OnboardingSyncWorkItemSpec{
+		{Kind: "activities", RangeFrom: actFrom, RangeTo: anchorDay},
+		{Kind: "health", RangeFrom: hlthFrom, RangeTo: anchorDay},
+		{Kind: "dashboard", RangeFrom: anchorDay, RangeTo: anchorDay},
+	}
+	if err := st.PrepareOnboardingPipelineStage(ctx, runID, storage.OnboardingSyncStageRecentRaw, items, actFrom, anchorDay); err != nil {
+		t.Fatal(err)
+	}
 	cov, err := st.GetOnboardingSyncStageCoverage(ctx, sess.SessionID, storage.OnboardingSyncStageRecentRaw)
 	if err != nil || cov == nil {
 		t.Fatalf("raw coverage: %+v %v", cov, err)
@@ -165,14 +174,14 @@ func seedSession(t *testing.T, st *storage.Store, uid, anchorDay string) *storag
 	if err := st.UpdateOnboardingSyncStageCoverage(ctx, cov); err != nil {
 		t.Fatalf("complete raw coverage: %v", err)
 	}
-	if err := st.EnsureOnboardingSyncStage(ctx, sess.SessionID, storage.OnboardingSyncStageRecentAnalysis,
-		actFrom, anchorDay, "t1009:"+sess.SessionID+":recent_analysis"); err != nil {
+	if err := st.PrepareOnboardingPipelineStage(ctx, sess.SessionID, storage.OnboardingSyncStageRecentAnalysis,
+		nil, actFrom, anchorDay); err != nil {
 		t.Fatalf("arm analysis stage: %v", err)
 	}
 	return sess
 }
 
-func analysisJob(t *testing.T, sess *storage.OnboardingSyncSession) *job.Job {
+func analysisJob(t *testing.T, st *storage.Store, sess *storage.OnboardingSyncSession) *job.Job {
 	t.Helper()
 	input, err := json.Marshal(map[string]string{
 		"session_id": sess.SessionID, "stage": storage.OnboardingSyncStageRecentAnalysis,
@@ -180,7 +189,13 @@ func analysisJob(t *testing.T, sess *storage.OnboardingSyncSession) *job.Job {
 	if err != nil {
 		t.Fatalf("marshal input: %v", err)
 	}
-	return &job.Job{ID: "job-" + uuid.NewString()[:8], UserID: sess.UserID, InputJSON: string(input)}
+	now := time.Now().UTC()
+	active := &job.Job{ID: uuid.NewString(), UserID: sess.UserID, Type: JobType, Managed: true, Status: job.StatusRunning,
+		InputJSON: string(input), PipelineRunID: sess.InitialRunID, Attempts: 1, CreatedAt: now, UpdatedAt: now}
+	if err := st.Jobs().Create(t.Context(), active); err != nil {
+		t.Fatal(err)
+	}
+	return active
 }
 
 func noopHeartbeat(string, int) error { return nil }
@@ -232,7 +247,7 @@ func TestOnboardingAnalysisZeroInputsExplicitUnavailable(t *testing.T) {
 		Compute:     mustNotRun("compute"),
 		Ability:     mustNotRun("ability"),
 	})
-	resJSON, err := h(ctx, analysisJob(t, sess), noopHeartbeat)
+	resJSON, err := h(ctx, analysisJob(t, st, sess), noopHeartbeat)
 	if err != nil {
 		t.Fatalf("handler: %v", err)
 	}
@@ -266,7 +281,7 @@ func TestOnboardingAnalysisZeroInputsExplicitUnavailable(t *testing.T) {
 	if pbs, err := st.PersonalBests(ctx, uid); err != nil || len(pbs) != 0 {
 		t.Errorf("personal bests = %v err=%v, want none", pbs, err)
 	}
-	if view, err := st.GetOnboardingSyncSessionByID(ctx, sess.SessionID); err != nil || view.State != storage.OnboardingSyncStateDispatching {
+	if view, err := st.GetOnboardingSyncSessionByID(ctx, sess.SessionID); err != nil || view.State != storage.OnboardingSyncStateCompleted {
 		t.Errorf("session state = %s err=%v (raw completion untouched by analysis)", view.State, err)
 	}
 	var out analysisOutput
@@ -308,7 +323,7 @@ func TestOnboardingAnalysisZeroActivitiesPartial(t *testing.T) {
 		Compute:     comp.handler(),
 		Ability:     scriptedHandler(`{"status":"ok"}`),
 	})
-	if _, err := h(ctx, analysisJob(t, sess), noopHeartbeat); err != nil {
+	if _, err := h(ctx, analysisJob(t, st, sess), noopHeartbeat); err != nil {
 		t.Fatalf("handler: %v", err)
 	}
 	if comp.count() != 0 {
@@ -378,7 +393,7 @@ func TestOnboardingAnalysisMissingHistoryProtectsOldResults(t *testing.T) {
 		Compute:     handlerscompute.NewCompute(st),
 		Ability:     handlerscompute.NewAbility(st),
 	})
-	if _, err := h(ctx, analysisJob(t, sess), noopHeartbeat); err != nil {
+	if _, err := h(ctx, analysisJob(t, st, sess), noopHeartbeat); err != nil {
 		t.Fatalf("handler: %v", err)
 	}
 
@@ -441,7 +456,7 @@ func TestOnboardingAnalysisCrossMidnightTopUp(t *testing.T) {
 		Compute:     scriptedHandler(`{"status":"full","activities":2}`),
 		Ability:     scriptedHandler(`{"status":"ok","l1_written":2}`),
 	})
-	if _, err := h(ctx, analysisJob(t, sess), noopHeartbeat); err != nil {
+	if _, err := h(ctx, analysisJob(t, st, sess), noopHeartbeat); err != nil {
 		t.Fatalf("handler: %v", err)
 	}
 
@@ -509,7 +524,7 @@ func TestOnboardingAnalysisCrossMidnightTopUp(t *testing.T) {
 
 	// Idempotent redelivery with UNCHANGED inputs: no recompute.
 	before := cal.count()
-	if _, err := h(ctx, analysisJob(t, sess), noopHeartbeat); err != nil {
+	if _, err := h(ctx, analysisJob(t, st, sess), noopHeartbeat); err != nil {
 		t.Fatalf("handler 2: %v", err)
 	}
 	if cal.count() != before {
@@ -545,7 +560,7 @@ func TestOnboardingAnalysisTopUpFailureProtectsRaw(t *testing.T) {
 		Compute:     scriptedHandler(`{"status":"full"}`),
 		Ability:     scriptedHandler(`{"status":"ok"}`),
 	})
-	if _, err := h(ctx, analysisJob(t, sess), noopHeartbeat); err == nil {
+	if _, err := h(ctx, analysisJob(t, st, sess), noopHeartbeat); err == nil {
 		t.Fatal("top-up failure must fail the analysis job (retryable)")
 	}
 
@@ -600,7 +615,7 @@ func TestOnboardingAnalysisInputChangeSupersedes(t *testing.T) {
 		Compute:     scriptedHandler(`{"status":"full","activities":1}`),
 		Ability:     scriptedHandler(`{"status":"ok"}`),
 	})
-	if _, err := h(ctx, analysisJob(t, sess), noopHeartbeat); err != nil {
+	if _, err := h(ctx, analysisJob(t, st, sess), noopHeartbeat); err != nil {
 		t.Fatalf("handler: %v", err)
 	}
 	first, _ := st.GetOnboardingRecentAnalysis(ctx, sess.SessionID)
@@ -614,7 +629,7 @@ func TestOnboardingAnalysisInputChangeSupersedes(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedRunningActivity(t, st, uid, "act-2", anchorUTC.Add(10*time.Hour)) // 18:00 Shanghai
-	res2, err := h(ctx, analysisJob(t, sess), noopHeartbeat)
+	res2, err := h(ctx, analysisJob(t, st, sess), noopHeartbeat)
 	if err != nil {
 		t.Fatalf("handler 2: %v", err)
 	}

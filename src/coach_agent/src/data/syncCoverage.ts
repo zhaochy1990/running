@@ -1,31 +1,14 @@
-/**
- * 首次同步覆盖推导（devops#1013，epic devops#1004 T09）。
- *
- * Coach 只读消费 Go-owned onboarding sync session 的四张表（sessions /
- * stage_coverage / dispatches / recent_analysis），在 TS 侧按 Go
- * `onboardingsync.View` 的同一套语义推导就绪级别（stageReadiness /
- * analysisReadiness 的逐条镜像），并生成给教练模型看的可解释说明：
- * 原始/分析覆盖、as-of、revision、gaps、pending/partial/unavailable，
- * 以及「历史指标需显式重算（pending_explicit_recompute），未交付前不得
- * 宣告长期分析完整」的硬结论。
- *
- * 本模块是纯函数：MySQL 行进来（snake_case，mysql2 原样），SyncCoverage
- * 出去；不含 IO，便于与 Go 侧共享 fixture 做跨语言一致性验证。
- */
-
 import type { SyncCoverage, SyncReadiness, SyncStageCoverage, SyncStageGap } from "./dataProvider.js";
 
-/** onboarding_sync_sessions 一行（coach 读到的 snake_case 投影）。 */
-export interface SyncSessionRow {
-  session_id: string;
+export interface SyncPipelineSnapshot {
+  initial_run_id: string;
   provider: string;
   binding_revision: number;
   anchor_day: string;
   state: string;
-  shell_ready: number | boolean;
+  backfill_running: number | boolean;
   last_error: string | null;
   updated_at: Date | string;
-  historical_analysis_reason?: string | null;
 }
 
 /** onboarding_sync_stage_coverage 一行。 */
@@ -42,10 +25,13 @@ export interface SyncStageCoverageRow {
   last_error: string | null;
 }
 
-/** onboarding_sync_dispatches 一行（只看 stage + status）。 */
-export interface SyncDispatchRow {
-  stage: string;
+export interface SyncPipelineStepRow {
+  name: string;
   status: string;
+  outcome?: string | undefined;
+  reason?: string | undefined;
+  error_code?: string | undefined;
+  error_message?: string | undefined;
 }
 
 /** onboarding_recent_analysis 一行。 */
@@ -128,10 +114,10 @@ function analysisRowLevel(row: Pick<SyncRecentAnalysisRow, "status">): SyncReadi
 /** analysisReadiness 的 Go 镜像：就绪级别显式来自已发布结果行，刷新中不收回已发布结论。 */
 export function analysisReadiness(
   row: Pick<SyncStageCoverageRow, "status">,
-  dispatchFailed: boolean,
+  stepFailed: boolean,
   analysisRow: Pick<SyncRecentAnalysisRow, "status"> | null,
 ): SyncReadiness {
-  if (dispatchFailed) return "failed";
+  if (stepFailed) return "failed";
   // 刷新进行中（coverage 回到 pending/running）不收回已发布结果：级别保持，详情带 stale/refreshing。
   if (analysisRow != null && (row.status === "pending" || row.status === "running")) {
     return analysisRowLevel(analysisRow);
@@ -152,22 +138,17 @@ export function analysisReadiness(
   }
 }
 
-/**
- * 从四张表的原始行推导用户视角的覆盖快照——与 Go GET /api/users/me/
- * onboarding/sync 的 View 同语义（dispatch failed 覆盖 coverage status、
- * refreshing 派生、waiting_legacy 压 recent 为 pending）。
- */
 export function deriveSyncCoverage(
-  session: SyncSessionRow,
+  pipeline: SyncPipelineSnapshot,
   coverageRows: SyncStageCoverageRow[],
-  dispatchRows: SyncDispatchRow[],
+  steps: SyncPipelineStepRow[],
   analysisRow: SyncRecentAnalysisRow | null,
   historical?: { readiness: SyncReadiness; recentEvidence?: { activities: number; loads: number; zones: number; ability: boolean } },
 ): SyncCoverage {
-  const dispatchByStage = new Map(dispatchRows.map((d) => [d.stage, d]));
+  const stepByStage = new Map(steps.map((step) => [step.name, step]));
   const stages: SyncStageCoverage[] = [];
   const readiness = {
-    shellReady: truthy(session.shell_ready),
+    shellReady: true,
     recentData: "pending" as SyncReadiness,
     recentAnalysis: "not_started" as SyncReadiness,
     extendedData: "not_started" as SyncReadiness,
@@ -177,12 +158,11 @@ export function deriveSyncCoverage(
   };
   let recentAnalysisDetail: SyncCoverage["recentAnalysisDetail"] = null;
   for (const cov of coverageRows) {
-    const dispatch = dispatchByStage.get(cov.stage);
-    const dispatchFailed = dispatch?.status === "failed";
-    const refreshing = dispatch?.status === "dispatched";
+    const step = stepByStage.get(cov.stage);
+    const failed = step?.status === "failed";
     const stage: SyncStageCoverage = {
       stage: cov.stage,
-      status: dispatchFailed ? "failed" : cov.status,
+      status: failed ? "failed" : cov.status,
       readiness: "pending",
       targetFrom: cov.target_from,
       targetTo: cov.target_to,
@@ -191,22 +171,22 @@ export function deriveSyncCoverage(
       observedFrom: cov.observed_from,
       observedTo: cov.observed_to,
       gaps: parseGaps(cov.gaps_json),
-      error: cov.last_error,
+      error: (failed && step.error_message) || cov.last_error,
     };
     switch (cov.stage) {
       case "recent_raw":
-        stage.readiness = stageReadiness(cov);
+        stage.readiness = stageReadiness({ ...cov, status: stage.status });
         readiness.recentData = stage.readiness;
         break;
       case "recent_analysis": {
-        stage.readiness = analysisReadiness(cov, dispatchFailed, analysisRow);
+        stage.readiness = analysisReadiness(cov, failed, analysisRow);
         readiness.recentAnalysis = stage.readiness;
         if (analysisRow != null) {
           recentAnalysisDetail = {
             asOfDay: analysisRow.as_of_day,
             status: analysisRow.status,
             stale: truthy(analysisRow.stale),
-            refreshing: refreshing || cov.status === "running",
+            refreshing: step?.status === "running" || cov.status === "running" || (truthy(analysisRow.stale) && truthy(pipeline.backfill_running)),
             domains: parseDomains(analysisRow.domains_json),
             coverageFrom: analysisRow.coverage_from,
             coverageTo: analysisRow.coverage_to,
@@ -217,25 +197,40 @@ export function deriveSyncCoverage(
         break;
       }
       case "extended_raw":
-        stage.readiness = stageReadiness(cov);
+        stage.readiness = stageReadiness({ ...cov, status: stage.status });
         readiness.extendedData = stage.readiness;
         if (readiness.historicalData === "not_started") readiness.historicalData = stage.readiness;
         break;
       case "historical_raw":
-        stage.readiness = stageReadiness(cov);
+        stage.readiness = stageReadiness({ ...cov, status: stage.status });
         readiness.historicalData = stage.readiness;
         break;
-      case "auxiliary":
-        stage.readiness = stageReadiness(cov);
-        readiness.auxiliary = stage.readiness;
-        break;
       default:
-        stage.readiness = stageReadiness(cov);
+        stage.readiness = stageReadiness({ ...cov, status: stage.status });
     }
     stages.push(stage);
   }
-  const terminal = (stage: string) => coverageRows.some((row) => row.stage === stage && (row.status === "completed" || row.status === "completed_with_gaps"));
-  readiness.historicalAnalysis = historical?.readiness ?? (terminal("historical_raw") && terminal("auxiliary") ? "pending" : "not_started");
+  const auxiliary = ["race_detection", "route_shapes"].map((name) => stepByStage.get(name));
+  if (auxiliary.some((step) => step?.status === "failed")) readiness.auxiliary = "failed";
+  else if (auxiliary.some((step) => step?.status === "running")) readiness.auxiliary = "running";
+  else if (auxiliary.every((step) => step?.status === "done")) {
+    readiness.auxiliary = auxiliary.some((step) => step?.outcome === "completed_with_gaps") ? "ready_with_gaps" : "ready";
+  }
+  let historicalAnalysisReason: string | undefined;
+  for (const name of ["historical_calibration", "historical_metrics"]) {
+    const step = stepByStage.get(name);
+    if (step?.outcome === "skipped") {
+      readiness.historicalAnalysis = "pending";
+      historicalAnalysisReason = step.reason;
+    } else if (step?.status === "failed") {
+      readiness.historicalAnalysis = "failed";
+      historicalAnalysisReason = step.error_code;
+    } else if (step?.status === "running") {
+      readiness.historicalAnalysis = "running";
+    } else if (name === "historical_metrics" && step?.status === "done" && historical) {
+      readiness.historicalAnalysis = historical.readiness;
+    }
+  }
   if (historical?.recentEvidence && recentAnalysisDetail) {
     const evidence = historical.recentEvidence;
     const counts = [
@@ -262,21 +257,18 @@ export function deriveSyncCoverage(
       if (stage) stage.readiness = readiness.recentAnalysis;
     }
   }
-  if (session.state === "waiting_legacy") readiness.recentData = "pending";
   return {
-    sessionId: session.session_id,
-    state: session.state,
-    provider: session.provider,
-    bindingRevision: Number(session.binding_revision),
-    anchorDay: session.anchor_day,
-    error: session.last_error,
+    sessionId: pipeline.initial_run_id,
+    state: pipeline.state,
+    provider: pipeline.provider,
+    bindingRevision: Number(pipeline.binding_revision),
+    anchorDay: pipeline.anchor_day,
+    error: pipeline.last_error,
     stages,
     readiness,
-    ...(readiness.historicalAnalysis === "pending" && session.historical_analysis_reason
-      ? { historicalAnalysisReason: session.historical_analysis_reason }
-      : {}),
+    ...(historicalAnalysisReason ? { historicalAnalysisReason } : {}),
     recentAnalysisDetail,
-    updatedAt: new Date(session.updated_at),
+    updatedAt: new Date(pipeline.updated_at),
   };
 }
 

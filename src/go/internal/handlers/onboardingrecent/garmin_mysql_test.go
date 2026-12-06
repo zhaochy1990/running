@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"go.uber.org/zap"
 
 	"github.com/zhaochy1990/stride/internal/job"
 	"github.com/zhaochy1990/stride/internal/onboardingsync"
@@ -156,80 +155,24 @@ func seedGarminCredential(ctx context.Context, t *testing.T, st *storage.Store, 
 	}
 }
 
-// The Garmin executor runs the whole T02→T04 seam: real session rows, real
-// dispatch, the provider-agnostic handler over the real adapter and store,
-// fenced activity publishes, honest gap accounting, and idempotent
-// re-delivery.
-func TestOnboardingRecent_GarminEndToEndWithSweep(t *testing.T) {
+func TestOnboardingRecent_GarminEndToEndWithPipeline(t *testing.T) {
 	st := openStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	api := newGarminAPI(t)
 	uid := uuid.NewString()
 	seedGarminCredential(ctx, t, st, uid)
-
-	enq := &fakeEnqueuer{}
-	svc, err := onboardingsync.New(onboardingsync.Config{
-		Store: st, Enqueuer: enq, Jobs: st, Runs: st,
-		JobType:            JobType,
-		AnalysisJobType:    "onboarding_recent_analysis",
-		LegacyFullPipeline: "onboarding",
-		Logger:             zap.NewNop(),
-	})
-	if err != nil {
-		t.Fatalf("service: %v", err)
-	}
-	// Claim with a FIXED anchor (like the coros suite's seedSession) so the
-	// fixture dates stay inside the window regardless of the run date: the
-	// 90-day activities window is 2026-08-19..2026-11-16, health 28 days.
-	claim, err := st.ClaimOrCreateOnboardingSyncSession(ctx, storage.OnboardingSyncClaimSpec{
-		UserID: uid, Provider: "garmin",
-		AnchorDay: "2026-11-16", AnchorAtUTC: time.Date(2026, 11, 16, 0, 0, 0, 0, time.UTC),
-		StageNames: []string{storage.OnboardingSyncStageRecentRaw},
-		WorkItems: map[string][]storage.OnboardingSyncWorkItemSpec{
-			storage.OnboardingSyncStageRecentRaw: {
-				{Kind: "activities", RangeFrom: "2026-08-19", RangeTo: "2026-11-16"},
-				{Kind: "health", RangeFrom: "2026-10-20", RangeTo: "2026-11-16"},
-				{Kind: "dashboard", RangeFrom: "2026-11-16", RangeTo: "2026-11-16"},
-			},
-		},
-		IdempotencyKey: func(stage, sessionID string, rev int64) string {
-			return fmt.Sprintf("t1007:%s:%s:rev%d", sessionID, stage, rev)
-		},
-	})
-	if err != nil {
-		t.Fatalf("claim: %v", err)
-	}
-	sess := claim.Session
-	if !sess.ShellReady {
-		t.Fatal("shell_ready before dispatch")
-	}
-	if err := svc.DispatchSession(ctx, sess.SessionID); err != nil {
-		t.Fatalf("dispatch: %v", err)
-	}
-	if len(enq.specs) != 1 {
-		t.Fatalf("dispatches = %d, want 1 stage job", len(enq.specs))
-	}
-	// Persist the dispatched job row like the real enqueuer does.
-	spec, jobID := enq.specs[0], enq.ids[0]
-	now := time.Now().UTC()
-	j := &job.Job{
-		ID: jobID, UserID: uid, Type: JobType,
-		Status: job.StatusRunning, InputJSON: spec.InputJSON, IdempotencyKey: spec.IdempotencyKey,
-		CreatedAt: now, UpdatedAt: now,
-	}
-	if err := st.Jobs().Create(ctx, j); err != nil {
-		t.Fatalf("job create: %v", err)
-	}
-
 	gp := garmin.New(st, garmin.NewStorageCredentialStore(st), api.factory(), garmin.WithProviderRequestDelay(0))
 	h := New(Config{
 		Resolve: func(context.Context, string) (Provider, error) { return gp, nil },
 		Store:   st, Sessions: st, Jobs: 2,
 	})
-	result, err := h(ctx, j, func(string, int) error { return nil })
-	if err != nil {
-		t.Fatalf("executor: %v", err)
+	svc, runner, dispatcher := newTestPipelineService(t, st, h)
+	sess := claimRecentFixture(t, st, runner, uid, "garmin")
+	j := dispatchInitialJob(t, st, dispatcher, sess)
+	if j.Status != job.StatusDone {
+		t.Fatalf("executor Job = %+v", j)
 	}
+	result := j.ResultJSON
 	var sr onboardingsync.StageResult
 	if err := json.Unmarshal([]byte(result), &sr); err != nil {
 		t.Fatalf("result json: %v", err)
@@ -258,22 +201,9 @@ func TestOnboardingRecent_GarminEndToEndWithSweep(t *testing.T) {
 			fmtObs(sr.ObservedFrom), fmtObs(sr.ObservedTo))
 	}
 
-	j.Status = job.StatusDone
-	j.ResultJSON = result
-	done := time.Now().UTC()
-	j.CompletedAt = &done
-	if err := st.Jobs().Update(ctx, j); err != nil {
-		t.Fatalf("job done: %v", err)
-	}
-	svc.Sweep(ctx)
-	finishAnalysisStage(t, st, svc, enq, sess)
-
-	// devops#1010: the analysis completing chains the background backfill
-	// stages, so the SESSION stays non-terminal; the recent coverage row
-	// itself must read completed.
-	got, err := st.GetOnboardingSyncSessionByID(ctx, sess.SessionID)
-	if err != nil || got.Terminal() || got.State == storage.OnboardingSyncStateFailed {
-		t.Fatalf("session state = %s err=%v, want non-terminal (chain continues)", got.State, err)
+	view, err := svc.View(ctx, uid)
+	if err != nil || view.BackfillRunID == "" || !view.ShellReady {
+		t.Fatalf("view after recent sync = %+v, %v", view, err)
 	}
 	recentCov, err := st.GetOnboardingSyncStageCoverage(ctx, sess.SessionID, storage.OnboardingSyncStageRecentRaw)
 	if err != nil || recentCov.Status != storage.OnboardingSyncCoverageCompleted {
@@ -315,7 +245,7 @@ func TestOnboardingRecent_GarminEndToEndWithSweep(t *testing.T) {
 	}
 
 	// The readiness view serves recent_data=ready_with_gaps off the coverage.
-	view, err := svc.View(ctx, uid)
+	view, err = svc.View(ctx, uid)
 	if err != nil {
 		t.Fatalf("view: %v", err)
 	}

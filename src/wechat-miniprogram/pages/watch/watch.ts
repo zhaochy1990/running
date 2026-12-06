@@ -6,7 +6,7 @@ import {
   type WatchInfo,
   type WatchProvider,
 } from '../../services/watch';
-import { getOnboardingSyncSession, isSessionEntryUnavailable } from '../../services/onboarding-sync';
+import { getOnboardingSyncSession, isNoSession, isOnboardingSyncDisabled } from '../../services/onboarding-sync';
 import { historicalAnalysisLabel, isSessionTerminal, SESSION_POLL_MS, toSyncStatusViewModel, type SyncStageRow } from '../../utils/onboardingSession';
 import { ApiError } from '../../services/request';
 import { triggerSyncAfterBind } from '../../services/onboarding';
@@ -192,7 +192,7 @@ Page<WatchPageData, WatchPageHandlers>({
       if (isSessionTerminal(view.state) && !view.historical_analysis_poll) return;
     } catch (err) {
       if (generation !== this._historicalGeneration) return;
-      if (isSessionEntryUnavailable(err)) {
+      if (isNoSession(err) || isOnboardingSyncDisabled(err)) {
         this.setData({ historicalAnalysisText: '', syncStatusText: '', syncStages: [] });
         return;
       }
@@ -262,15 +262,9 @@ Page<WatchPageData, WatchPageHandlers>({
       });
       wx.showToast({ title: '绑定成功', icon: 'success' });
       await this.fetchWatch();
-      // 绑表后触发同步 —— 服务端的 watchLogin 自己不触发（它只置 watch_ready），
-      // 所以这一步得由客户端补上；默认路径随后去 onboarding 页看进度。
-      // 这里不等触发结果再跳：绑表是用户可见动作，不值得为它加一次往返延迟 ——
-      // 旧路径 onboarding 页自己的 onShow 会重算落点并接着续跑；session 路径
-      // POST 返回即已可靠持久化（devops#1015），后台由服务端 worker 推进（带
-      // redirect 时用户直接回来源页，不再有页面盯着它，失败仅 console 记录）。
       const userId = userStore.getState().user?.id;
       if (userId) {
-        void triggerSyncAfterBind(userId).catch((err) => {
+        void triggerSyncAfterBind().catch((err) => {
           console.warn('[onboarding] 绑表后触发同步失败（同步页会重试）:', err);
         });
         // 带 redirect 进来（issue #864）：绑定成功回来源页（如抽奖活动页），

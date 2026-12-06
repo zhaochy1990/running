@@ -417,37 +417,27 @@ func (s *Store) DeleteUserData(ctx context.Context, userID string) error {
 			}
 		}
 
-		// First-sync onboarding tables (devops#1006 / devops#1009, epic devops#1004
-		// erasure leftover): sessions and the published recent-analysis rows are
-		// user-owned; the dispatch / work-item / coverage tables are session-scoped
-		// (no user_id) and are swept through the session subquery BEFORE the session
-		// delete empties it. Guarded on presence for the same reason as the
-		// historical-recompute block above: `stride api` and `stride worker` migrate
-		// them, but partial test schemas and a pre-migration deployment may not —
-		// erasure must not fail on tables that cannot hold rows.
-		if tx.Migrator().HasTable(&OnboardingSyncSession{}) {
-			if err := tx.Exec(
-				"DELETE FROM onboarding_sync_dispatches WHERE session_id IN (SELECT session_id FROM onboarding_sync_sessions WHERE user_id = ?)",
-				uid,
-			).Error; err != nil {
-				return fmt.Errorf("storage: delete onboarding sync dispatch intents: %w", err)
+		legacyOnboardingExists := tx.Migrator().HasTable("onboarding_sync_sessions")
+		onboardingOwners := "SELECT run_id FROM pipeline_runs WHERE user_id = ? AND name = ?"
+		onboardingOwnerArgs := []any{uid, OnboardingInitialPipeline}
+		if legacyOnboardingExists {
+			onboardingOwners += " UNION SELECT session_id FROM onboarding_sync_sessions WHERE user_id = ?"
+			onboardingOwnerArgs = append(onboardingOwnerArgs, uid)
+		}
+		for _, table := range []string{"onboarding_sync_dispatches", "onboarding_sync_work_items", "onboarding_sync_stage_coverage"} {
+			if tx.Migrator().HasTable(table) {
+				if err := tx.Exec("DELETE FROM "+table+" WHERE session_id IN ("+onboardingOwners+")", onboardingOwnerArgs...).Error; err != nil {
+					return fmt.Errorf("storage: delete user data from %s: %w", table, err)
+				}
 			}
-			if err := tx.Exec(
-				"DELETE FROM onboarding_sync_work_items WHERE session_id IN (SELECT session_id FROM onboarding_sync_sessions WHERE user_id = ? UNION SELECT run_id FROM pipeline_runs WHERE user_id = ? AND name = ?)",
-				uid, uid, OnboardingInitialPipeline,
-			).Error; err != nil {
-				return fmt.Errorf("storage: delete onboarding sync work items: %w", err)
-			}
-			if err := tx.Exec(
-				"DELETE FROM onboarding_sync_stage_coverage WHERE session_id IN (SELECT session_id FROM onboarding_sync_sessions WHERE user_id = ? UNION SELECT run_id FROM pipeline_runs WHERE user_id = ? AND name = ?)",
-				uid, uid, OnboardingInitialPipeline,
-			).Error; err != nil {
-				return fmt.Errorf("storage: delete onboarding sync stage coverage: %w", err)
-			}
+		}
+		if tx.Migrator().HasTable(&OnboardingRecentAnalysis{}) {
 			if err := tx.Where("user_id = ?", uid).Delete(&OnboardingRecentAnalysis{}).Error; err != nil {
 				return fmt.Errorf("storage: delete user data from onboarding_recent_analysis: %w", err)
 			}
-			if err := tx.Where("user_id = ?", uid).Delete(&OnboardingSyncSession{}).Error; err != nil {
+		}
+		if legacyOnboardingExists {
+			if err := tx.Exec("DELETE FROM onboarding_sync_sessions WHERE user_id = ?", uid).Error; err != nil {
 				return fmt.Errorf("storage: delete user data from onboarding_sync_sessions: %w", err)
 			}
 		}

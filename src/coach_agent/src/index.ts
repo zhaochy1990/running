@@ -41,9 +41,9 @@ export { RUNNER_SNAPSHOT_SCHEMA_ID, RunnerSnapshotSchema } from "./data/runnerSn
 export type {
   HistoricalAnalysisStatus,
   SyncCoverageExplanation,
-  SyncDispatchRow,
+  SyncPipelineSnapshot,
+  SyncPipelineStepRow,
   SyncRecentAnalysisRow,
-  SyncSessionRow,
   SyncStageCoverageRow,
 } from "./data/syncCoverage.js";
 export { deriveSyncCoverage, explainSyncCoverage } from "./data/syncCoverage.js";

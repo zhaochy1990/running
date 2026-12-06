@@ -19,6 +19,9 @@ type HistoricalInputsValidator struct {
 func ManagedHistoricalHandler(store *storage.Store, next job.Handler, auto bool, validator HistoricalInputsValidator) job.Handler {
 	return func(ctx context.Context, j *job.Job, hb job.Heartbeat) (string, error) {
 		if !j.Managed {
+			if j.CreatedBy == storage.OnboardingHistoricalActor {
+				return "", job.NewPermanentError("pipeline_required", errors.New("historical onboarding job requires a pipeline"))
+			}
 			return next(ctx, j, hb)
 		}
 		if !auto {

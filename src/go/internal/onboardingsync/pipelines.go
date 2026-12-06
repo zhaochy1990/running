@@ -26,12 +26,6 @@ const (
 	analysisRefreshWindow = 5 * time.Minute
 )
 
-type pipelineStore interface {
-	ClaimOnboardingPipeline(context.Context, string, string, bool, func(string, int64) (*job.PipelineRun, *job.Job, error)) (*storage.OnboardingSyncSession, string, error)
-	PipelineRunByID(context.Context, string) (*job.PipelineRun, error)
-	ClaimMigratedOnboardingBackfill(context.Context, *storage.OnboardingSyncSession, func(*job.PipelineRun) (*job.PipelineRun, *job.Job, error)) (string, error)
-}
-
 func RegisterPipelines(reg *pipeline.Registry) {
 	recent := pipeline.StepDef{Name: storage.OnboardingSyncStageRecentRaw, JobType: catalog.JobTypeOnboardingRecentSync,
 		InputJSON: stageInputJSON(storage.OnboardingSyncStageRecentRaw)}
@@ -98,13 +92,12 @@ func continueHistoricalStage(j *job.Job) (string, bool) {
 	return string(b), true
 }
 
-func (s *Service) claimManaged(ctx context.Context, userID, provider string, now time.Time) (*storage.OnboardingSyncSession, error) {
-	store, ok := s.store.(pipelineStore)
-	if !ok || s.pipelines == nil {
-		return nil, nil
+func (s *Service) CreateOrClaim(ctx context.Context, userID, provider string) (*storage.OnboardingSyncSession, error) {
+	if provider == "" {
+		return nil, ErrNoProvider
 	}
-	create := s.managedCreation && (len(s.managedUsers) == 0 || s.managedUsers[userID]) && s.inFlightLegacyRun(ctx, userID) == ""
-	sess, firstJob, err := store.ClaimOnboardingPipeline(ctx, userID, provider, create, func(key string, rev int64) (*job.PipelineRun, *job.Job, error) {
+	now := time.Now().UTC()
+	sess, firstJob, err := s.store.ClaimOnboardingPipeline(ctx, userID, provider, func(key string, rev int64) (*job.PipelineRun, *job.Job, error) {
 		id := uuid.NewString()
 		in := storage.OnboardingPipelineInput{
 			SessionID: id, Provider: provider, BindingRevision: rev, AnchorDay: timefmt.ShanghaiDayStr(now), AnchorAtUTC: now.UTC(),
@@ -115,12 +108,18 @@ func (s *Service) claimManaged(ctx context.Context, userID, provider string, now
 		}
 		return s.pipelines.PrepareManagedWithID(id, storage.OnboardingInitialPipeline, userID, userID, key, string(b))
 	})
-	if err == nil && firstJob != "" {
+	if err != nil {
+		return nil, err
+	}
+	if sess == nil {
+		return nil, storage.ErrOnboardingSyncStaleBinding
+	}
+	if firstJob != "" {
 		if err := s.pipelines.PublishManaged(ctx, firstJob); err != nil {
 			s.log.Warn("onboarding pipeline awaiting durable job delivery", zap.String("job_id", firstJob), zap.Error(err))
 		}
 	}
-	return sess, err
+	return sess, nil
 }
 
 func (s *Service) retryManaged(ctx context.Context, sess *storage.OnboardingSyncSession) (*storage.OnboardingSyncSession, error) {
@@ -128,45 +127,19 @@ func (s *Service) retryManaged(ctx context.Context, sess *storage.OnboardingSync
 	if sess.BackfillRunID != "" {
 		id = sess.BackfillRunID
 	}
-	if s.pipelines == nil {
-		return nil, errors.New("onboarding pipeline runner unavailable")
-	}
-	guardedStore, ok := s.store.(interface {
-		MutateManagedOnboardingRetry(context.Context, string, string, string, int64, func(*job.PipelineRun, job.ManagedPipelineTx) (bool, error)) error
-	})
-	if !ok {
-		return nil, errors.New("onboarding pipeline retry reservation unavailable")
-	}
 	reserve := func(ctx context.Context, runID string, fn func(*job.PipelineRun, job.ManagedPipelineTx) (bool, error)) error {
-		return guardedStore.MutateManagedOnboardingRetry(ctx, runID, sess.UserID, sess.Provider, sess.BindingRevision, fn)
+		return s.store.MutateManagedOnboardingRetry(ctx, runID, sess.UserID, sess.Provider, sess.BindingRevision, fn)
 	}
-	if err := s.pipelines.RetryManagedWithReservation(ctx, id, reserve); err != nil {
-		if !errors.Is(err, pipeline.ErrNoFailedStep) {
-			return nil, err
-		}
-		if sess.BackfillRunID == "" && sess.State == storage.OnboardingSyncStateCompleted {
-			if store, ok := s.store.(pipelineStore); ok {
-				first, err := store.ClaimMigratedOnboardingBackfill(ctx, sess, func(root *job.PipelineRun) (*job.PipelineRun, *job.Job, error) {
-					return s.pipelines.PrepareManaged(storage.OnboardingBackfillPipeline, root.UserID, "", "pipeline-child:"+root.RunID, root.InputJSON)
-				})
-				if err != nil {
-					return nil, err
-				}
-				if first != "" {
-					if err := s.pipelines.PublishManaged(ctx, first); err != nil {
-						s.log.Warn("migrated onboarding job awaiting publication", zap.String("job_id", first), zap.Error(err))
-					}
-				}
-			}
-		}
+	if err := s.pipelines.RetryManagedWithReservation(ctx, id, reserve); err != nil && !errors.Is(err, pipeline.ErrNoFailedStep) {
+		return nil, err
 	}
 	return s.store.GetOnboardingSyncSession(ctx, sess.UserID)
 }
 
 func ManagedStageHandler(store *storage.Store, orchestrator *pipeline.Orchestrator, next job.Handler, log *zap.Logger) job.Handler {
 	return func(ctx context.Context, j *job.Job, hb job.Heartbeat) (string, error) {
-		if !j.Managed {
-			return next(ctx, j, hb)
+		if !j.Managed || j.PipelineRunID == "" {
+			return "", job.NewPermanentError("pipeline_required", errors.New("onboarding stage requires a managed pipeline job"))
 		}
 		var input stageInput
 		if err := json.Unmarshal([]byte(j.InputJSON), &input); err != nil {
@@ -282,60 +255,12 @@ func refreshRecentAnalysis(ctx context.Context, store *storage.Store, orch *pipe
 	return orch.PublishManaged(ctx, reserved.ID)
 }
 
-func (s *Service) viewDispatches(ctx context.Context, sess *storage.OnboardingSyncSession) (map[string]*storage.OnboardingSyncDispatch, error) {
-	byStage := make(map[string]*storage.OnboardingSyncDispatch)
-	if sess.InitialRunID == "" {
-		dispatches, err := s.store.ListOnboardingSyncDispatches(ctx, sess.SessionID)
-		for _, d := range dispatches {
-			byStage[d.Stage] = d
-		}
-		return byStage, err
-	}
-	for _, id := range []string{sess.InitialRunID, sess.BackfillRunID} {
-		if id == "" {
-			continue
-		}
-		run, err := s.runs.PipelineRunByID(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		for _, step := range run.Steps {
-			d := &storage.OnboardingSyncDispatch{Stage: step.Name, ChunkSeq: step.ChunkSeq, Status: storage.OnboardingSyncDispatchPending}
-			if step.JobID != "" {
-				d.JobID = &step.JobID
-			}
-			switch step.Status {
-			case job.StatusDone:
-				d.Status = storage.OnboardingSyncDispatchDone
-			case job.StatusFailed:
-				d.Status = storage.OnboardingSyncDispatchFailed
-			case job.StatusRunning:
-				d.Status = storage.OnboardingSyncDispatchDispatched
-			}
-			byStage[step.Name] = d
-		}
-	}
-	return byStage, nil
-}
-
-func (s *Service) projectManagedReadiness(ctx context.Context, sess *storage.OnboardingSyncSession, v *View) error {
-	if sess.BackfillRunID == "" {
-		return nil
-	}
-	run, err := s.runs.PipelineRunByID(ctx, sess.BackfillRunID)
-	if err != nil {
-		return err
-	}
+func (s *Service) projectManagedReadiness(ctx context.Context, sess *storage.OnboardingSyncSession, run *job.PipelineRun, v *View) error {
 	if v.RecentAnalysis != nil && v.RecentAnalysis.Stale && !run.Status.Terminal() {
 		v.RecentAnalysis.Refreshing = true
 	}
 	auxiliary := map[string]Readiness{}
 	for _, step := range run.Steps {
-		for i := range v.Stages {
-			if v.Stages[i].Stage == step.Name && step.ErrorMessage != "" {
-				v.Stages[i].Error = &step.ErrorMessage
-			}
-		}
 		switch step.Name {
 		case raceDetectionStep, routeShapesStep:
 			auxiliary[step.Name] = managedStepReadiness(step)
@@ -349,8 +274,8 @@ func (s *Service) projectManagedReadiness(ctx context.Context, sess *storage.Onb
 				if step.ErrorCode != "" {
 					v.HistoricalAnalysisReason = &step.ErrorCode
 				}
-			case step.Name == metricsStep && step.Status == job.StatusDone && s.historical != nil:
-				published, err := s.historical.OnboardingHistoricalPublication(ctx, sess)
+			case step.Name == metricsStep && step.Status == job.StatusDone:
+				published, err := s.store.OnboardingHistoricalPublication(ctx, sess)
 				if err != nil {
 					return err
 				}
@@ -407,33 +332,29 @@ func analysisWaitDelay(_ *job.Job) time.Duration {
 	return 5 * time.Second
 }
 
-func (s *Service) sweepManagedAnalysisRefresh(ctx context.Context) {
-	store, ok := s.store.(*storage.Store)
-	if !ok || s.pipelines == nil {
-		return
-	}
+func (s *Service) Sweep(ctx context.Context) {
 	now := time.Now().UTC()
 	before := now.Add(-30 * time.Second)
-	candidates, err := store.DueOnboardingAnalysisRefresh(ctx, before, s.limit)
+	candidates, err := s.store.DueOnboardingAnalysisRefresh(ctx, before, defaultSweepLimit)
 	if err != nil {
 		s.log.Warn("onboarding pipeline analysis scan failed", zap.Error(err))
 		return
 	}
 	for _, candidate := range candidates {
-		if err := s.checkManagedAnalysisRefresh(ctx, store, candidate, before, now); err != nil {
+		if err := s.checkManagedAnalysisRefresh(ctx, candidate, before, now); err != nil {
 			s.log.Warn("onboarding pipeline analysis check failed", zap.String("run_id", candidate.BackfillRunID), zap.Error(err))
 		}
 	}
 }
 
-func (s *Service) checkManagedAnalysisRefresh(ctx context.Context, store *storage.Store, candidate storage.OnboardingAnalysisRefreshCandidate, before, now time.Time) error {
-	claimed, err := store.ClaimOnboardingAnalysisRefreshCheck(ctx, candidate.InitialRunID, before, now)
+func (s *Service) checkManagedAnalysisRefresh(ctx context.Context, candidate storage.OnboardingAnalysisRefreshCandidate, before, now time.Time) error {
+	claimed, err := s.store.ClaimOnboardingAnalysisRefreshCheck(ctx, candidate.InitialRunID, before, now)
 	if err != nil || !claimed {
 		return err
 	}
-	sess, err := store.GetOnboardingSyncSessionByID(ctx, candidate.InitialRunID)
+	sess, err := s.store.GetOnboardingSyncSessionByID(ctx, candidate.InitialRunID)
 	if err != nil || sess == nil || sess.Terminal() || sess.BackfillRunID != candidate.BackfillRunID {
 		return err
 	}
-	return refreshRecentAnalysis(ctx, store, s.pipelines, sess, &job.Job{PipelineRunID: candidate.BackfillRunID}, false)
+	return refreshRecentAnalysis(ctx, s.store, s.pipelines, sess, &job.Job{PipelineRunID: candidate.BackfillRunID}, false)
 }

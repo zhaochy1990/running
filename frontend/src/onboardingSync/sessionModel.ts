@@ -8,7 +8,6 @@ import type { OnboardingSyncReadiness, OnboardingSyncStageGap, OnboardingSyncSta
 
 // Session states (server-owned, see internal/storage/onboardingsync.go).
 export type OnboardingSyncState =
-  | "waiting_legacy"
   | "dispatching"
   | "running"
   | "completed"
@@ -20,8 +19,6 @@ export const SESSION_POLL_MS = 5000;
 
 export function sessionStateLabel(state: string): string {
   switch (state) {
-    case "waiting_legacy":
-      return "接管已有同步任务";
     case "dispatching":
       return "正在启动同步";
     case "running":

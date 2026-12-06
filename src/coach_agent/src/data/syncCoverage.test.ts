@@ -1,18 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { SyncCoverage } from "./dataProvider.js";
-import { deriveSyncCoverage, explainSyncCoverage, type SyncSessionRow, type SyncStageCoverageRow } from "./syncCoverage.js";
+import { deriveSyncCoverage, explainSyncCoverage, type SyncPipelineSnapshot, type SyncStageCoverageRow } from "./syncCoverage.js";
 
 const TODAY = "2026-11-17";
 
-function session(overrides: Partial<SyncSessionRow> = {}): SyncSessionRow {
+function snapshot(overrides: Partial<SyncPipelineSnapshot> = {}): SyncPipelineSnapshot {
   return {
-    session_id: "sess-1",
+    initial_run_id: "initial-1",
     provider: "garmin",
     binding_revision: 3,
     anchor_day: "2026-11-10",
     state: "running",
-    shell_ready: 1,
+    backfill_running: 1,
     last_error: null,
     updated_at: "2026-11-17T08:00:00.000Z",
     ...overrides,
@@ -36,34 +36,32 @@ function coverageRow(overrides: Partial<SyncStageCoverageRow> = {}): SyncStageCo
 }
 
 test("recent raw ready only when the observed window truly covers the target", () => {
-  const ready = deriveSyncCoverage(session(), [coverageRow()], [], null);
+  const ready = deriveSyncCoverage(snapshot(), [coverageRow()], [], null);
   assert.equal(ready.readiness.recentData, "ready");
 
-  const narrowed = deriveSyncCoverage(session(), [coverageRow({ observed_from: "2026-09-01" })], [], null);
+  const narrowed = deriveSyncCoverage(snapshot(), [coverageRow({ observed_from: "2026-09-01" })], [], null);
   assert.equal(narrowed.readiness.recentData, "running", "observation short of target is not ready");
 
-  const noObservation = deriveSyncCoverage(session(), [coverageRow({ observed_from: null, observed_to: null })], [], null);
+  const noObservation = deriveSyncCoverage(snapshot(), [coverageRow({ observed_from: null, observed_to: null })], [], null);
   assert.equal(noObservation.readiness.recentData, "running", "done scan without observation is not ready");
 });
 
 test("recorded gaps downgrade to ready_with_gaps and stay visible", () => {
-  const cov = deriveSyncCoverage(session(), [coverageRow({ gaps_json: '[{"from":"2026-09-01","to":"2026-09-03","reason":"vendor_deleted"}]' })], [], null);
+  const cov = deriveSyncCoverage(snapshot(), [coverageRow({ gaps_json: '[{"from":"2026-09-01","to":"2026-09-03","reason":"vendor_deleted"}]' })], [], null);
   assert.equal(cov.readiness.recentData, "ready_with_gaps");
   assert.deepEqual(cov.stages[0]?.gaps, [{ from: "2026-09-01", to: "2026-09-03", reason: "vendor_deleted" }]);
 });
 
-test("failed dispatch overrides the stage status (mirrors Go view; analysis level fails explicitly)", () => {
-  // Go View 语义：dispatch failed 把 StageView.Status 改写为 failed；raw 阶段的
-  // readiness 仍取 coverage 行（durable 真值，失败由 sweep 重试），而 recent_analysis
-  // 的 readiness 会显式 failed——这里逐条镜像。
-  const cov = deriveSyncCoverage(session(), [coverageRow()], [{ stage: "recent_raw", status: "failed" }], null);
+test("a failed pipeline step determines readiness and preserves observed coverage", () => {
+  const cov = deriveSyncCoverage(snapshot(), [coverageRow()], [{ name: "recent_raw", status: "failed" }], null);
   assert.equal(cov.stages[0]?.status, "failed");
-  assert.equal(cov.readiness.recentData, "ready");
+  assert.equal(cov.readiness.recentData, "failed");
+  assert.equal(cov.stages[0]?.observedFrom, "2026-08-12");
 
   const analysis = deriveSyncCoverage(
-    session(),
+    snapshot(),
     [coverageRow({ stage: "recent_analysis", status: "running", observed_from: null, observed_to: null })],
-    [{ stage: "recent_analysis", status: "failed" }],
+    [{ name: "recent_analysis", status: "failed" }],
     null,
   );
   assert.equal(analysis.readiness.recentAnalysis, "failed");
@@ -81,9 +79,9 @@ test("analysis refresh in flight keeps the published level and flags refreshing"
     computed_at: "2026-11-16T09:00:00.000Z",
   };
   const cov = deriveSyncCoverage(
-    session(),
+    snapshot(),
     [coverageRow({ stage: "recent_analysis", status: "running", observed_from: null, observed_to: null })],
-    [{ stage: "recent_analysis", status: "dispatched" }],
+    [{ name: "recent_analysis", status: "running" }],
     analysis,
   );
   assert.equal(cov.readiness.recentAnalysis, "ready", "a refresh does not retract the published result");
@@ -93,18 +91,24 @@ test("analysis refresh in flight keeps the published level and flags refreshing"
 });
 
 test("completed analysis stage without a published row is explicitly pending", () => {
-  const cov = deriveSyncCoverage(session(), [coverageRow({ stage: "recent_analysis", status: "completed", observed_from: null, observed_to: null })], [], null);
+  const cov = deriveSyncCoverage(
+    snapshot(),
+    [coverageRow({ stage: "recent_analysis", status: "completed", observed_from: null, observed_to: null })],
+    [],
+    null,
+  );
   assert.equal(cov.readiness.recentAnalysis, "pending");
 });
 
-test("waiting_legacy pins recent data to pending", () => {
-  const cov = deriveSyncCoverage(session({ state: "waiting_legacy" }), [coverageRow()], [], null);
+test("a queued initial run with no coverage has a ready shell and pending data", () => {
+  const cov = deriveSyncCoverage(snapshot(), [], [{ name: "recent_raw", status: "queued" }], null);
+  assert.equal(cov.readiness.shellReady, true);
   assert.equal(cov.readiness.recentData, "pending");
 });
 
 test("explanation: long-term conclusions stay bounded until history and explicit recompute land", () => {
   const cov = deriveSyncCoverage(
-    session(),
+    snapshot(),
     [coverageRow(), coverageRow({ stage: "extended_raw", status: "running", observed_from: "2026-08-12", observed_to: "2026-10-01" })],
     [],
     null,
@@ -122,7 +126,7 @@ test("explanation: long-term conclusions stay bounded until history and explicit
 
 test("explanation: stale cross-day analysis says its as-of instead of today", () => {
   const cov = deriveSyncCoverage(
-    session(),
+    snapshot(),
     [coverageRow(), coverageRow({ stage: "recent_analysis", status: "completed", observed_from: null, observed_to: null })],
     [],
     {
@@ -146,9 +150,9 @@ test("explanation: stale cross-day analysis says its as-of instead of today", ()
 
 test("explanation: background failure gets a concrete reason, never an endless organizing note", () => {
   const cov = deriveSyncCoverage(
-    session(),
+    snapshot(),
     [coverageRow(), coverageRow({ stage: "historical_raw", status: "failed", observed_from: null, observed_to: null, last_error: "coros 429 rate limited" })],
-    [{ stage: "historical_raw", status: "failed" }],
+    [{ name: "historical_raw", status: "failed" }],
     null,
   );
   const explanation = explainSyncCoverage(cov, TODAY);
@@ -159,7 +163,7 @@ test("explanation: background failure gets a concrete reason, never an endless o
 
 test("explanation: partial analysis lists the unavailable domains", () => {
   const cov = deriveSyncCoverage(
-    session(),
+    snapshot(),
     [coverageRow(), coverageRow({ stage: "recent_analysis", status: "completed", observed_from: null, observed_to: null })],
     [],
     {
@@ -180,7 +184,7 @@ test("explanation: partial analysis lists the unavailable domains", () => {
 
 test("long term completes only when history and its analysis are both ready", () => {
   const base: SyncCoverage = deriveSyncCoverage(
-    session({ state: "completed" }),
+    snapshot({ state: "completed" }),
     [coverageRow(), coverageRow({ stage: "extended_raw", status: "completed" }), coverageRow({ stage: "historical_raw", status: "completed" })],
     [],
     null,
@@ -191,9 +195,13 @@ test("long term completes only when history and its analysis are both ready", ()
 test("published history repairs a stale diagnosis while keeping actual gaps and the original cutoff", () => {
   const analysisDay = "2026-11-16";
   const cov = deriveSyncCoverage(
-    session({ state: "completed" }),
-    [coverageRow({ stage: "recent_analysis" }), coverageRow({ stage: "historical_raw" }), coverageRow({ stage: "auxiliary" })],
-    [],
+    snapshot({ state: "completed" }),
+    [coverageRow({ stage: "recent_analysis" }), coverageRow({ stage: "historical_raw" })],
+    [
+      { name: "race_detection", status: "done" },
+      { name: "route_shapes", status: "done" },
+      { name: "historical_metrics", status: "done" },
+    ],
     {
       as_of_day: analysisDay,
       status: "unavailable",

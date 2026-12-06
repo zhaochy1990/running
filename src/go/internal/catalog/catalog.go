@@ -106,27 +106,8 @@ const (
 	// subject user): internal-only, driven by the worker's in-process ticker;
 	// the registration keeps it operator-triggerable via the internal jobs
 	// API. No-op when the payment module is unconfigured.
-	JobTypeWxpayOrderClose = "wxpay_order_close"
-	// JobTypeOnboardingRecentSync executes one first-sync session's recent
-	// stage (devops#1006, epic devops#1004 T02): it reads the session's work
-	// items (90-day activities / 28-day health windows) and their fetch
-	// credentials, fetches the missing ranges and reports the StageResult
-	// coverage contract. Created exclusively by the session dispatch path
-	// (never user-initiable), deduplicated by a stable idempotency key. The
-	// Garmin executor ships with devops#1007 (T03); the COROS executor is the
-	// T04 follow-up — until workers carry both, the rollout switch
-	// (api.features.onboarding-sync-session) must stay OFF (a non-Garmin
-	// session dispatched to a T03-only worker fails with an explicit
-	// permanent error, mirroring the webhook's enqueue gate).
-	JobTypeOnboardingRecentSync = "onboarding_recent_sync"
-	// JobTypeOnboardingRecentAnalysis executes one first-sync session's
-	// recent-analysis stage (devops#1009, epic devops#1004 T05): it reuses the
-	// canonical calibration/compute/ability handlers in-process over the
-	// recently synced window, tops the raw window up to the analysis as-of day
-	// across midnight, publishes the per-domain result row with its true
-	// as-of/input fingerprint, and reports the StageResult coverage contract.
-	// Created exclusively by the session sweep's advance/refresh passes (never
-	// user-initiable), deduplicated by a stable idempotency key.
+	JobTypeWxpayOrderClose          = "wxpay_order_close"
+	JobTypeOnboardingRecentSync     = "onboarding_recent_sync"
 	JobTypeOnboardingRecentAnalysis = "onboarding_recent_analysis"
 	// JobTypeHistoricalCalibrationRecompute executes the explicit
 	// historical-calibration recompute run (devops#1011, epic devops#1004 T07):
@@ -350,8 +331,8 @@ func Jobs() []JobSpec {
 		{
 			Type:          JobTypeOnboardingRecentSync,
 			UserInitiable: false,
-			Description:   "Execute one first-sync session stage (devops#1006, epic devops#1004 T02 + T06 devops#1010): run the session's stage work items — recent_raw (90-day activities / 28-day health / dashboard, Shanghai natural days), extended_raw (180-day activities / 90-day health), historical_raw (all accessible activities; Garmin health up to 365 days — COROS declares only what its batch returns) or auxiliary (race detection + route shapes as independent retryable tasks) — reusing done items' complete-fetch credentials, recording gaps honestly, and returning the StageResult coverage contract the reconcile sweep persists. The backfill stages are CHUNKED: one job run fetches at most ~20 activity details or walks ~7 health days, persists a resume checkpoint and reports in_progress; the sweep requeues the next chunk after the dispatch grace, so the per-user lease is yielded between chunks and recent stages / new trainings / webhooks jump the queue. The recent executors shipped with T03/T04 (devops#1007/#1008); the chunked backfill + stage chain with T06 (devops#1010: existence-skipping historical walks that never stop at stored rows, day-boundary checkpoints, full-list completion reconciliation, storage-derived coverage so a chunk can never fake completion). Both providers implement provider.RecentSyncer + provider.BackfillSyncer; a provider without the contract fails the job permanently as provider_not_capable, and the api.features.onboarding-sync-session rollout switch stays off until operators open it per cohort.",
-			InputSchema:   json.RawMessage(`{"type":"object","required":["session_id","stage"],"properties":{"session_id":{"type":"string","description":"onboarding_sync_sessions row the stage belongs to"},"stage":{"type":"string","description":"stage name: recent_raw | extended_raw | historical_raw | auxiliary"}},"additionalProperties":false}`),
+			Description:   "Execute one stage of initial watch sync or historical backfill. Fetch the recorded activity and health ranges, reuse completed work, and record actual coverage and gaps. The owning Pipeline immediately schedules the next chunk when more input remains.",
+			InputSchema:   json.RawMessage(`{"type":"object","required":["session_id","stage"],"properties":{"session_id":{"type":"string","description":"initial onboarding Pipeline Run ID"},"stage":{"type":"string","description":"stage name: recent_raw | extended_raw | historical_raw | race_detection | route_shapes"}},"additionalProperties":false}`),
 			ExampleInput:  json.RawMessage(`{"session_id":"00000000-0000-0000-0000-000000000000","stage":"historical_raw"}`),
 		},
 	}
@@ -380,7 +361,7 @@ func Pipelines() []PipelineSpec {
 				},
 			},
 			UserInitiable: true,
-			Description:   "Full path (new-user onboarding or explicit full resync): a full watch sync, optional race detection, the athlete baseline, a full load/PMC/PB compute, then route shapes (route_thumb_json). Race-detection and shape failures remain visible on their steps but do not fail the pipeline. The run's user_id is the subject athlete.",
+			Description:   "Explicit full watch resync: a full watch sync, optional race detection, the athlete baseline, a full load/PMC/PB compute, then route shapes (route_thumb_json). Race-detection and shape failures remain visible on their steps but do not fail the pipeline. The run's user_id is the subject athlete.",
 			InputSchema:   syncInputSchema,
 			ExampleInput:  json.RawMessage(`{"mode":"full"}`),
 		},

@@ -29,18 +29,14 @@ type onboardingPipelineHarness struct {
 
 func newOnboardingPipelineHarness(t *testing.T) *onboardingPipelineHarness {
 	t.Helper()
-	h := newHarness(t)
+	store := openOnboardingStore(t)
+	pub := &memPublisher{}
 	log := zap.NewNop()
-	enq := job.NewStoreEnqueuer(h.store.Jobs(), h.pub)
+	enq := job.NewStoreEnqueuer(store.Jobs(), pub)
 	defs := catalog.PipelineRegistry()
 	RegisterPipelines(defs)
-	runner := pipeline.New(h.store.Pipelines(), enq, defs, pipeline.WithLogger(log))
-	svc, err := New(Config{
-		Pipelines: runner, ManagedCreation: true,
-		Store: h.store, Enqueuer: enq, Jobs: h.store, Runs: h.store,
-		JobType: catalog.JobTypeOnboardingRecentSync, AnalysisJobType: catalog.JobTypeOnboardingRecentAnalysis,
-		LegacyFullPipeline: catalog.PipelineOnboarding, Logger: log,
-	})
+	runner := pipeline.New(store.Pipelines(), enq, defs, pipeline.WithLogger(log))
+	svc, err := New(Config{Pipelines: runner, Store: store, Logger: log})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,13 +48,13 @@ func newOnboardingPipelineHarness(t *testing.T) *onboardingPipelineHarness {
 		}
 		result := StageResult{Stage: in.Stage, Status: storage.OnboardingSyncCoverageCompleted}
 		if in.Stage == storage.OnboardingSyncStageExtendedRaw && j.ChunkSeq == 0 {
-			items, err := h.store.ListOnboardingSyncWorkItems(ctx, in.SessionID, in.Stage)
+			items, err := store.ListOnboardingSyncWorkItems(ctx, in.SessionID, in.Stage)
 			if err != nil {
 				return "", err
 			}
 			for _, item := range items {
 				if item.Kind == storage.OnboardingSyncItemKindActivities {
-					if err := h.store.SaveOnboardingSyncWorkItemCheckpoint(ctx, item.ID, "extended-checkpoint"); err != nil {
+					if err := store.SaveOnboardingSyncWorkItemCheckpoint(ctx, item.ID, "extended-checkpoint"); err != nil {
 						return "", err
 					}
 				}
@@ -66,15 +62,15 @@ func newOnboardingPipelineHarness(t *testing.T) *onboardingPipelineHarness {
 			result.Status = StageStatusInProgress
 		}
 		if in.Stage == storage.OnboardingSyncStageRecentAnalysis {
-			sess, err := h.store.GetOnboardingSyncSessionByID(ctx, in.SessionID)
+			sess, err := store.GetOnboardingSyncSessionByID(ctx, in.SessionID)
 			if err != nil {
 				return "", err
 			}
-			if err := publishOnboardingAnalysisFixture(ctx, h.store, sess); err != nil {
+			if err := publishOnboardingAnalysisFixture(ctx, store, sess); err != nil {
 				return "", err
 			}
 		}
-		stage, err := h.store.GetOnboardingSyncStageCoverage(ctx, in.SessionID, in.Stage)
+		stage, err := store.GetOnboardingSyncStageCoverage(ctx, in.SessionID, in.Stage)
 		if err != nil {
 			return "", err
 		}
@@ -86,15 +82,15 @@ func newOnboardingPipelineHarness(t *testing.T) *onboardingPipelineHarness {
 		data, err := json.Marshal(result)
 		return string(data), err
 	}
-	reg.MustRegister(catalog.JobTypeOnboardingRecentSync, ManagedStageHandler(h.store, runner, handler, log))
-	reg.MustRegister(catalog.JobTypeOnboardingRecentAnalysis, ManagedStageHandler(h.store, runner, handler, log))
-	skipped := ManagedHistoricalHandler(h.store, func(context.Context, *job.Job, job.Heartbeat) (string, error) {
+	reg.MustRegister(catalog.JobTypeOnboardingRecentSync, ManagedStageHandler(store, runner, handler, log))
+	reg.MustRegister(catalog.JobTypeOnboardingRecentAnalysis, ManagedStageHandler(store, runner, handler, log))
+	skipped := ManagedHistoricalHandler(store, func(context.Context, *job.Job, job.Heartbeat) (string, error) {
 		return "", fmt.Errorf("disabled historical handler executed")
 	}, false, HistoricalInputsValidator{})
 	reg.MustRegister(catalog.JobTypeHistoricalCalibrationRecompute, skipped)
 	reg.MustRegister(catalog.JobTypeHistoricalMetricsRecompute, skipped)
-	dis := job.NewDispatcher(h.store.Jobs(), reg, h.pub, runner, job.RetryPolicy{MaxAttempts: 1}, job.WithLogger(log))
-	return &onboardingPipelineHarness{store: h.store, pub: h.pub, service: svc, runner: runner, dispatcher: dis}
+	dis := job.NewDispatcher(store.Jobs(), reg, pub, runner, job.RetryPolicy{MaxAttempts: 1}, job.WithLogger(log))
+	return &onboardingPipelineHarness{store: store, pub: pub, service: svc, runner: runner, dispatcher: dis}
 }
 
 func publishOnboardingAnalysisFixture(ctx context.Context, store *storage.Store, sess *storage.OnboardingSyncSession) error {
@@ -197,10 +193,9 @@ func TestOnboardingPipelineMySQL_InitialBackfillCompatibility(t *testing.T) {
 			t.Fatalf("concurrent initial run = %s; first was %s", got.sess.InitialRunID, sess.InitialRunID)
 		}
 	}
-	h.service.managedCreation = false
 	again, err := h.service.CreateOrClaim(ctx, uid, "coros")
 	if err != nil || again == nil || again.InitialRunID != sess.InitialRunID {
-		t.Fatalf("claim with creation disabled = %+v, %v", again, err)
+		t.Fatalf("repeat claim = %+v, %v", again, err)
 	}
 
 	parent := h.run(t, sess.InitialRunID)
@@ -213,6 +208,15 @@ func TestOnboardingPipelineMySQL_InitialBackfillCompatibility(t *testing.T) {
 	}
 	h.dispatch(t, parent.Steps[0].JobID, sess.UserID)
 	h.dispatch(t, parent.Steps[0].JobID, sess.UserID)
+
+	if _, ok := h.service.UnfinishedRecentActivityWindow(ctx, sess.UserID, "garmin"); ok {
+		t.Fatal("a different provider must not see the active window")
+	}
+	window, ok := h.service.UnfinishedRecentActivityWindow(ctx, sess.UserID, "coros")
+	anchorDay, err := time.Parse(time.DateOnly, sess.AnchorDay)
+	if err != nil || !ok || window.From != anchorDay.AddDate(0, 0, -89).Format(time.DateOnly) || window.To != sess.AnchorDay {
+		t.Fatalf("active recent window = %+v, %v, %v", window, ok, err)
+	}
 	initialItems, err := h.store.ListOnboardingSyncWorkItems(ctx, parent.RunID, storage.OnboardingSyncStageRecentRaw)
 	if err != nil {
 		t.Fatal(err)
@@ -278,16 +282,18 @@ func TestOnboardingPipelineMySQL_InitialBackfillCompatibility(t *testing.T) {
 	if backfill.Status != job.StatusDone {
 		t.Fatalf("completed backfill = %+v", backfill)
 	}
+	if _, ok := h.service.UnfinishedRecentActivityWindow(ctx, sess.UserID, "coros"); ok {
+		t.Fatal("finished onboarding must not keep the recent-window override")
+	}
 	for _, step := range backfill.Steps[len(backfill.Steps)-2:] {
 		if step.Outcome != "skipped" || step.Reason == "" {
 			t.Fatalf("disabled historical step = %+v", step)
 		}
 	}
 	h.service.Sweep(ctx)
-	legacy, err := h.store.ListOnboardingSyncDispatches(ctx, parent.RunID)
-	runs, listErr := h.store.PipelineRunsByUser(ctx, sess.UserID)
-	if err != nil || len(legacy) != 0 || listErr != nil || len(runs) != 2 {
-		t.Fatalf("managed workflow produced legacy dispatches or duplicate runs: dispatches=%+v err=%v runs=%+v err=%v", legacy, err, runs, listErr)
+	runs, err := h.store.PipelineRunsByUser(ctx, sess.UserID)
+	if err != nil || len(runs) != 2 {
+		t.Fatalf("pipeline runs = %+v, %v", runs, err)
 	}
 	view, err = h.service.View(ctx, sess.UserID)
 	if err != nil || view.Readiness.HistoricalData != ReadinessReady || view.Readiness.HistoricalAnalysis == ReadinessReady {
@@ -397,62 +403,39 @@ func TestOnboardingPipelineMySQL_FinalAnalysisOwnsRefresh(t *testing.T) {
 	}
 }
 
-func TestOnboardingPipelineMySQL_MigratesTerminalLegacyWithoutDispatch(t *testing.T) {
+func TestOnboardingPipelineMySQL_RetryKeepsInitialRun(t *testing.T) {
 	h := newOnboardingPipelineHarness(t)
 	ctx := t.Context()
-	uid := h.createBinding(t)
-	h.service.managedCreation = false
-	legacy, err := h.service.CreateOrClaim(ctx, uid, "coros")
-	if err != nil || legacy == nil || legacy.InitialRunID != "" {
-		t.Fatalf("legacy claim=%+v err=%v", legacy, err)
+	sess := h.claim(t)
+	initial := h.run(t, sess.InitialRunID)
+	failed, claimed, err := h.store.Jobs().Claim(ctx, initial.Steps[0].JobID, time.Now().UTC())
+	if err != nil || !claimed {
+		t.Fatalf("claim initial job = %+v, %v, %v", failed, claimed, err)
 	}
-	cov, err := h.store.GetOnboardingSyncStageCoverage(ctx, legacy.SessionID, storage.OnboardingSyncStageRecentRaw)
-	if err != nil || cov == nil {
-		t.Fatalf("legacy coverage=%+v err=%v", cov, err)
-	}
-	cov.Status = storage.OnboardingSyncCoverageCompleted
-	cov.ObservedFrom, cov.ObservedTo = &cov.TargetFrom, &cov.TargetTo
-	if err := h.store.UpdateOnboardingSyncStageCoverage(ctx, cov); err != nil {
+	failed.Status = job.StatusFailed
+	failed.ErrorCode = "fixture_failure"
+	if err := h.store.Jobs().Update(ctx, failed); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := h.store.ListOnboardingSyncDispatches(ctx, legacy.SessionID)
-	if err != nil || len(rows) != 1 || rows[0].JobID == nil {
-		t.Fatalf("legacy dispatch=%+v err=%v", rows, err)
-	}
-	stale, err := h.store.JobByID(ctx, *rows[0].JobID)
-	if err != nil {
+	if err := h.runner.OnJobFailed(ctx, failed); err != nil {
 		t.Fatal(err)
 	}
-	stale.Status = job.StatusDone
-	if err := h.store.Jobs().Update(ctx, stale); err != nil {
-		t.Fatal(err)
+	view, err := h.service.View(ctx, sess.UserID)
+	if err != nil || view.State != storage.OnboardingSyncStateFailed {
+		t.Fatalf("view of failed initial run = %+v, %v", view, err)
 	}
-	if err := h.store.SetOnboardingSyncSessionState(ctx, legacy.SessionID, storage.OnboardingSyncStateCompleted, nil); err != nil {
-		t.Fatal(err)
+	resumed, err := h.service.Retry(ctx, sess.UserID)
+	if err != nil || resumed.InitialRunID != initial.RunID || resumed.BackfillRunID != "" {
+		t.Fatalf("retry = %+v, %v", resumed, err)
 	}
-	before := h.pub.count()
-	preview, err := MigrateLegacySession(ctx, h.store, legacy.SessionID, false)
-	if err != nil || preview.Initial == nil || preview.Initial.Status != job.StatusDone || preview.Applied {
-		t.Fatalf("preview=%+v err=%v", preview, err)
+	again := h.run(t, resumed.InitialRunID)
+	if again.Steps[0].JobID == failed.ID {
+		t.Fatalf("retry did not create a new job within the initial run: %+v", again.Steps[0])
 	}
-	if _, err := h.store.PipelineRunByID(ctx, legacy.SessionID); !job.IsNotFound(err) {
-		t.Fatalf("preview wrote a pipeline: %v", err)
-	}
-	imported, err := MigrateLegacySession(ctx, h.store, legacy.SessionID, true)
-	if err != nil || !imported.Applied || imported.Backfill != nil || h.pub.count() != before {
-		t.Fatalf("imported=%+v err=%v messages=%d", imported, err, h.pub.count())
-	}
-	view, err := h.service.View(ctx, uid)
-	if err != nil || view.SessionID != legacy.SessionID || view.InitialRunID != legacy.SessionID || view.Readiness.RecentData != ReadinessReady {
-		t.Fatalf("view=%+v err=%v", view, err)
-	}
-	resumed, err := h.service.Retry(ctx, uid)
-	if err != nil || resumed.BackfillRunID == "" || h.pub.count() != before+1 {
-		t.Fatalf("retry=%+v err=%v messages=%d", resumed, err, h.pub.count())
-	}
-	again, err := h.service.Retry(ctx, uid)
-	if err != nil || again.BackfillRunID != resumed.BackfillRunID || h.pub.count() != before+1 {
-		t.Fatalf("repeat retry=%+v err=%v messages=%d", again, err, h.pub.count())
+	h.dispatch(t, again.Steps[0].JobID, sess.UserID)
+	child := h.child(t, initial.RunID)
+	if child.Name != storage.OnboardingBackfillPipeline || child.ParentRunID != initial.RunID {
+		t.Fatalf("retry did not hand off to history = %+v", child)
 	}
 }
 

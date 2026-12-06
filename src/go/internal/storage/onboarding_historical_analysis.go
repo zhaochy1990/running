@@ -2,17 +2,10 @@ package storage
 
 import (
 	"context"
-	"time"
-
-	"github.com/zhaochy1990/stride/internal/job"
 	"gorm.io/gorm"
 )
 
-const (
-	OnboardingHistoricalActor      = "onboarding_historical_analysis"
-	OnboardingHistoricalRetryLimit = "interruption_limit"
-	OnboardingHistoricalJobFailed  = "recompute_failed"
-)
+const OnboardingHistoricalActor = "onboarding_historical_analysis"
 
 // A historical publication belongs to the binding and a frozen bundle. Reuse
 // manual publications too, including sessions past the recent refresh horizon.
@@ -26,39 +19,6 @@ const onboardingHistoricalPublication = `
 	WHERE m.state IN ('completed', 'completed_with_gaps')
 	  AND m.published_at IS NOT NULL AND m.output_fingerprint IS NOT NULL
 `
-
-// ListOnboardingHistoricalCandidates rotates unfinished eligible sessions
-// independently of the raw-sync timestamps and the recent-analysis horizon.
-func (s *Store) ListOnboardingHistoricalCandidates(ctx context.Context, limit int) ([]*OnboardingSyncSession, error) {
-	var sessions []*OnboardingSyncSession
-	err := s.db.WithContext(ctx).Table("onboarding_sync_sessions AS s").Select("s.*").
-		Where("s.state <> ? AND s.historical_analysis_reason IS NULL", OnboardingSyncStateSuperseded).
-		Where(`EXISTS (
-			SELECT 1 FROM onboarding_sync_stage_coverage c WHERE c.session_id = s.session_id
-			AND c.stage = 'historical_raw' AND c.status IN ('completed', 'completed_with_gaps')
-		) AND EXISTS (
-			SELECT 1 FROM onboarding_sync_stage_coverage c WHERE c.session_id = s.session_id
-			AND c.stage = 'auxiliary' AND c.status IN ('completed', 'completed_with_gaps')
-		)`).
-		Where("NOT EXISTS (SELECT 1 " + onboardingHistoricalPublication +
-			" AND m.user_id = s.user_id AND m.binding_revision = s.binding_revision AND m.created_at >= s.created_at)").
-		Order("s.historical_analysis_checked_at, s.session_id").Limit(limit).Find(&sessions).Error
-	return sessions, err
-}
-
-func (s *Store) TouchOnboardingHistoricalCandidate(ctx context.Context, sessionID string) error {
-	return s.db.WithContext(ctx).Model(&OnboardingSyncSession{}).Where("session_id = ?", sessionID).
-		UpdateColumn("historical_analysis_checked_at", time.Now().UTC()).Error
-}
-
-// BlockOnboardingHistoricalAnalysis returns true only to the replica that
-// first records the reason, so an operations alert is emitted once.
-func (s *Store) BlockOnboardingHistoricalAnalysis(ctx context.Context, sessionID, reason string) (bool, error) {
-	res := s.db.WithContext(ctx).Model(&OnboardingSyncSession{}).
-		Where("session_id = ? AND historical_analysis_reason IS NULL AND state <> ?", sessionID, OnboardingSyncStateSuperseded).
-		UpdateColumn("historical_analysis_reason", reason)
-	return res.RowsAffected > 0, res.Error
-}
 
 func (s *Store) OnboardingHistoricalPublication(ctx context.Context, sess *OnboardingSyncSession) (*HistoricalMetricsRun, error) {
 	var runs []HistoricalMetricsRun
@@ -79,7 +39,6 @@ type OnboardingHistoricalRuns struct {
 	Metrics           *HistoricalMetricsRun
 	ActiveCalibration *HistoricalRecomputeRun
 	ActiveMetrics     *HistoricalMetricsRun
-	Interruptions     int64
 }
 
 func (s *Store) ReadOnboardingHistoricalRuns(ctx context.Context, sess *OnboardingSyncSession) (OnboardingHistoricalRuns, error) {
@@ -119,87 +78,7 @@ func (s *Store) ReadOnboardingHistoricalRuns(ctx context.Context, sess *Onboardi
 	if activeMetrics.RunID != "" {
 		result.ActiveMetrics = &activeMetrics
 	}
-	for _, model := range []any{&HistoricalRecomputeRun{}, &HistoricalMetricsRun{}} {
-		var count int64
-		if err := scope(model).Where("state = ? AND created_by = ?", HistoricalRecomputeStateSuperseded, OnboardingHistoricalActor).
-			Count(&count).Error; err != nil {
-			return result, err
-		}
-		result.Interruptions += count
-	}
 	return result, nil
-}
-
-// ClaimOnboardingHistoricalReplay throttles replay of a stale queued pointer
-// across replicas. Claim/terminal transitions still own the job status.
-func (s *Store) ClaimOnboardingHistoricalReplay(ctx context.Context, id string, before, now time.Time) (bool, error) {
-	result := s.db.WithContext(ctx).Model(&jobModel{}).
-		Where("id = ? AND status = ? AND updated_at <= ?", id, job.StatusQueued, before).
-		UpdateColumn("updated_at", now)
-	return result.RowsAffected > 0, result.Error
-}
-
-func (s *Store) OnboardingHistoricalRunActive(ctx context.Context, sess *OnboardingSyncSession) (bool, error) {
-	var active bool
-	err := s.db.WithContext(ctx).Raw(`
-		SELECT EXISTS (
-			SELECT 1 FROM historical_recompute_runs r LEFT JOIN jobs j ON j.id = r.last_job_id
-			WHERE r.user_id = ? AND r.binding_revision = ? AND r.created_at >= ? AND r.state IN ('pending', 'running')
-			  AND (r.updated_at >= UTC_TIMESTAMP(6) - INTERVAL 15 MINUTE OR
-			    (j.status = 'running' AND COALESCE(j.heartbeat_at, j.updated_at) >= UTC_TIMESTAMP(6) - INTERVAL 15 MINUTE))
-		) OR EXISTS (
-			SELECT 1 FROM historical_metrics_recompute_runs r LEFT JOIN jobs j ON j.id = r.last_job_id
-			WHERE r.user_id = ? AND r.binding_revision = ? AND r.created_at >= ? AND r.state IN ('pending', 'running')
-			  AND (r.updated_at >= UTC_TIMESTAMP(6) - INTERVAL 15 MINUTE OR
-			    (j.status = 'running' AND COALESCE(j.heartbeat_at, j.updated_at) >= UTC_TIMESTAMP(6) - INTERVAL 15 MINUTE))
-		)
-	`, sess.UserID, sess.BindingRevision, sess.CreatedAt, sess.UserID, sess.BindingRevision, sess.CreatedAt).Scan(&active).Error
-	return active, err
-}
-
-// OnboardingHistoricalRequestQueued lets status polling follow a durable
-// dispatch even before its worker claims a run.
-func (s *Store) OnboardingHistoricalRequestQueued(ctx context.Context, sess *OnboardingSyncSession) (bool, error) {
-	var found bool
-	err := s.db.WithContext(ctx).Raw(`
-		SELECT EXISTS (SELECT 1 FROM jobs
-		 WHERE user_id = ? AND idempotency_key LIKE ? AND status IN ('queued', 'running')
-			 AND COALESCE(heartbeat_at, updated_at) >= UTC_TIMESTAMP(6) - INTERVAL 15 MINUTE)
-	`, sess.UserID, "onbhist:"+sess.SessionID+":%").Scan(&found).Error
-	return found, err
-}
-
-func (s *Store) LatestOnboardingHistoricalJob(ctx context.Context, userID, jobType string, since time.Time, activeOnly bool) (*job.Job, error) {
-	var rows []jobModel
-	query := s.db.WithContext(ctx).Where("user_id = ? AND job_type = ?", userID, jobType)
-	if !since.IsZero() {
-		query = query.Where("created_at >= ?", since)
-	}
-	if activeOnly {
-		query = query.Where("status IN ?", []job.Status{job.StatusQueued, job.StatusRunning})
-	}
-	if err := query.Order("created_at DESC, id DESC").Limit(1).Find(&rows).Error; err != nil || len(rows) == 0 {
-		return nil, err
-	}
-	return rows[0].toDomain(), nil
-}
-
-// OnboardingHistoricalContinuation reads only job pointers for this run.
-// The last pointer covers the initial claim (which has no run_id payload).
-func (s *Store) OnboardingHistoricalContinuation(ctx context.Context, userID, kind, runID string, lastJobID *string, since time.Time) (*job.Job, error) {
-	var rows []jobModel
-	knownID := ""
-	if lastJobID != nil {
-		knownID = *lastJobID
-	}
-	err := s.db.WithContext(ctx).Where("user_id = ? AND job_type = ?", userID, kind).
-		Where(`id = ? OR (created_at >= ? AND
-			JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(input_json), input_json, '{}'), '$.run_id')) = ?)`, knownID, since, runID).
-		Order("created_at DESC, id DESC").Limit(1).Find(&rows).Error
-	if err != nil || len(rows) == 0 {
-		return nil, err
-	}
-	return rows[0].toDomain(), nil
 }
 
 // OnboardingHistoricalDigestBounds pins all imported raw inputs for a

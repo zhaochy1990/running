@@ -32,7 +32,7 @@ describe("sessionModel", () => {
     for (const state of ["completed", "completed_with_gaps", "failed", "superseded"]) {
       expect(isSessionTerminal(state)).toBe(true);
     }
-    for (const state of ["waiting_legacy", "dispatching", "running"]) {
+    for (const state of ["dispatching", "running"]) {
       expect(isSessionTerminal(state)).toBe(false);
     }
   });
@@ -55,7 +55,6 @@ describe("sessionModel", () => {
     expect(readinessLabel("unavailable")).toBe("暂不可用");
     expect(readinessLabel("not_started")).toBe("未开始");
     expect(sessionStateLabel("completed_with_gaps")).toBe("同步完成（部分缺项）");
-    expect(sessionStateLabel("waiting_legacy")).toBe("接管已有同步任务");
   });
 
   it("renders open range ends when a scan has not observed bounds yet", () => {

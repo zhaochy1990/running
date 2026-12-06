@@ -302,25 +302,13 @@ func runAPI() error {
 	workoutPush := workoutPushAdapter{store: store, delay: watchRequestDelay, dataDir: dataDir}
 	features := api.FeatureConfig{
 		SyncDataAtOnboarding:      cfg.API.Features.SyncDataAtOnboarding,
-		OnboardingSyncSession:     cfg.API.Features.OnboardingSyncSession,
 		CoachAgentWeeklyPlanUsers: toUserSet(cfg.API.Features.CoachAgentWeeklyPlanUsers),
 		CoachChatUsers:            toUserSet(cfg.API.Features.CoachChatUsers),
 		CoachChatDebugUsers:       toUserSet(cfg.API.Features.CoachChatDebugUsers),
 		CoachChatMaxMessageChars:  cfg.API.Features.CoachChatMaxMessageChars,
 	}
 
-	// First-sync session orchestration (devops#1006). Always constructed —
-	// the endpoints gate on the master + rollout switches, so a default-off
-	// deployment mounts them answering 403 and never touches the tables.
-	onboardingSyncSvc, err := onboardingsync.New(onboardingsync.Config{
-		Pipelines: orch, ManagedCreation: cfg.API.Features.OnboardingManagedPipelines,
-		ManagedUsers: toUserSet(cfg.API.Features.OnboardingManagedPipelineUsers),
-		Store:        store, Enqueuer: enq, Jobs: store, Runs: store,
-		JobType:            catalog.JobTypeOnboardingRecentSync,
-		AnalysisJobType:    catalog.JobTypeOnboardingRecentAnalysis,
-		LegacyFullPipeline: catalog.PipelineOnboarding,
-		Logger:             log,
-	})
+	onboardingSyncSvc, err := onboardingsync.New(onboardingsync.Config{Pipelines: orch, Store: store, Logger: log})
 	if err != nil {
 		return err
 	}

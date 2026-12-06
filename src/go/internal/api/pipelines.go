@@ -338,19 +338,6 @@ func addOnboardingPipelineDetails(ctx context.Context, store onboardingPipelineA
 				step.CheckpointAt = &cov.UpdatedAt
 			}
 		}
-		if step.LegacyJobID != "" {
-			if legacy, ok := store.(interface {
-				JobByID(context.Context, string) (*job.Job, error)
-			}); ok {
-				j, err := legacy.JobByID(ctx, step.LegacyJobID)
-				if err != nil && !job.IsNotFound(err) {
-					return err
-				}
-				if j != nil && j.UserID == run.UserID {
-					step.Jobs = append(step.Jobs, toOnboardingPipelineJob(j))
-				}
-			}
-		}
 		for _, j := range jobs {
 			jobStep := j.StepName
 			if jobStep == "recent_analysis_coalesced" {

@@ -21,15 +21,9 @@ public struct OnboardingState: Decodable, Sendable, Equatable {
 /// 部署侧特性开关块（`features`；只取 onboarding 用到的）。
 public struct ProfileFeatureFlags: Decodable, Sendable, Equatable {
     /// config.yml 的 sync-data-at-onboarding：onboarding 时是否同步数据。
-    /// 缺失按「关」处理——宁可不动 24 分钟的 pipeline，不在开关未知时乱触发。
     public let syncDataAtOnboarding: Bool?
-    /// 首次同步 session rollout 开关（devops#1006/1016）：与总开关同时开
-    /// 时客户端才选 session 入口（双开关口径与 Web 一致）。
-    public let onboardingSyncSession: Bool?
-
     enum CodingKeys: String, CodingKey {
         case syncDataAtOnboarding = "sync_data_at_onboarding"
-        case onboardingSyncSession = "onboarding_sync_session"
     }
 }
 
@@ -252,31 +246,8 @@ extension APIClient {
         _ = try await send(APIRequest(method: .post, path: "/api/users/me/watch/login", body: body))
     }
 
-    /// 触发 full sync（body 只认 `{mode}`；`Idempotency-Key` 重复触发被
-    /// 服务端去重返已有 run——202 新建 / 200 deduplicated）。
-    public func triggerSync(user: String, idempotencyKey: String) async throws -> TriggerSyncResult {
-        let body = try JSONEncoder().encode(["mode": "full"])
-        return try await send(
-            APIRequest(
-                method: .post,
-                path: "/api/\(user)/sync",
-                body: body,
-                headers: ["Idempotency-Key": idempotencyKey]
-            ),
-            as: TriggerSyncResult.self
-        )
-    }
-
-    /// 读单个 run（onboarding 轮询，2s 间隔）。
     public func pipelineRun(_ runId: String) async throws -> PipelineRun {
         try await send(APIRequest(path: "/api/pipelines/\(runId)"), as: PipelineRun.self)
-    }
-
-    /// 列用户 run（新的在前；认领别端已起的 onboarding run）。
-    public func userPipelines(_ user: String) async throws -> [PipelineRun] {
-        struct PipelinesBody: Decodable { let pipelines: [PipelineRun] }
-        let body = try await send(APIRequest(path: "/api/users/\(user)/pipelines"), as: PipelinesBody.self)
-        return body.pipelines
     }
 
     /// 声明正文（公开免登录；docType 白名单由 `DeclarationType` 收口）。

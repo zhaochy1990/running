@@ -11,13 +11,10 @@ package onboardingsync
 // attaches the database selectively; plain `go test ./...` stays green).
 
 import (
-	"context"
 	"encoding/json"
 	"os"
 	"testing"
 	"time"
-
-	"github.com/google/uuid"
 
 	"github.com/zhaochy1990/stride/internal/storage"
 )
@@ -27,25 +24,13 @@ func TestOnboardingCoachSharedFixture(t *testing.T) {
 	if out == "" {
 		t.Skip("explicit shared fixture output required")
 	}
-	h := newHarness(t)
-	ctx := context.Background()
-	uid := uuid.NewString()
-	provider := "coros"
-	if err := h.store.SaveCredential(ctx, &storage.ProviderCredential{
-		UserID: uid, Provider: provider, UpdatedAt: time.Now().UTC(),
-	}); err != nil {
-		t.Fatalf("credential: %v", err)
-	}
-	sess, err := h.svc.CreateOrClaim(ctx, uid, provider)
-	if err != nil {
-		t.Fatalf("create: %v", err)
-	}
-	// No row cleanup, matching this package's suite convention: every run
-	// seeds a fresh random user in the dedicated throwaway database, so the
-	// rows are inert residue the operator drops with the database itself.
+	h := newOnboardingPipelineHarness(t)
+	ctx := t.Context()
+	sess := h.claim(t)
+	uid := sess.UserID
+	initial := h.run(t, sess.InitialRunID)
+	h.dispatch(t, initial.Steps[0].JobID, uid)
 
-	// Realistic mid-onboarding shape: recent raw complete with a vendor gap,
-	// analysis published partial (load unavailable) and stale, history walking.
 	recentRaw, err := h.store.GetOnboardingSyncStageCoverage(ctx, sess.SessionID, storage.OnboardingSyncStageRecentRaw)
 	if err != nil || recentRaw == nil {
 		t.Fatalf("recent_raw coverage: %+v %v", recentRaw, err)
@@ -61,9 +46,7 @@ func TestOnboardingCoachSharedFixture(t *testing.T) {
 
 	domains := `{"calibration":{"status":"ready"},"load":{"status":"unavailable","reason":"missing historical calibration"}}`
 	asOfDay := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
-	// The analysis stage row is armed by the sweep once raw completes; stand it
-	// in directly so the fixture also exercises the analysis derivation path.
-	if err := h.store.EnsureOnboardingSyncStage(ctx, sess.SessionID, storage.OnboardingSyncStageRecentAnalysis, recentRaw.TargetFrom, recentRaw.TargetTo, "fixture-recent-analysis"); err != nil {
+	if err := h.store.PrepareOnboardingPipelineStage(ctx, sess.SessionID, storage.OnboardingSyncStageRecentAnalysis, nil, recentRaw.TargetFrom, recentRaw.TargetTo); err != nil {
 		t.Fatalf("ensure recent_analysis: %v", err)
 	}
 	analysisCov, err := h.store.GetOnboardingSyncStageCoverage(ctx, sess.SessionID, storage.OnboardingSyncStageRecentAnalysis)
@@ -88,7 +71,7 @@ func TestOnboardingCoachSharedFixture(t *testing.T) {
 	}
 
 	for _, stage := range []string{storage.OnboardingSyncStageExtendedRaw, storage.OnboardingSyncStageHistoricalRaw} {
-		if err := h.store.EnsureOnboardingSyncStage(ctx, sess.SessionID, stage, "2000-01-01", "2026-08-11", "fixture-"+stage); err != nil {
+		if err := h.store.PrepareOnboardingPipelineStage(ctx, sess.SessionID, stage, nil, "2000-01-01", "2026-08-11"); err != nil {
 			t.Fatalf("ensure %s: %v", stage, err)
 		}
 		cov, err := h.store.GetOnboardingSyncStageCoverage(ctx, sess.SessionID, stage)
@@ -104,7 +87,7 @@ func TestOnboardingCoachSharedFixture(t *testing.T) {
 	}
 
 	// The projection the coach must reproduce — derived by the real View.
-	view, err := h.svc.View(ctx, uid)
+	view, err := h.service.View(ctx, uid)
 	if err != nil {
 		t.Fatalf("view: %v", err)
 	}

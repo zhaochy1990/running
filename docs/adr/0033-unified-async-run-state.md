@@ -118,4 +118,6 @@ Two facts make unification cheap right now:
 
 ## Update (devops#1194) — resumable pipeline steps
 
-Managed Go Pipeline Runs opt into transactional step dispatch, same-step continuation, and a linked Run on success. The current step and queued Job commit together. The Worker publishes after commit and uses persisted availability, attempt-sensitive transitions, and reconciliation to recover missing pointers and callbacks. The initial and backfill onboarding Runs continue to use `pipeline_runs` and `jobs` for their lifecycles. Provider checkpoints and coverage remain domain records keyed by the initial Run ID. Legacy linear steps retain their dispatch behavior.
+Managed Go Pipeline Runs support transactional step dispatch, same-step continuation, and a linked Run on success. The current step and queued Job commit together. The Worker publishes after commit and uses persisted availability, attempt-sensitive transitions, and reconciliation to recover missing pointers and callbacks.
+
+`onboarding_initial_sync` and `onboarding_backfill` use this lifecycle for all first-sync execution. The first Run owns the watch binding revision, and the second Run points to it through `parent_run_id`. Both Run and Job state live in `pipeline_runs` and `jobs`. Provider checkpoints, coverage, and published analysis remain domain records keyed by the initial Run ID. Onboarding status and retry read the active Run for the current binding. The standalone manual sync pipelines retain their existing dispatch behavior.

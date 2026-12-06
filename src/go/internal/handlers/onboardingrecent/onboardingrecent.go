@@ -111,7 +111,7 @@ func knownStage(stage string) bool {
 	case storage.OnboardingSyncStageRecentRaw,
 		storage.OnboardingSyncStageExtendedRaw,
 		storage.OnboardingSyncStageHistoricalRaw,
-		storage.OnboardingSyncStageAuxiliary, storage.OnboardingSyncItemKindRaceDetection, storage.OnboardingSyncItemKindRouteShapes:
+		storage.OnboardingSyncItemKindRaceDetection, storage.OnboardingSyncItemKindRouteShapes:
 		return true
 	}
 	return false
@@ -143,7 +143,7 @@ func New(cfg Config) job.Handler {
 				fmt.Errorf("onboardingrecent: session %s superseded by a rebind", in.SessionID))
 		}
 
-		if in.Stage == storage.OnboardingSyncStageAuxiliary || in.Stage == storage.OnboardingSyncItemKindRaceDetection || in.Stage == storage.OnboardingSyncItemKindRouteShapes {
+		if in.Stage == storage.OnboardingSyncItemKindRaceDetection || in.Stage == storage.OnboardingSyncItemKindRouteShapes {
 			return runAuxiliary(ctx, cfg, in, sess, hb)
 		}
 

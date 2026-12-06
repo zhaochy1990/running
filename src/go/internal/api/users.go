@@ -104,14 +104,7 @@ type AccountDeleter interface {
 // FeatureConfig holds the config-driven feature flags echoed in the profile
 // response. The coach-* maps are user-id allow-lists (membership = flag true).
 type FeatureConfig struct {
-	SyncDataAtOnboarding bool
-	// OnboardingSyncSession is the first-sync session rollout switch
-	// (devops#1006): gates the POST/GET /api/users/me/onboarding/sync entry
-	// points together with SyncDataAtOnboarding. Echoed in the profile
-	// response so clients pick the session entry over the legacy full-run
-	// pipeline only when BOTH switches are on (the client surface is
-	// devops#1014 T10 and its sibling client tickets).
-	OnboardingSyncSession     bool
+	SyncDataAtOnboarding      bool
 	CoachAgentWeeklyPlanUsers map[string]bool
 	CoachChatUsers            map[string]bool
 	CoachChatDebugUsers       map[string]bool
@@ -121,7 +114,7 @@ type FeatureConfig struct {
 func (f FeatureConfig) forUser(uid string) featureFlags {
 	return featureFlags{
 		SyncDataAtOnboarding:     f.SyncDataAtOnboarding,
-		OnboardingSyncSession:    f.OnboardingSyncSession,
+		OnboardingSyncSession:    f.SyncDataAtOnboarding,
 		CoachAgentWeeklyPlan:     f.CoachAgentWeeklyPlanUsers[uid],
 		CoachChat:                f.CoachChatUsers[uid],
 		CoachChatDebug:           f.CoachChatDebugUsers[uid],
@@ -207,10 +200,7 @@ type onboardingState struct {
 }
 
 type featureFlags struct {
-	SyncDataAtOnboarding bool `json:"sync_data_at_onboarding"`
-	// OnboardingSyncSession is the rollout switch for the session entry
-	// points, echoed so a client can pick its onboarding sync entry (the
-	// entry is usable only when SyncDataAtOnboarding is on too).
+	SyncDataAtOnboarding     bool `json:"sync_data_at_onboarding"`
 	OnboardingSyncSession    bool `json:"onboarding_sync_session"`
 	CoachAgentWeeklyPlan     bool `json:"coach_agent_weekly_plan"`
 	CoachChat                bool `json:"coach_chat"`

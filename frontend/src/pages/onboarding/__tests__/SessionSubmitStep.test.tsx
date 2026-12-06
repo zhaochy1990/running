@@ -7,7 +7,6 @@ const mocks = vi.hoisted(() => ({
   getOnboardingSyncSession: vi.fn(),
   postOnboardingComplete: vi.fn(),
   navigate: vi.fn(),
-  onDisabled: vi.fn(),
 }));
 
 vi.mock("../../../api", () => ({
@@ -66,7 +65,7 @@ function view(overrides: Record<string, unknown> = {}) {
 function renderStep() {
   return render(
     <MemoryRouter>
-      <SessionSubmitStep userId="user-1" onDisabled={mocks.onDisabled} />
+      <SessionSubmitStep userId="user-1" />
     </MemoryRouter>,
   );
 }
@@ -103,7 +102,7 @@ describe("SessionSubmitStep", () => {
     renderStep();
 
     expect(await screen.findByText("同步任务创建失败")).toBeInTheDocument();
-    expect(screen.getByText("后台没有正在运行的同步任务，不会重复导入数据。")).toBeInTheDocument();
+    expect(screen.getByText("暂时无法确认同步是否启动，可以安全重试。")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "重试创建" }));
 
@@ -120,22 +119,23 @@ describe("SessionSubmitStep", () => {
     expect(mocks.postOnboardingComplete).not.toHaveBeenCalled();
   });
 
-  it("falls back to the legacy flow when the server answers 403", async () => {
+  it("completes the profile when watch sync is disabled", async () => {
     mocks.postOnboardingSyncSession.mockResolvedValue({ ok: false, status: 403, data: { error: "sync_disabled" } });
+    mocks.postOnboardingComplete.mockResolvedValue({ ok: true, status: 200, data: { state: "complete" } });
 
     renderStep();
 
-    await waitFor(() => expect(mocks.onDisabled).toHaveBeenCalledTimes(1));
-    expect(mocks.postOnboardingComplete).not.toHaveBeenCalled();
+    await waitFor(() => expect(mocks.postOnboardingComplete).toHaveBeenCalledWith());
+    expect(mocks.navigate).toHaveBeenCalledWith("/", { replace: true });
   });
 
-  it("falls back to the legacy flow when the session POST transport-fails with 403", async () => {
-    const { ApiError } = await import("../../../api");
-    mocks.postOnboardingSyncSession.mockRejectedValue(new ApiError(403));
+  it("surfaces other forbidden requests as sync creation errors", async () => {
+    mocks.postOnboardingSyncSession.mockResolvedValue({ ok: false, status: 403, data: {} });
 
     renderStep();
 
-    await waitFor(() => expect(mocks.onDisabled).toHaveBeenCalledTimes(1));
+    expect(await screen.findByRole("alert")).toHaveTextContent("同步任务创建失败，请重试。");
+    expect(mocks.postOnboardingComplete).not.toHaveBeenCalled();
   });
 
   it("keeps completion retryable when entering the app fails", async () => {
@@ -156,15 +156,15 @@ describe("SessionSubmitStep", () => {
   });
 
   it("adopts a not-yet-persisted session by polling the read-only view until shell_ready", async () => {
-    mocks.postOnboardingSyncSession.mockResolvedValue({ ok: true, status: 200, data: view({ shell_ready: false, state: "waiting_legacy" }) });
+    mocks.postOnboardingSyncSession.mockResolvedValue({ ok: true, status: 200, data: view({ shell_ready: false, state: "dispatching" }) });
     mocks.getOnboardingSyncSession
-      .mockResolvedValueOnce(view({ shell_ready: false, state: "waiting_legacy" }))
+      .mockResolvedValueOnce(view({ shell_ready: false, state: "dispatching" }))
       .mockResolvedValueOnce(view({ shell_ready: true, state: "dispatching" }));
     mocks.postOnboardingComplete.mockResolvedValue({ ok: true, status: 200, data: { state: "complete" } });
 
     renderStep();
 
-    expect(await screen.findByText("正在接管已有的首次同步任务，进度不会丢失。")).toBeInTheDocument();
+    expect(await screen.findByText("正在确认首次同步任务的状态。")).toBeInTheDocument();
     expect(mocks.postOnboardingComplete).not.toHaveBeenCalled();
 
     await waitFor(() => expect(mocks.getOnboardingSyncSession).toHaveBeenCalledTimes(2));

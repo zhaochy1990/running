@@ -1,10 +1,3 @@
-// onboardingrecent_test.go covers the onboarding_recent_sync executor
-// (devops#1008, epic devops#1004 T04) against a REAL MySQL session store
-// (STRIDE_WORKER_TEST_MYSQL_DSN): work-item outcomes and credential reuse,
-// the fenced publish session, the error taxonomy's job-level mapping, and the
-// end-to-end create→dispatch→execute→sweep→coverage path with the real
-// onboardingsync service (AC5: recent readiness proven without any
-// whole-year history).
 package onboardingrecent
 
 import (
@@ -21,6 +14,7 @@ import (
 
 	"github.com/zhaochy1990/stride/internal/job"
 	"github.com/zhaochy1990/stride/internal/onboardingsync"
+	"github.com/zhaochy1990/stride/internal/pipeline"
 	"github.com/zhaochy1990/stride/internal/provider"
 	"github.com/zhaochy1990/stride/internal/storage"
 	"github.com/zhaochy1990/stride/internal/tsstore"
@@ -51,31 +45,6 @@ func openStore(t *testing.T) *storage.Store {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	return st
-}
-
-// finishAnalysisStage walks the T05 analysis stage to completion: the sweep
-// armed and dispatched it after recent_raw terminalized; this helper persists
-// its job row as done (with the StageResult contract) and lets the sweep
-// finalize the session — the analysis executor itself is devops#1009's suite.
-func finishAnalysisStage(t *testing.T, st *storage.Store, svc *onboardingsync.Service, enq *fakeEnqueuer, sess *storage.OnboardingSyncSession) {
-	t.Helper()
-	ctx := context.Background()
-	spec, jobID := enq.specs[len(enq.specs)-1], enq.ids[len(enq.ids)-1]
-	from, to := sess.AnchorDay, sess.AnchorDay
-	res, _ := json.Marshal(onboardingsync.StageResult{
-		Stage: storage.OnboardingSyncStageRecentAnalysis, Status: "completed",
-		ScannedFrom: &from, ScannedTo: &to, ObservedFrom: &from, ObservedTo: &to,
-	})
-	now := time.Now().UTC()
-	aj := &job.Job{
-		ID: jobID, UserID: sess.UserID, Type: "onboarding_recent_analysis",
-		Status: job.StatusDone, InputJSON: spec.InputJSON, IdempotencyKey: spec.IdempotencyKey,
-		ResultJSON: string(res), CreatedAt: now, UpdatedAt: now, CompletedAt: &now,
-	}
-	if err := st.Jobs().Create(ctx, aj); err != nil {
-		t.Fatalf("analysis job create: %v", err)
-	}
-	svc.Sweep(ctx)
 }
 
 // fakeProvider drives the executor: it records which windows it was asked for
@@ -168,30 +137,90 @@ func (f *fakeProvider) SyncRecentRange(ctx context.Context, user string, opts pr
 	return rep, firstErr
 }
 
-// seedSession claims a real session with the T02 default recent work items.
+type testPublisher struct{}
+
+func (testPublisher) PublishWork(context.Context, job.Message) error                 { return nil }
+func (testPublisher) PublishRetry(context.Context, job.Message, time.Duration) error { return nil }
+func (testPublisher) PublishPoison(context.Context, job.Message) error               { return nil }
+
+func newTestPipelineService(t *testing.T, st *storage.Store, next job.Handler) (*onboardingsync.Service, *pipeline.Orchestrator, *job.Dispatcher) {
+	t.Helper()
+	pub := testPublisher{}
+	log := zap.NewNop()
+	defs := pipeline.NewRegistry()
+	onboardingsync.RegisterPipelines(defs)
+	runner := pipeline.New(st.Pipelines(), job.NewStoreEnqueuer(st.Jobs(), pub), defs, pipeline.WithLogger(log))
+	svc, err := onboardingsync.New(onboardingsync.Config{Pipelines: runner, Store: st, Logger: log})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handlers := job.NewRegistry()
+	if next != nil {
+		handlers.MustRegister(JobType, onboardingsync.ManagedStageHandler(st, runner, next, log))
+	}
+	return svc, runner, job.NewDispatcher(st.Jobs(), handlers, pub, runner, job.RetryPolicy{MaxAttempts: 1}, job.WithLogger(log))
+}
+
+func claimRecentFixture(t *testing.T, st *storage.Store, runner *pipeline.Orchestrator, uid, providerName string) *storage.OnboardingSyncSession {
+	t.Helper()
+	ctx := t.Context()
+	binding, err := st.GetWatchBinding(ctx, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if binding == nil {
+		if err := st.SaveCredential(ctx, &storage.ProviderCredential{UserID: uid, Provider: providerName, UpdatedAt: time.Now().UTC()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	anchor := time.Date(2026, 11, 16, 0, 0, 0, 0, time.UTC)
+	sess, _, err := st.ClaimOnboardingPipeline(ctx, uid, providerName, func(key string, rev int64) (*job.PipelineRun, *job.Job, error) {
+		id := uuid.NewString()
+		input, err := json.Marshal(storage.OnboardingPipelineInput{
+			SessionID: id, Provider: providerName, BindingRevision: rev, AnchorDay: anchor.Format(time.DateOnly), AnchorAtUTC: anchor,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		return runner.PrepareManagedWithID(id, storage.OnboardingInitialPipeline, uid, uid, key, string(input))
+	})
+	if err != nil || sess == nil {
+		t.Fatalf("claim initial pipeline: %+v %v", sess, err)
+	}
+	return sess
+}
+
 func seedSession(t *testing.T, st *storage.Store, uid string) *storage.OnboardingSyncSession {
 	t.Helper()
-	anchor := time.Date(2026, 11, 16, 0, 0, 0, 0, time.UTC)
-	spec := storage.OnboardingSyncClaimSpec{
-		UserID: uid, Provider: "coros",
-		AnchorDay: "2026-11-16", AnchorAtUTC: anchor,
-		StageNames: []string{storage.OnboardingSyncStageRecentRaw},
-		WorkItems: map[string][]storage.OnboardingSyncWorkItemSpec{
-			storage.OnboardingSyncStageRecentRaw: {
-				{Kind: "activities", RangeFrom: "2026-08-18", RangeTo: "2026-11-16"},
-				{Kind: "health", RangeFrom: "2026-10-19", RangeTo: "2026-11-16"},
-				{Kind: "dashboard", RangeFrom: "2026-11-16", RangeTo: "2026-11-16"},
-			},
-		},
-		IdempotencyKey: func(stage, sessionID string, rev int64) string {
-			return fmt.Sprintf("t1008:%s:%s:rev%d", sessionID, stage, rev)
-		},
+	_, runner, _ := newTestPipelineService(t, st, nil)
+	sess := claimRecentFixture(t, st, runner, uid, "coros")
+	items := []storage.OnboardingSyncWorkItemSpec{
+		{Kind: "activities", RangeFrom: "2026-08-18", RangeTo: "2026-11-16"},
+		{Kind: "health", RangeFrom: "2026-10-19", RangeTo: "2026-11-16"},
+		{Kind: "dashboard", RangeFrom: "2026-11-16", RangeTo: "2026-11-16"},
 	}
-	res, err := st.ClaimOrCreateOnboardingSyncSession(context.Background(), spec)
+	if err := st.PrepareOnboardingPipelineStage(t.Context(), sess.InitialRunID, storage.OnboardingSyncStageRecentRaw, items, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	return sess
+}
+
+func dispatchInitialJob(t *testing.T, st *storage.Store, dispatcher *job.Dispatcher, sess *storage.OnboardingSyncSession) *job.Job {
+	t.Helper()
+	ctx := t.Context()
+	run, err := st.PipelineRunByID(ctx, sess.InitialRunID)
+	if err != nil || run == nil || len(run.Steps) != 1 || run.Steps[0].JobID == "" {
+		t.Fatalf("initial pipeline = %+v, %v", run, err)
+	}
+	jobID := run.Steps[0].JobID
+	if err := dispatcher.Dispatch(ctx, job.Message{JobID: jobID, UserID: sess.UserID}); err != nil {
+		t.Fatal(err)
+	}
+	record, err := st.JobByID(ctx, jobID)
 	if err != nil {
-		t.Fatalf("claim: %v", err)
+		t.Fatal(err)
 	}
-	return res.Session
+	return record
 }
 
 func stageJob(sess *storage.OnboardingSyncSession) *job.Job {
@@ -338,13 +367,7 @@ func TestOnboardingRecent_MidRunTransientFailureMarksUnfinishedOnly(t *testing.T
 		t.Errorf("dashboard item = %s, want failed (never reached)", states["dashboard"])
 	}
 
-	svc, err := onboardingsync.New(onboardingsync.Config{
-		Store: st, Enqueuer: &fakeEnqueuer{}, Jobs: st, Runs: st,
-		JobType: JobType, AnalysisJobType: "onboarding_recent_analysis", LegacyFullPipeline: "onboarding", Logger: zap.NewNop(),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	svc, _, _ := newTestPipelineService(t, st, nil)
 	viewBeforeRetry, err := svc.View(ctx, uid)
 	if err != nil {
 		t.Fatal(err)
@@ -458,16 +481,7 @@ func TestOnboardingRecent_ViewRecoversPermanentGapFromLegacyFinalization(t *test
 	if err := st.UpdateOnboardingSyncStageCoverage(ctx, cov); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SetOnboardingSyncSessionState(ctx, sess.SessionID, storage.OnboardingSyncStateCompletedWithGaps, nil); err != nil {
-		t.Fatal(err)
-	}
-	svc, err := onboardingsync.New(onboardingsync.Config{
-		Store: st, Enqueuer: &fakeEnqueuer{}, Jobs: st, Runs: st,
-		JobType: JobType, AnalysisJobType: "onboarding_recent_analysis", LegacyFullPipeline: "onboarding", Logger: zap.NewNop(),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	svc, _, _ := newTestPipelineService(t, st, nil)
 	view, err := svc.View(ctx, uid)
 	if err != nil {
 		t.Fatal(err)
@@ -505,7 +519,7 @@ func TestOnboardingRecent_SupersededSessionRefused(t *testing.T) {
 	ctx := context.Background()
 	uid := uuid.NewString()
 	sess := seedSession(t, st, uid)
-	if err := st.SetOnboardingSyncSessionState(ctx, sess.SessionID, storage.OnboardingSyncStateSuperseded, nil); err != nil {
+	if err := st.DeleteCredential(ctx, uid, "coros"); err != nil {
 		t.Fatalf("supersede: %v", err)
 	}
 	fp := newFakeProvider()
@@ -518,242 +532,53 @@ func TestOnboardingRecent_SupersededSessionRefused(t *testing.T) {
 	}
 }
 
-// The end-to-end seam (AC5): real claim → dispatch → execute → sweep →
-// coverage/readiness, on real MySQL, with no history beyond the recent
-// windows — recent readiness never depends on a whole-year pull.
-func TestOnboardingRecent_EndToEndWithSweep(t *testing.T) {
+func TestOnboardingRecent_EndToEndWithPipeline(t *testing.T) {
 	st := openStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	uid := uuid.NewString()
-
-	enq := &fakeEnqueuer{}
-	svc, err := onboardingsync.New(onboardingsync.Config{
-		Store: st, Enqueuer: enq, Jobs: st, Runs: st,
-		JobType:            JobType,
-		AnalysisJobType:    "onboarding_recent_analysis",
-		LegacyFullPipeline: "onboarding",
-		Logger:             zap.NewNop(),
-	})
-	if err != nil {
-		t.Fatalf("service: %v", err)
-	}
-	sess, err := svc.CreateOrClaim(ctx, uid, "coros")
-	if err != nil {
-		t.Fatalf("create: %v", err)
-	}
-	if len(enq.specs) != 1 {
-		t.Fatalf("dispatches = %d, want 1 stage job", len(enq.specs))
-	}
-	// Persist the dispatched job row like the real enqueuer does (same id the
-	// dispatch row recorded), run the executor, then let the dispatcher's
-	// terminal write land.
-	spec, jobID := enq.specs[0], enq.ids[0]
-	now := time.Now().UTC()
-	j := &job.Job{
-		ID: jobID, UserID: uid, Type: JobType,
-		Status: job.StatusRunning, InputJSON: spec.InputJSON, IdempotencyKey: spec.IdempotencyKey,
-		CreatedAt: now, UpdatedAt: now,
-	}
-	if err := st.Jobs().Create(ctx, j); err != nil {
-		t.Fatalf("job create: %v", err)
-	}
 	fp := newFakeProvider()
-	h := handlerWith(t, st, fp)
-	result, err := h(ctx, j, func(string, int) error { return nil })
-	if err != nil {
-		t.Fatalf("executor: %v", err)
-	}
-	j.Status = job.StatusDone
-	j.ResultJSON = result
-	done := time.Now().UTC()
-	j.CompletedAt = &done
-	if err := st.Jobs().Update(ctx, j); err != nil {
-		t.Fatalf("job done: %v", err)
-	}
-
-	svc.Sweep(ctx)
-	finishAnalysisStage(t, st, svc, enq, sess)
-
-	// devops#1010: the analysis completing chains the background backfill
-	// stages, so the SESSION stays non-terminal while recent data and
-	// analysis are both ready — the client never waits for the history. The
-	// raw + analysis dispatches themselves are terminal.
-	got, err := st.GetOnboardingSyncSessionByID(ctx, sess.SessionID)
-	if err != nil || got.Terminal() {
-		t.Fatalf("session state = %s err=%v, want non-terminal (chain continues)", got.State, err)
-	}
-	disp, _ := st.ListOnboardingSyncDispatches(ctx, sess.SessionID)
-	for _, d := range disp {
-		if d.Stage != storage.OnboardingSyncStageRecentRaw && d.Stage != storage.OnboardingSyncStageRecentAnalysis {
-			continue
-		}
-		if d.Status != storage.OnboardingSyncDispatchDone {
-			t.Fatalf("dispatch %s = %s, want done", d.Stage, d.Status)
-		}
+	svc, runner, dispatcher := newTestPipelineService(t, st, handlerWith(t, st, fp))
+	sess := claimRecentFixture(t, st, runner, uid, "coros")
+	record := dispatchInitialJob(t, st, dispatcher, sess)
+	if record.Status != job.StatusDone {
+		t.Fatalf("initial job = %+v", record)
 	}
 	view, err := svc.View(ctx, uid)
-	if err != nil {
-		t.Fatalf("view: %v", err)
-	}
-	if view.Readiness.RecentData != onboardingsync.ReadinessReady {
-		t.Fatalf("recent_data readiness = %s, want ready (no history beyond the windows was ever pulled: %+v)",
-			view.Readiness.RecentData, fp.calls)
-	}
-	if !view.ShellReady {
-		t.Error("shell_ready must hold from the claim onward")
+	if err != nil || view.Readiness.RecentData != onboardingsync.ReadinessReady ||
+		!view.ShellReady || view.InitialRunID != sess.InitialRunID || view.BackfillRunID == "" {
+		t.Fatalf("view after recent sync = %+v, %v", view, err)
 	}
 }
 
-// Regression (devops#1008 D2): after a mid-stage transient failure and an
-// explicit session retry, the stage result and the persisted coverage must be
-// computed over the WHOLE work-item set — the byte-level-reused done channels
-// keep contributing their windows — instead of narrowing scanned/observed to
-// the single re-run channel's window, so GET view's state=completed and
-// readiness.recent_data agree.
 func TestOnboardingRecent_PartialRetryKeepsFullStageCoverage(t *testing.T) {
 	st := openStore(t)
-	ctx := context.Background()
-	uid := uuid.NewString()
-
-	enq := &fakeEnqueuer{}
-	svc, err := onboardingsync.New(onboardingsync.Config{
-		Store: st, Enqueuer: enq, Jobs: st, Runs: st,
-		JobType:            JobType,
-		AnalysisJobType:    "onboarding_recent_analysis",
-		LegacyFullPipeline: "onboarding",
-		Logger:             zap.NewNop(),
-	})
-	if err != nil {
-		t.Fatalf("service: %v", err)
-	}
-	sess, err := svc.CreateOrClaim(ctx, uid, "coros")
-	if err != nil {
-		t.Fatalf("create: %v", err)
-	}
-
-	// First run: activities + health complete, dashboard dies transiently —
-	// the stage job fails retryably.
-	newJob := func(spec job.EnqueueSpec, id string, now time.Time) *job.Job {
-		return &job.Job{
-			ID: id, UserID: uid, Type: JobType,
-			Status: job.StatusRunning, InputJSON: spec.InputJSON, IdempotencyKey: spec.IdempotencyKey,
-			CreatedAt: now, UpdatedAt: now,
-		}
-	}
-	now := time.Now().UTC()
-	j1 := newJob(enq.specs[0], enq.ids[0], now)
-	if err := st.Jobs().Create(ctx, j1); err != nil {
-		t.Fatalf("job create: %v", err)
-	}
+	ctx := t.Context()
 	fp := newFakeProvider()
 	fp.dashErr = errors.New("coros: GET /dashboard/query: connection reset")
-	if _, err := runHandler(t, handlerWith(t, st, fp), j1); err == nil {
-		t.Fatal("transient dashboard failure must surface as a retryable error")
-	} else if _, permanent := job.AsPermanent(err); permanent {
-		t.Fatalf("transient dashboard failure classified permanent: %v", err)
+	svc, runner, dispatcher := newTestPipelineService(t, st, handlerWith(t, st, fp))
+	sess := claimRecentFixture(t, st, runner, uuid.NewString(), "coros")
+	first := dispatchInitialJob(t, st, dispatcher, sess)
+	if first.Status != job.StatusFailed {
+		t.Fatalf("first Job = %+v", first)
 	}
-	j1.Status = job.StatusFailed
-	j1.ErrorMessage = "coros: GET /dashboard/query: connection reset"
-	failAt := time.Now().UTC()
-	j1.CompletedAt = &failAt
-	if err := st.Jobs().Update(ctx, j1); err != nil {
-		t.Fatalf("job failed: %v", err)
+	fp.dashErr = nil
+	if _, err := svc.Retry(ctx, sess.UserID); err != nil {
+		t.Fatal(err)
 	}
-	svc.Sweep(ctx)
-	if got, _ := st.GetOnboardingSyncSessionByID(ctx, sess.SessionID); got.State != storage.OnboardingSyncStateFailed {
-		t.Fatalf("session state after failed stage = %s, want failed", got.State)
+	second := dispatchInitialJob(t, st, dispatcher, sess)
+	if second.ID == first.ID || second.Status != job.StatusDone {
+		t.Fatalf("retry = %+v", second)
 	}
-
-	// The user's POST {"retry":true}: terminally-failed stages re-dispatch.
-	if _, err := svc.Retry(ctx, uid); err != nil {
-		t.Fatalf("retry: %v", err)
+	if fp.calls["activities"] != 1 || fp.calls["health"] != 1 || fp.calls["dashboard"] != 2 {
+		t.Fatalf("completed channels were fetched again: %+v", fp.calls)
 	}
-	if len(enq.specs) != 2 {
-		t.Fatalf("dispatches after retry = %d, want 2", len(enq.specs))
+	cov, err := st.GetOnboardingSyncStageCoverage(ctx, sess.InitialRunID, storage.OnboardingSyncStageRecentRaw)
+	if err != nil || cov == nil || cov.ScannedFrom == nil || *cov.ScannedFrom != "2026-08-19" || cov.ScannedTo == nil || *cov.ScannedTo != sess.AnchorDay {
+		t.Fatalf("coverage after retry = %+v, %v", cov, err)
 	}
-
-	// Retry run: ONLY the dashboard channel re-runs; activities/health reuse
-	// their complete-fetch credentials byte-for-byte.
-	fp2 := newFakeProvider()
-	j2 := newJob(enq.specs[1], enq.ids[1], time.Now().UTC())
-	if err := st.Jobs().Create(ctx, j2); err != nil {
-		t.Fatalf("retry job create: %v", err)
-	}
-	res, err := runHandler(t, handlerWith(t, st, fp2), j2)
-	if err != nil {
-		t.Fatalf("retry run: %v", err)
-	}
-	if fp2.calls["activities"] != 0 || fp2.calls["health"] != 0 || fp2.calls["dashboard"] != 1 {
-		t.Errorf("retry re-ran finished channels: %+v (done credentials must be reused)", fp2.calls)
-	}
-
-	// The retry job's stage result must merge the reused channels' windows —
-	// not just the dashboard day the fresh report carries. The full stage
-	// window is the target window the claim created the items for, derived
-	// from the SESSION's anchor (CreateOrClaim anchors on today's Shanghai
-	// day — hardcoding the date made the test flake across midnight).
-	anchor, err := time.Parse("2006-01-02", sess.AnchorDay)
-	if err != nil {
-		t.Fatalf("anchor day: %v", err)
-	}
-	wantTo := sess.AnchorDay
-	wantFrom := anchor.AddDate(0, 0, -89).Format("2006-01-02")
-	var sr onboardingsync.StageResult
-	if err := json.Unmarshal([]byte(res), &sr); err != nil {
-		t.Fatalf("result parse: %v", err)
-	}
-	if sr.ScannedFrom == nil || *sr.ScannedFrom != wantFrom || sr.ScannedTo == nil || *sr.ScannedTo != wantTo {
-		t.Errorf("result scanned = %v..%v, want the full stage window %s..%s", sr.ScannedFrom, sr.ScannedTo, wantFrom, wantTo)
-	}
-	if sr.ObservedFrom == nil || *sr.ObservedFrom != wantFrom || sr.ObservedTo == nil || *sr.ObservedTo != wantTo {
-		t.Errorf("result observed = %v..%v, want the full stage window (reused channels keep contributing)", sr.ObservedFrom, sr.ObservedTo)
-	}
-	if sr.Status != storage.OnboardingSyncCoverageCompleted {
-		t.Errorf("result status = %s, want completed", sr.Status)
-	}
-
-	// The sweep persists that merged contract; coverage and readiness must
-	// agree with the session's completed state (the client stops polling on
-	// exactly this pair).
-	j2.Status = job.StatusDone
-	j2.ResultJSON = res
-	done := time.Now().UTC()
-	j2.CompletedAt = &done
-	if err := st.Jobs().Update(ctx, j2); err != nil {
-		t.Fatalf("job done: %v", err)
-	}
-	svc.Sweep(ctx)
-	finishAnalysisStage(t, st, svc, enq, sess)
-	cov, err := st.GetOnboardingSyncStageCoverage(ctx, sess.SessionID, storage.OnboardingSyncStageRecentRaw)
-	if err != nil || cov == nil {
-		t.Fatalf("coverage read: %v %v", cov, err)
-	}
-	if cov.ScannedFrom == nil || *cov.ScannedFrom != wantFrom || cov.ScannedTo == nil || *cov.ScannedTo != wantTo ||
-		cov.ObservedFrom == nil || *cov.ObservedFrom != wantFrom || cov.ObservedTo == nil || *cov.ObservedTo != wantTo {
-		t.Errorf("coverage windows = scanned %v..%v observed %v..%v, want full stage window %s..%s",
-			cov.ScannedFrom, cov.ScannedTo, cov.ObservedFrom, cov.ObservedTo, wantFrom, wantTo)
-	}
-	if cov.Status != storage.OnboardingSyncCoverageCompleted {
-		t.Errorf("coverage status = %s, want completed", cov.Status)
-	}
-	if cov.LastError != nil {
-		t.Errorf("coverage last_error = %q, want cleared by the successful retry", *cov.LastError)
-	}
-	if cov.GapsJSON != nil {
-		t.Errorf("coverage gaps_json = %q, want none for a fully covered stage", *cov.GapsJSON)
-	}
-	view, err := svc.View(ctx, uid)
-	if err != nil {
-		t.Fatalf("view: %v", err)
-	}
-	// devops#1010: the session continues into the chained backfill stages;
-	// the agreement this regression pins is recent coverage + readiness.
-	if view.State == storage.OnboardingSyncStateFailed {
-		t.Errorf("session state = %s, want not failed", view.State)
-	}
-	if view.Readiness.RecentData != onboardingsync.ReadinessReady {
-		t.Fatalf("recent_data readiness = %s, want ready (coverage and readiness must agree after a partial retry)",
-			view.Readiness.RecentData)
+	view, err := svc.View(ctx, sess.UserID)
+	if err != nil || view.Readiness.RecentData != onboardingsync.ReadinessReady || view.BackfillRunID == "" {
+		t.Fatalf("view after retry = %+v, %v", view, err)
 	}
 }
 
@@ -821,17 +646,4 @@ func TestStageResultFromItems_GapItemsKeepObservedWindowAndComplementGaps(t *tes
 	if len(res.Gaps) != 1 || res.Gaps[0].From != "2026-05-22" || res.Gaps[0].To != "2026-08-19" {
 		t.Errorf("gaps = %+v, want the single whole-window gap", res.Gaps)
 	}
-}
-
-// fakeEnqueuer captures dispatches without a broker.
-type fakeEnqueuer struct {
-	specs []job.EnqueueSpec
-	ids   []string
-}
-
-func (f *fakeEnqueuer) Enqueue(_ context.Context, spec job.EnqueueSpec) (string, error) {
-	f.specs = append(f.specs, spec)
-	id := "job-" + uuid.NewString()[:8]
-	f.ids = append(f.ids, id)
-	return id, nil
 }

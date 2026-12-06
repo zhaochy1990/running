@@ -91,19 +91,14 @@ func (f *fakeBackfillProvider) SyncBackfillRange(ctx context.Context, user strin
 	return rep, nil
 }
 
-// seedBackfillStage appends the extended stage (activities + health windows)
-// to a claimed session and returns a dispatched-less dispatch (the executor
-// job is synthesized directly).
 func seedBackfillStage(t *testing.T, st *storage.Store, sess *storage.OnboardingSyncSession, actWin, healthWin provider.DayWindow) {
 	t.Helper()
 	items := []storage.OnboardingSyncWorkItemSpec{
 		{Kind: storage.OnboardingSyncItemKindActivities, RangeFrom: actWin.From, RangeTo: actWin.To},
 		{Kind: storage.OnboardingSyncItemKindHealth, RangeFrom: healthWin.From, RangeTo: healthWin.To},
 	}
-	created, err := st.AddOnboardingSyncStage(context.Background(), sess.SessionID,
-		storage.OnboardingSyncStageExtendedRaw, "t1010:"+sess.SessionID+":extended", items)
-	if err != nil || !created {
-		t.Fatalf("add extended stage: created=%v err=%v", created, err)
+	if err := st.PrepareOnboardingPipelineStage(t.Context(), sess.SessionID, storage.OnboardingSyncStageExtendedRaw, items, "", ""); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -240,8 +235,7 @@ func TestOnboardingRecentBackfillExecutor_FailureDoesNotRetractRecent(t *testing
 	items := []storage.OnboardingSyncWorkItemSpec{
 		{Kind: storage.OnboardingSyncItemKindActivities, RangeFrom: "2000-01-01", RangeTo: "2026-05-19"},
 	}
-	if _, err := st.AddOnboardingSyncStage(ctx, sess.SessionID, storage.OnboardingSyncStageHistoricalRaw,
-		"t1010:"+sess.SessionID+":historical", items); err != nil {
+	if err := st.PrepareOnboardingPipelineStage(ctx, sess.SessionID, storage.OnboardingSyncStageHistoricalRaw, items, "", ""); err != nil {
 		t.Fatalf("add historical: %v", err)
 	}
 
@@ -276,13 +270,12 @@ func TestOnboardingRecentAuxiliaryExecutor_Completes(t *testing.T) {
 	sess := seedSession(t, st, uid)
 	markAllItemsTerminal(t, st, sess.SessionID, storage.OnboardingSyncStageRecentRaw)
 
-	items := []storage.OnboardingSyncWorkItemSpec{
-		{Kind: storage.OnboardingSyncItemKindRaceDetection, RangeFrom: "2000-01-01", RangeTo: "2026-11-16"},
-		{Kind: storage.OnboardingSyncItemKindRouteShapes, RangeFrom: "2000-01-01", RangeTo: "2026-11-16"},
-	}
-	if _, err := st.AddOnboardingSyncStage(ctx, sess.SessionID, storage.OnboardingSyncStageAuxiliary,
-		"t1010:"+sess.SessionID+":aux", items); err != nil {
-		t.Fatalf("add auxiliary: %v", err)
+	raceStage, shapeStage := storage.OnboardingSyncItemKindRaceDetection, storage.OnboardingSyncItemKindRouteShapes
+	for _, stage := range []string{raceStage, shapeStage} {
+		items := []storage.OnboardingSyncWorkItemSpec{{Kind: stage, RangeFrom: "2000-01-01", RangeTo: "2026-11-16"}}
+		if err := st.PrepareOnboardingPipelineStage(ctx, sess.SessionID, stage, items, "", ""); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// Seed two race candidates (unconfirmed HM-distance outdoor runs) so the
 	// chunk bound leaves work behind: chunk 1 evaluates one, chunk 2 drains.
@@ -317,8 +310,7 @@ func TestOnboardingRecentAuxiliaryExecutor_Completes(t *testing.T) {
 		Aux: &AuxiliaryConfig{Race: raceHandler, Shapes: shapesHandler, RaceChunk: 1},
 	}
 
-	// Chunk 1: the race candidate is evaluated (checkpointed), shapes settle.
-	out, err := runExecutor(t, cfg, backfillJob(sess, storage.OnboardingSyncStageAuxiliary))
+	out, err := runExecutor(t, cfg, backfillJob(sess, raceStage))
 	if err != nil {
 		t.Fatalf("auxiliary chunk 1: %v", err)
 	}
@@ -330,13 +322,16 @@ func TestOnboardingRecentAuxiliaryExecutor_Completes(t *testing.T) {
 	if len(raceSaw) != 1 || len(raceSaw[0]) != 1 {
 		t.Fatalf("race handler saw %v, want exactly one candidate in chunk 1", raceSaw)
 	}
-	auxItems := listItems(t, st, sess.SessionID, storage.OnboardingSyncStageAuxiliary)
+	if _, err := runExecutor(t, cfg, backfillJob(sess, shapeStage)); err != nil {
+		t.Fatal(err)
+	}
+	auxItems := listItems(t, st, sess.SessionID, shapeStage)
 	if itemOf(auxItems, storage.OnboardingSyncItemKindRouteShapes).Status != storage.OnboardingSyncItemDone {
 		t.Fatalf("route shapes item = %s, want done after one pass", itemOf(auxItems, storage.OnboardingSyncItemKindRouteShapes).Status)
 	}
 
 	// Chunk 2: the evaluated candidate no longer blocks; the stage completes.
-	out2, err := runExecutor(t, cfg, backfillJob(sess, storage.OnboardingSyncStageAuxiliary))
+	out2, err := runExecutor(t, cfg, backfillJob(sess, raceStage))
 	if err != nil {
 		t.Fatalf("auxiliary chunk 2: %v", err)
 	}

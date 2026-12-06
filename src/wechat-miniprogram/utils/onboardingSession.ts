@@ -11,8 +11,6 @@ export const SESSION_POLL_MS = 5000;
 
 export function sessionStateLabel(state: string): string {
   switch (state) {
-    case 'waiting_legacy':
-      return '接管已有同步任务';
     case 'dispatching':
       return '正在启动同步';
     case 'running':
@@ -174,7 +172,7 @@ export function sessionStepTexts(
     if (errorMode === 'create') {
       return {
         title: '同步任务创建失败',
-        subtitle: '后台没有正在运行的同步任务，不会重复导入数据',
+        subtitle: '暂时无法确认同步是否启动，可以安全重试',
         progressText: '',
         retryLabel: '重试创建',
       };
@@ -188,9 +186,9 @@ export function sessionStepTexts(
   }
   if (phase === 'adopting') {
     return {
-      title: '正在接管已有同步任务',
-      subtitle: '正在接管已有的首次同步任务，进度不会丢失',
-      progressText: '正在接管已有同步任务…',
+      title: '正在确认首次同步任务',
+      subtitle: '正在确认首次同步任务的状态',
+      progressText: '正在确认首次同步任务…',
       retryLabel: '',
     };
   }

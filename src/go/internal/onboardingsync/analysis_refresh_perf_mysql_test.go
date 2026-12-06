@@ -1,10 +1,8 @@
 package onboardingsync
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"testing"
 	"time"
 
@@ -19,9 +17,6 @@ import (
 func TestOnboardingAnalysisRefreshCadenceMySQL(t *testing.T) {
 	managed := newOnboardingPipelineHarness(t)
 	ctx := t.Context()
-	legacy := newHarness(t)
-	old := completeThroughAnalysis(t, legacy, uuid.NewString(), storage.OnboardingAnalysisStatusReady)
-	legacy.svc.store = cadenceLegacyStore{Store: legacy.store, sessionID: old.SessionID}
 	current := managed.claim(t)
 	initial := managed.run(t, current.InitialRunID)
 	managed.dispatch(t, initial.Steps[0].JobID, current.UserID)
@@ -30,43 +25,20 @@ func TestOnboardingAnalysisRefreshCadenceMySQL(t *testing.T) {
 
 	base := time.Now().UTC().Truncate(analysisRefreshWindow)
 	activityTime := timefmt.ShanghaiToday().AddDate(0, 0, -2).Add(12 * time.Hour).UTC()
-	legacyDispatch := hasAnalysisDispatch(t, legacy.store, old.SessionID)
-	legacyInitialID := *legacyDispatch.JobID
-	latestLegacyID := legacyInitialID
-	var legacyAttempts, managedAttempts int
-
+	var managedAttempts int
 	cadence := 30 * time.Second
 	revisions := 10
 	for i := range revisions {
 		at := base.Add(time.Duration(i) * cadence)
-		for _, pair := range []struct {
-			store *storage.Store
-			sess  *storage.OnboardingSyncSession
-		}{{legacy.store, old}, {managed.store, current}} {
-			if err := pair.store.UpsertActivity(ctx, &storage.Activity{
-				UserID: pair.sess.UserID, LabelID: fmt.Sprintf("backfill-revision-%02d", i),
-				SportType: 1, Date: activityTime, SyncedAt: at, Provider: pair.sess.Provider,
-			}, nil, nil, nil); err != nil {
-				t.Fatal(err)
-			}
-		}
-		legacy.svc.sweepAnalysisRefresh(ctx)
-		dispatch := hasAnalysisDispatch(t, legacy.store, old.SessionID)
-		if dispatch == nil || dispatch.JobID == nil || *dispatch.JobID == latestLegacyID {
-			t.Fatalf("legacy sweep did not reserve a new Job at evidence revision %d: %+v", i, dispatch)
-		}
-		latestLegacyID = *dispatch.JobID
-		legacyAttempts++
-		if err := publishOnboardingAnalysisFixture(ctx, legacy.store, old); err != nil {
+		if err := managed.store.UpsertActivity(ctx, &storage.Activity{
+			UserID: current.UserID, LabelID: fmt.Sprintf("backfill-revision-%02d", i),
+			SportType: 1, Date: activityTime, SyncedAt: at, Provider: current.Provider,
+		}, nil, nil, nil); err != nil {
 			t.Fatal(err)
 		}
-		completeStage(t, legacy, old.SessionID, storage.OnboardingSyncStageRecentAnalysis)
 		if claimManagedCadenceRefresh(t, managed, current, backfill.RunID, at, false) {
 			managedAttempts++
 		}
-	}
-	if h := hasAnalysisDispatch(t, legacy.store, old.SessionID); h == nil || h.JobID == nil || *h.JobID == legacyInitialID {
-		t.Fatalf("legacy refresh never replaced its initial analysis: %+v", h)
 	}
 	row, err := managed.store.GetOnboardingRecentAnalysis(ctx, current.SessionID)
 	if err != nil || row == nil || !row.Stale {
@@ -78,16 +50,8 @@ func TestOnboardingAnalysisRefreshCadenceMySQL(t *testing.T) {
 	}
 	managedAttempts++
 	row, err = managed.store.GetOnboardingRecentAnalysis(ctx, current.SessionID)
-	io := &harness{store: managed.store}
-	if err != nil || row == nil || row.Stale || row.InputFingerprint != currentFingerprint(t, io, current) {
-		t.Fatalf("final analysis did not publish latest fingerprint: %+v, %v", row, err)
-	}
-
-	_, storedLegacy, err := legacy.store.ListAllJobs(ctx, job.PipelineListOptions{
-		UserID: old.UserID, PipelineName: catalog.JobTypeOnboardingRecentAnalysis,
-	})
-	if err != nil || storedLegacy != int64(legacyAttempts+1) {
-		t.Fatalf("legacy durable jobs = %d, %v, want %d including initial", storedLegacy, err, legacyAttempts+1)
+	if err != nil || row == nil || row.Stale || row.InputFingerprint != currentFingerprint(t, managed.store, current) {
+		t.Fatalf("final analysis did not publish latest inputs: %+v, %v", row, err)
 	}
 	managedJobs, err := managed.store.PipelineJobs(ctx, backfill.RunID, 30)
 	if err != nil {
@@ -102,12 +66,12 @@ func TestOnboardingAnalysisRefreshCadenceMySQL(t *testing.T) {
 	if storedManaged != managedAttempts+1 {
 		t.Fatalf("managed durable analysis jobs = %d, want %d including initial", storedManaged, managedAttempts+1)
 	}
-	if legacyAttempts != 10 || managedAttempts != 2 {
-		t.Fatalf("refresh attempts after initial publication = legacy %d, managed %d, want 10 and 2", legacyAttempts, managedAttempts)
+	if managedAttempts != 2 {
+		t.Fatalf("refresh attempts after initial publication = %d, want 2", managedAttempts)
 	}
 
-	t.Logf("%d identical in-window evidence changes every %s, final flush after %s: durable recent-analysis refresh Jobs legacy=%d managed=%d (initial Jobs excluded, wall time simulated)",
-		revisions, cadence, finalAt.Sub(base), legacyAttempts, managedAttempts)
+	t.Logf("%d in-window evidence changes every %s, final flush after %s: %d durable refresh jobs",
+		revisions, cadence, finalAt.Sub(base), managedAttempts)
 }
 
 func claimManagedCadenceRefresh(t *testing.T, h *onboardingPipelineHarness, sess *storage.OnboardingSyncSession, runID string, at time.Time, milestone bool) bool {
@@ -117,7 +81,7 @@ func claimManagedCadenceRefresh(t *testing.T, h *onboardingPipelineHarness, sess
 	if err != nil || published == nil {
 		t.Fatalf("published analysis = %+v, %v", published, err)
 	}
-	if published.InputFingerprint == currentFingerprint(t, &harness{store: h.store}, sess) {
+	if published.InputFingerprint == currentFingerprint(t, h.store, sess) {
 		return false
 	}
 	input, err := json.Marshal(stageInput{SessionID: sess.SessionID, Stage: storage.OnboardingSyncStageRecentAnalysis})
@@ -142,15 +106,18 @@ func claimManagedCadenceRefresh(t *testing.T, h *onboardingPipelineHarness, sess
 	return true
 }
 
-type cadenceLegacyStore struct {
-	Store
-	sessionID string
-}
-
-func (s cadenceLegacyStore) ListOnboardingSyncSessionsInStates(ctx context.Context, states []string, _ int) ([]*storage.OnboardingSyncSession, error) {
-	sess, err := s.GetOnboardingSyncSessionByID(ctx, s.sessionID)
-	if err != nil || sess == nil || !slices.Contains(states, sess.State) {
-		return nil, err
+func currentFingerprint(t *testing.T, store *storage.Store, sess *storage.OnboardingSyncSession) string {
+	t.Helper()
+	today := timefmt.ShanghaiToday()
+	to := today.Format(time.DateOnly)
+	from := today.AddDate(0, 0, -AnalysisDigestLookbackDays).Format(time.DateOnly)
+	policy, err := store.CalibrationPolicy(t.Context())
+	if err != nil {
+		t.Fatal(err)
 	}
-	return []*storage.OnboardingSyncSession{sess}, nil
+	digest, err := store.OnboardingAnalysisDigest(t.Context(), sess.UserID, from, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return storage.AnalysisFingerprint(sess.AnchorDay, to, sess.BindingRevision, policy, digest)
 }

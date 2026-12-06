@@ -35,7 +35,7 @@ func TestManualStartsRejectReservedIdempotencyKeys(t *testing.T) {
 			name: "jobs",
 			path: "/jobs",
 			body: `{"type":"watch_sync"}`,
-			keys: []string{"pipeline:run:0:0:1", "onbsync:session", "onbhist:session", "ＰＩＰＥＬＩＮＥ：run"},
+			keys: []string{"pipeline:run:0:0:1", "ＰＩＰＥＬＩＮＥ：run"},
 		},
 		{
 			name:     "internal jobs",

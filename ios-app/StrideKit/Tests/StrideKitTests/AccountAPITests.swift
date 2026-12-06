@@ -63,28 +63,11 @@ import Testing
         #expect(await transport.count(path: "/api/users/me/onboarding/complete") == 1)
     }
 
-    @Test func triggerSyncCarriesIdempotencyKeyAndDecodesDeduplicated() async throws {
-        let transport = MockTransport()
-        await transport.plan("/api/u1/sync", "POST", responses: [
-            (200, jsonData(#"{"run_id":"run-9","pipeline_name":"onboarding","deduplicated":true}"#)),
-        ])
-        let (client, _) = makeTestClient(transport: transport)
-
-        let result = try await client.triggerSync(user: "u1", idempotencyKey: "app-onboarding-u1-1")
-        #expect(result.runId == "run-9")
-        #expect(result.deduplicated == true)
-
-        let call = try #require(await transport.calls(to: "/api/u1/sync").first)
-        #expect(call.headers["Idempotency-Key"] == "app-onboarding-u1-1")
-        let body = try #require(JSONSerialization.jsonObject(with: call.body ?? Data()) as? [String: String])
-        #expect(body["mode"] == "full")
-    }
-
     @Test func pipelineRunDecodesStepsAndTerminalStates() async throws {
         let transport = MockTransport()
         await transport.plan("/api/pipelines/run-1", responses: [(
             200,
-            jsonData(#"{"run_id":"run-1","pipeline_name":"onboarding","status":"running","current_step":2,"steps":[{"name":"sync","status":"done"},{"name":"race_detection","status":"running"},{"name":"calibration","status":"pending"}],"error_message":null}"#)
+            jsonData(#"{"run_id":"run-1","pipeline_name":"data_sync","status":"running","current_step":2,"steps":[{"name":"sync","status":"done"},{"name":"race_detection","status":"running"},{"name":"calibration","status":"pending"}],"error_message":null}"#)
         )])
         let (client, _) = makeTestClient(transport: transport)
 
@@ -92,20 +75,6 @@ import Testing
         #expect(!run.isDone && !run.isFailed)
         #expect(run.currentStep == 2)
         #expect(run.steps.map(\.name) == ["sync", "race_detection", "calibration"])
-    }
-
-    @Test func userPipelinesListsRuns() async throws {
-        let transport = MockTransport()
-        await transport.plan("/api/users/u1/pipelines", responses: [(
-            200,
-            jsonData(#"{"pipelines":[{"run_id":"run-2","pipeline_name":"onboarding","status":"failed","current_step":0,"steps":[]},{"run_id":"run-1","pipeline_name":"onboarding","status":"running","current_step":1,"steps":[]}]}"#)
-        )])
-        let (client, _) = makeTestClient(transport: transport)
-
-        let runs = try await client.userPipelines("u1")
-        #expect(runs.count == 2)
-        #expect(runs[0].isFailed)
-        #expect(runs[1].status == "running")
     }
 
     @Test func declarationIsPublicFetch() async throws {

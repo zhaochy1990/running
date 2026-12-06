@@ -95,7 +95,8 @@ public struct OnboardingSyncSessionView: Decodable, Sendable, Equatable {
     public let provider: String
     public let bindingRevision: Int64
     public let anchorDay: String
-    public let legacyRunId: String?
+    public let initialRunId: String?
+    public let backfillRunId: String?
     public let retryCount: Int
     public let historicalAnalysisReason: String?
     public let historicalAnalysisPoll: Bool?
@@ -110,7 +111,8 @@ public struct OnboardingSyncSessionView: Decodable, Sendable, Equatable {
         case provider
         case bindingRevision = "binding_revision"
         case anchorDay = "anchor_day"
-        case legacyRunId = "legacy_run_id"
+        case initialRunId = "initial_run_id"
+        case backfillRunId = "backfill_run_id"
         case retryCount = "retry_count"
         case historicalAnalysisReason = "historical_analysis_reason"
         case historicalAnalysisPoll = "historical_analysis_poll"
@@ -199,7 +201,6 @@ public enum OnboardingSessionDisplay {
 
     public static func stateLabel(_ state: String) -> String {
         switch state {
-        case "waiting_legacy": "接管已有同步任务"
         case "dispatching": "正在启动同步"
         case "running": "同步进行中"
         case "failed": "同步失败"

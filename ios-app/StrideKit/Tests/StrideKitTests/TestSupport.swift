@@ -67,16 +67,3 @@ func makeTestDefaults(_ name: String) -> UserDefaults {
 }
 
 func jsonData(_ string: String) -> Data { Data(string.utf8) }
-
-/// 内存版 onboarding 指针库。
-actor InMemoryOnboardingRunStore: OnboardingRunStore {
-    private var pointers: [String: String] = [:]
-    private var keys: [String: String] = [:]
-
-    func runPointer(userID: String) async -> String? { pointers[userID] }
-    func saveRunPointer(userID: String, runID: String) async { pointers[userID] = runID }
-    func clearRunPointer(userID: String) async { pointers[userID] = nil }
-    func startKey(userID: String) async -> String? { keys[userID] }
-    func saveStartKey(userID: String, _ key: String) async { keys[userID] = key }
-    func clearStartKey(userID: String) async { keys[userID] = nil }
-}

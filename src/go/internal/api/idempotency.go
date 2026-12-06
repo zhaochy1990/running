@@ -18,9 +18,7 @@ func reservedPipelineIdempotencyKey(key string) bool {
 
 func reservedJobIdempotencyKey(key string) bool {
 	key = idempotencyKeyForPrefixComparison(key)
-	return strings.HasPrefix(key, "pipeline:") ||
-		strings.HasPrefix(key, storage.OnboardingSyncJobKeyPrefix) ||
-		strings.HasPrefix(key, "onbhist:")
+	return strings.HasPrefix(key, "pipeline:")
 }
 
 func idempotencyKeyForPrefixComparison(key string) string {

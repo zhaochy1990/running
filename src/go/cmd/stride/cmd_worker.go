@@ -57,10 +57,6 @@ const heartbeatInterval = 30 * time.Second
 // leaves at most ~35 minutes of pending_payment parking).
 const wxpaySweepInterval = 5 * time.Minute
 
-// onboardingSweepInterval is how often the worker runs the first-sync session
-// reconcile (devops#1006): re-enqueue crash-stranded stage dispatches after
-// their 2-minute grace window and record terminal stage jobs, so the worst-case
-// recovery latency is ~2.5 minutes.
 const onboardingSweepInterval = 30 * time.Second
 
 func newWorkerCmd() *cobra.Command {
@@ -226,30 +222,11 @@ func runWorker() error {
 		}
 		return registry.Build(name, store, watchRequestDelay)
 	}
-	// First-sync session reconcile (devops#1006, epic devops#1004 T02 + the
-	// devops#1010 T06 stage chain): the onboarding-sync sweep closes the
-	// session lifecycle's crash windows — pending dispatch rows older than
-	// the grace window are re-enqueued (idempotency-key deduped), terminal
-	// stage jobs are recorded onto their sessions, chunked backfill stages
-	// are continued, the next stage of the chain is appended when its
-	// predecessor completes, and waiting_legacy sessions resume after their
-	// old full run finishes. Always on: no sessions → a no-op pass, and
-	// turning the creation switch off must never strand in-flight sessions.
-	onboardingSyncSvc, err := onboardingsync.New(onboardingsync.Config{
-		Pipelines: orch,
-		Store:     store, Enqueuer: enq, Jobs: store, Runs: store,
-		JobType:             catalog.JobTypeOnboardingRecentSync,
-		AnalysisJobType:     catalog.JobTypeOnboardingRecentAnalysis,
-		HistoricalAuto:      cfg.Runtime.OnboardingHistoricalAuto && cfg.Runtime.HistoricalRecompute.Enabled && cfg.Runtime.HistoricalMetrics.Enabled,
-		HistoricalPublisher: pub,
-		HistoricalReplayAge: cfg.Retry.MaxBackoff + onboardingSweepInterval,
-		LegacyFullPipeline:  catalog.PipelineOnboarding,
-		Logger:              log,
-	})
+	onboardingSyncSvc, err := onboardingsync.New(onboardingsync.Config{Pipelines: orch, Store: store, Logger: log})
 	if err != nil {
 		return err
 	}
-	registerHandlers(reg, resolve, store, racedetection.New(raceClassifier), cfg.RaceDetection.MaxConcurrency, waClient, tsBlobStore, log, cfg.Runtime.WriteIsolation, onboardingSyncSvc, orch, cfg.Runtime.OnboardingHistoricalAuto, competitioncalendar.Config{
+	registerHandlers(reg, resolve, store, racedetection.New(raceClassifier), cfg.RaceDetection.MaxConcurrency, waClient, tsBlobStore, log, cfg.Runtime.WriteIsolation, onboardingSyncSvc, orch, cfg.Runtime.HistoricalRecompute.Enabled && cfg.Runtime.HistoricalMetrics.Enabled, competitioncalendar.Config{
 		Client:                waClient,
 		Store:                 store,
 		CompetitionGroupID:    cfg.WorldAthletics.CompetitionGroupID,
@@ -342,11 +319,8 @@ func runWorker() error {
 		}
 	}()
 
-	// The onboarding-sync service itself is wired before registerHandlers
-	// (the watch_sync gap check and the stage executors all consume it); this
-	// is only its sweep ticker.
 	go func() {
-		onboardingSyncSvc.Sweep(ctx) // boot pass: a crashed predecessor's backlog first
+		onboardingSyncSvc.Sweep(ctx)
 		t := time.NewTicker(onboardingSweepInterval)
 		defer t.Stop()
 		for {
@@ -506,17 +480,6 @@ func registerHandlers(reg *job.Registry, resolve watchsync.Resolver, store *stor
 		syncHandler = watchsync.New(resolve, store, watchJobs)
 	}
 	reg.MustRegister(watchsync.JobType, syncHandler)
-	// onboarding_recent_sync (devops#1008 T04 + devops#1007 T03 + devops#1010
-	// T06, epic devops#1004): the first-sync session's stage executor — the
-	// recent stage (provider.RecentSyncer) and the chunked background
-	// backfill + auxiliary stages (provider.BackfillSyncer). Always
-	// registered — jobs are only dispatched for sessions created under the
-	// api.features.onboarding-sync-session rollout switch, and a provider
-	// without the range contracts fails the job PERMANENTLY instead of
-	// poisoning the retry queue. Unlike watch_sync, the write-isolation
-	// session is unconditional here: the onboarding path is new (no legacy
-	// fixed-key writers to drain behind it), so every activity publish is
-	// fenced from day one.
 	recentResolve := func(ctx context.Context, user string) (onboardingrecent.Provider, error) {
 		p, err := resolve(ctx, user)
 		if err != nil {
@@ -546,12 +509,6 @@ func registerHandlers(reg *job.Registry, resolve watchsync.Resolver, store *stor
 	reg.MustRegister(compute.CalibrationJobType, calibrationHandler)
 	reg.MustRegister(compute.ComputeJobType, computeHandler)
 	reg.MustRegister(compute.AbilityJobType, abilityHandler)
-	// onboarding_recent_analysis (devops#1009, epic devops#1004 T05): the
-	// first-sync session's recent-analysis executor. It reuses the raw recent
-	// executor for its cross-midnight top-up and the canonical
-	// calibration/compute/ability handlers for the analysis itself — no second
-	// algorithm, no second tables. Always registered, like the raw executor:
-	// jobs only exist for sessions created under the rollout switch.
 	reg.MustRegister(onboardinganalysis.JobType, onboardingsync.ManagedStageHandler(store, orch, onboardinganalysis.New(onboardinganalysis.Config{
 		Store:       store,
 		RawStage:    recentHandler,

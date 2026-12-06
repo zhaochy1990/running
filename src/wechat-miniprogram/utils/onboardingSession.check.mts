@@ -25,7 +25,6 @@ function eq(actual: unknown, expected: unknown, what: string): void {
 }
 
 // —— 状态文案：与 Web sessionModel.ts 一一对应（两端契约）——
-eq(sessionStateLabel('waiting_legacy'), '接管已有同步任务', 'waiting_legacy label');
 eq(sessionStateLabel('dispatching'), '正在启动同步', 'dispatching label');
 eq(sessionStateLabel('running'), '同步进行中', 'running label');
 eq(sessionStateLabel('failed'), '同步失败', 'failed label');
@@ -38,7 +37,7 @@ eq(sessionStateLabel('weird_future_state'), 'weird_future_state', 'unknown state
 for (const s of ['completed', 'completed_with_gaps', 'failed', 'superseded']) {
   eq(isSessionTerminal(s), true, `${s} is terminal`);
 }
-for (const s of ['waiting_legacy', 'dispatching', 'running']) {
+for (const s of ['dispatching', 'running']) {
   eq(isSessionTerminal(s), false, `${s} is not terminal`);
 }
 
@@ -169,7 +168,7 @@ eq(
 );
 eq(
   sessionStepTexts('adopting', 'create', false).title,
-  '正在接管已有同步任务',
+  '正在确认首次同步任务',
   'adopting title',
 );
 // preparing（用户拍板 11-17）：onboarding 内等近 90 天数据，历史明确说后台补。
@@ -220,7 +219,7 @@ eq(
 );
 const createFailed = sessionStepTexts('creating', 'create', true);
 eq(createFailed.title, '同步任务创建失败', 'create-failed title');
-eq(createFailed.subtitle, '后台没有正在运行的同步任务，不会重复导入数据', 'create-failed must not claim background sync');
+eq(createFailed.subtitle, '暂时无法确认同步是否启动，可以安全重试', 'create-failed must not claim background sync');
 eq(createFailed.retryLabel, '重试创建', 'create-failed retry label');
 eq(createFailed.progressText, '', 'create-failed hides progress card');
 const syncFailed = sessionStepTexts('adopting', 'sync', true);

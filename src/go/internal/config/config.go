@@ -102,8 +102,6 @@ type Runtime struct {
 	// calibration bundle. DEFAULT OFF; a stray job on a flag-off worker fails
 	// permanently (historical_metrics_disabled) instead of executing.
 	HistoricalMetrics HistoricalMetrics `mapstructure:"historical-metrics-recompute"`
-	// OnboardingHistoricalAuto gates automatic dispatch separately from manual execution.
-	OnboardingHistoricalAuto bool `mapstructure:"onboarding-historical-auto"`
 }
 
 // HistoricalMetrics configures the explicit historical-metrics recompute
@@ -359,27 +357,7 @@ type API struct {
 // are per-user allow-lists (membership = flag true). Mirrors the Python
 // stride_server config; kept in sync manually during coexistence (ADR 0013).
 type APIFeatures struct {
-	OnboardingManagedPipelineUsers []string `mapstructure:"onboarding-managed-pipeline-users"`
-	OnboardingManagedPipelines     bool     `mapstructure:"onboarding-managed-pipelines"`
-	SyncDataAtOnboarding           bool     `mapstructure:"sync-data-at-onboarding"`
-	// OnboardingSyncSession is the NEW first-sync session rollout switch
-	// (devops#1006, epic devops#1004): it gates the POST/GET
-	// /api/users/me/onboarding/sync entry points TOGETHER with the
-	// sync-data-at-onboarding master switch (both must be on; turning the
-	// master off keeps the original disable semantics). DEFAULT OFF. Rollout
-	// preconditions: the write-isolation fleet gate (devops#1005) enabled
-	// with old fixed-key writers drained, and workers carrying the
-	// onboarding_recent_sync executor deployed. The COROS executor shipped
-	// with T04 (devops#1008) and the Garmin executor with T03 (devops#1007);
-	// T06 (devops#1010) added the chunked background backfill stages
-	// (extended_raw / historical_raw / auxiliary) behind the SAME switch —
-	// sessions created under it get the full stage chain, sessions created
-	// before it are advanced by the always-on sweep, and turning the switch
-	// back off stops new sessions while existing ones finish or safely hang.
-	// Both bound providers are range-capable, so opening the switch is an
-	// operator cohort decision (a provider without the range contracts
-	// still fails its stage job permanently as provider_not_capable).
-	OnboardingSyncSession     bool     `mapstructure:"onboarding-sync-session"`
+	SyncDataAtOnboarding      bool     `mapstructure:"sync-data-at-onboarding"`
 	CoachAgentWeeklyPlanUsers []string `mapstructure:"coach-agent-weekly-plan-users"`
 	CoachChatUsers            []string `mapstructure:"coach-chat-users"`
 	CoachChatDebugUsers       []string `mapstructure:"coach-chat-debug-users"`
