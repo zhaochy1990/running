@@ -74,3 +74,8 @@ reapplies window expiry, recency weights, the current threshold-speed HR filter,
 and the daily RHR window before publishing through the existing snapshot and
 zone transaction. The same-day empty-sync gate still runs first. Explicit full
 and historical recalibration continue to use the frozen full estimator.
+
+
+## Update (devops#1194) — staged first sync
+
+The authenticated first-sync endpoint can create `onboarding_initial_sync` for a watch binding revision. Its optional follow-on Run is `onboarding_backfill`. The initial Run reaches done when the recent raw import reaches a durable terminal result. Coverage and analysis readiness have independent outcomes. The explicit full and incremental endpoints retain their routes, pipeline names and effects. Profile-only finalization remains available and the legacy optional full-run verification stays compatible.

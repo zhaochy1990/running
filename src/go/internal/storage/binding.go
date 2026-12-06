@@ -261,6 +261,7 @@ func maintainWatchBinding(tx *gorm.DB, uid, provider string, accountID *string, 
 	if b.Provider != nil {
 		oldProvider = *b.Provider
 	}
+	previousRevision := b.Revision
 	switch {
 	case b.Provider == nil: // tombstone → rebind
 		b.Provider, b.ProviderAccountID, b.Revision, b.UpdatedAt = &provider, accountID, b.Revision+1, now
@@ -272,11 +273,17 @@ func maintainWatchBinding(tx *gorm.DB, uid, provider string, accountID *string, 
 		}
 		b.UpdatedAt = now
 	}
-	return tx.Model(&WatchBindingState{}).Where("user_id = ?", uid).
+	if err := tx.Model(&WatchBindingState{}).Where("user_id = ?", uid).
 		Updates(map[string]any{
 			"provider": b.Provider, "provider_account_id": b.ProviderAccountID,
 			"revision": b.Revision, "updated_at": b.UpdatedAt,
-		}).Error
+		}).Error; err != nil {
+		return err
+	}
+	if previousRevision != b.Revision {
+		return supersedeActiveOnboardingPipelines(tx, uid, now)
+	}
+	return nil
 }
 
 // tombstoneWatchBinding bumps the revision and clears the identity inside the
@@ -290,6 +297,9 @@ func tombstoneWatchBinding(tx *gorm.DB, uid string, now time.Time) error {
 		})
 	if res.Error != nil {
 		return fmt.Errorf("storage: tombstone watch binding: %w", res.Error)
+	}
+	if res.RowsAffected != 0 {
+		return supersedeActiveOnboardingPipelines(tx, uid, now)
 	}
 	return nil
 }

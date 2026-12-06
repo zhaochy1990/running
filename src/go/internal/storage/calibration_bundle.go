@@ -246,7 +246,7 @@ func (s *Store) PublishRunningCalibration(ctx context.Context, snapshot *Running
 		return 0, err
 	}
 	var id uint64
-	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = s.onboardingTransaction(ctx, func(tx *gorm.DB) error {
 		scoped := *s
 		scoped.db = tx
 		var err error

@@ -213,11 +213,9 @@ func runWorker() error {
 			return err
 		}
 	}
-	// Pipeline definitions land together with their step handlers (out of scope
-	// for the infra phase), so the worker starts with an empty registry. The
-	// worker only advances/finalizes runs (from stored steps) and never calls
-	// StartPipeline, so an empty registry is sufficient here.
-	orch := pipeline.New(store.Pipelines(), enq, pipeline.NewRegistry(), pipeline.WithLogger(log))
+	pipelineRegistry := catalog.PipelineRegistry()
+	onboardingsync.RegisterPipelines(pipelineRegistry)
+	orch := pipeline.New(store.Pipelines(), enq, pipelineRegistry, pipeline.WithLogger(log))
 	reg := job.NewRegistry()
 	// Resolve each user's watch provider (COROS/Garmin) via the registry: MySQL
 	// credential binding first, file-based config.json fallback (ADR 0010/0011).
@@ -238,7 +236,8 @@ func runWorker() error {
 	// old full run finishes. Always on: no sessions → a no-op pass, and
 	// turning the creation switch off must never strand in-flight sessions.
 	onboardingSyncSvc, err := onboardingsync.New(onboardingsync.Config{
-		Store: store, Enqueuer: enq, Jobs: store, Runs: store,
+		Pipelines: orch,
+		Store:     store, Enqueuer: enq, Jobs: store, Runs: store,
 		JobType:             catalog.JobTypeOnboardingRecentSync,
 		AnalysisJobType:     catalog.JobTypeOnboardingRecentAnalysis,
 		HistoricalAuto:      cfg.Runtime.OnboardingHistoricalAuto && cfg.Runtime.HistoricalRecompute.Enabled && cfg.Runtime.HistoricalMetrics.Enabled,
@@ -250,7 +249,7 @@ func runWorker() error {
 	if err != nil {
 		return err
 	}
-	registerHandlers(reg, resolve, store, racedetection.New(raceClassifier), cfg.RaceDetection.MaxConcurrency, waClient, tsBlobStore, log, cfg.Runtime.WriteIsolation, onboardingSyncSvc, competitioncalendar.Config{
+	registerHandlers(reg, resolve, store, racedetection.New(raceClassifier), cfg.RaceDetection.MaxConcurrency, waClient, tsBlobStore, log, cfg.Runtime.WriteIsolation, onboardingSyncSvc, orch, cfg.Runtime.OnboardingHistoricalAuto, competitioncalendar.Config{
 		Client:                waClient,
 		Store:                 store,
 		CompetitionGroupID:    cfg.WorldAthletics.CompetitionGroupID,
@@ -356,6 +355,25 @@ func runWorker() error {
 				return
 			case <-t.C:
 				onboardingSyncSvc.Sweep(ctx)
+			}
+		}
+	}()
+
+	go func() {
+		reconcile := func() {
+			if err := orch.ReconcileManaged(ctx); err != nil {
+				log.Warn("managed pipeline reconciliation failed", zap.Error(err))
+			}
+		}
+		reconcile()
+		t := time.NewTicker(2 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				reconcile()
 			}
 		}
 	}()
@@ -468,7 +486,7 @@ func newTSBlobStore(cfg config.TSBlob) (tsstore.Store, error) {
 // mirrors the 中国田协 catalogue (caConfig); `homecity_recompute` refreshes
 // every user's resident-city snapshot; `ts_blob_gc` collects orphaned
 // timeseries blobs (devops#785, operator-enqueued).
-func registerHandlers(reg *job.Registry, resolve watchsync.Resolver, store *storage.Store, raceDetector *racedetection.Detector, raceConcurrency int, waClient *worldathletics.Client, tsBlobStore tsstore.Store, log *zap.Logger, isolation config.WriteIsolation, onboardingSyncSvc *onboardingsync.Service, ccConfig competitioncalendar.Config, caConfig chinaathcalendar.Config, wxClient *wxpay.Client, enq job.Enqueuer, histRecompute config.HistoricalRecompute, histMetrics config.HistoricalMetrics) {
+func registerHandlers(reg *job.Registry, resolve watchsync.Resolver, store *storage.Store, raceDetector *racedetection.Detector, raceConcurrency int, waClient *worldathletics.Client, tsBlobStore tsstore.Store, log *zap.Logger, isolation config.WriteIsolation, onboardingSyncSvc *onboardingsync.Service, orch *pipeline.Orchestrator, historicalAuto bool, ccConfig competitioncalendar.Config, caConfig chinaathcalendar.Config, wxClient *wxpay.Client, enq job.Enqueuer, histRecompute config.HistoricalRecompute, histMetrics config.HistoricalMetrics) {
 	reg.MustRegister("hello", func(_ context.Context, j *job.Job, hb job.Heartbeat) (string, error) {
 		_ = hb("greeting", 50)
 		return fmt.Sprintf(`{"echo":%q}`, j.InputJSON), nil
@@ -519,7 +537,7 @@ func registerHandlers(reg *job.Registry, resolve watchsync.Resolver, store *stor
 			Shapes: routethumbnails.NewShapes(store),
 		},
 	})
-	reg.MustRegister(onboardingrecent.JobType, recentHandler)
+	reg.MustRegister(onboardingrecent.JobType, onboardingsync.ManagedStageHandler(store, orch, recentHandler, log))
 	reg.MustRegister(racehandler.JobType, racehandler.New(store, raceDetector, raceConcurrency))
 	reg.MustRegister(racehandler.BackfillJobType, racehandler.NewBackfill(store, raceDetector, raceConcurrency))
 	calibrationHandler := compute.NewCalibration(store)
@@ -534,13 +552,13 @@ func registerHandlers(reg *job.Registry, resolve watchsync.Resolver, store *stor
 	// calibration/compute/ability handlers for the analysis itself — no second
 	// algorithm, no second tables. Always registered, like the raw executor:
 	// jobs only exist for sessions created under the rollout switch.
-	reg.MustRegister(onboardinganalysis.JobType, onboardinganalysis.New(onboardinganalysis.Config{
+	reg.MustRegister(onboardinganalysis.JobType, onboardingsync.ManagedStageHandler(store, orch, onboardinganalysis.New(onboardinganalysis.Config{
 		Store:       store,
 		RawStage:    recentHandler,
 		Calibration: calibrationHandler,
 		Compute:     computeHandler,
 		Ability:     abilityHandler,
-	}))
+	}), log))
 	// #999 single-user evolved-v4 closed loop (publish/revoke/recompute):
 	// registered so an authorized internal enqueue can dispatch it; nothing in
 	// any pipeline or cron ever triggers it automatically.
@@ -551,10 +569,19 @@ func registerHandlers(reg *job.Registry, resolve watchsync.Resolver, store *stor
 	// (runtime.historical-recompute.enabled, DEFAULT OFF) keeps it inert — a
 	// stray job on a flag-off worker fails permanently instead of running an
 	// unauthorized production backfill. Dispatched via the internal jobs API or the onboarding sweep.
-	reg.MustRegister(historicalcalibration.JobType, historicalcalibration.New(historicalcalibration.Config{
+	runHistorical := historicalAuto && histRecompute.Enabled && histMetrics.Enabled
+	validator := onboardingsync.HistoricalInputsValidator{
+		Calibration: func(ctx context.Context, run *storage.HistoricalRecomputeRun) (string, error) {
+			return historicalcalibration.CheckPinnedInputs(ctx, store, run)
+		},
+		Metrics: func(ctx context.Context, run *storage.HistoricalMetricsRun) (string, error) {
+			return historicalmetrics.CheckPinnedInputs(ctx, store, run)
+		},
+	}
+	reg.MustRegister(historicalcalibration.JobType, onboardingsync.ManagedHistoricalHandler(store, historicalcalibration.New(historicalcalibration.Config{
 		Store:   store,
 		Enabled: histRecompute.Enabled,
-	}))
+	}), runHistorical, validator))
 	// historical_metrics_recompute (devops#1012, epic devops#1004 T08): the
 	// explicit historical-metrics recompute executor (staged load/zones/PMC/
 	// PB/L1 rebuild + one-transaction publication + as-of-day ability
@@ -564,11 +591,11 @@ func registerHandlers(reg *job.Registry, resolve watchsync.Resolver, store *stor
 	// inert — a stray job on a flag-off worker fails permanently instead of
 	// running an unauthorized production rebuild. Dispatched via the internal
 	// jobs API or the onboarding sweep.
-	reg.MustRegister(historicalmetrics.JobType, historicalmetrics.New(historicalmetrics.Config{
+	reg.MustRegister(historicalmetrics.JobType, onboardingsync.ManagedHistoricalHandler(store, historicalmetrics.New(historicalmetrics.Config{
 		Store:   store,
 		Enq:     enq,
 		Enabled: histMetrics.Enabled,
-	}))
+	}), runHistorical, validator))
 	// The sync pipelines' shape step (devops#829): fills route_thumb_json only —
 	// it deliberately takes no COS client, nothing renders or uploads anymore.
 	reg.MustRegister(routethumbnails.ShapesJobType, routethumbnails.NewShapes(store))

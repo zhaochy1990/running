@@ -6,6 +6,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
+	"github.com/zhaochy1990/stride/internal/job"
 	"github.com/zhaochy1990/stride/internal/tsstore"
 )
 
@@ -239,6 +241,14 @@ func (s *Store) publishActivity(ctx context.Context, sess *PublishSession, a *Ac
 		if err := validatePublishFence(tx, uid, sess); err != nil {
 			return err
 		}
+		if claim, ok := ctx.Value(managedOnboardingWriteKey{}).(managedOnboardingWrite); ok {
+			if claim.job.UserID != uid || claim.revision != sess.BindingRevision {
+				return ErrOnboardingSyncStaleBinding
+			}
+			if err := validateManagedOnboardingAttempt(tx, claim.job); err != nil {
+				return err
+			}
+		}
 		return writeActivityInTx(tx, a, laps, len(ts), zones, blobWritten, preserveEmpty)
 	})
 	if intentKey != "" {
@@ -392,7 +402,9 @@ func (s *Store) UpsertDailyHealth(ctx context.Context, h *DailyHealth) error {
 		return err
 	}
 	h.UserID = uid
-	return s.db.WithContext(ctx).Clauses(clause.OnConflict{UpdateAll: true}).Create(h).Error
+	return s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		return db.Clauses(clause.OnConflict{UpdateAll: true}).Create(h).Error
+	})
 }
 
 // UpsertDashboard upserts the per-user dashboard row.
@@ -402,7 +414,9 @@ func (s *Store) UpsertDashboard(ctx context.Context, d *Dashboard) error {
 		return err
 	}
 	d.UserID = uid
-	return s.db.WithContext(ctx).Clauses(clause.OnConflict{UpdateAll: true}).Create(d).Error
+	return s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		return db.Clauses(clause.OnConflict{UpdateAll: true}).Create(d).Error
+	})
 }
 
 // UpsertDashboardPreservingNil updates only metrics present in the response.
@@ -428,7 +442,7 @@ func (s *Store) UpsertDashboardPreservingNil(ctx context.Context, d *Dashboard) 
 			updates[key] = value
 		}
 	}
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return s.onboardingTransaction(ctx, func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(d).Error; err != nil {
 			return err
 		}
@@ -443,7 +457,9 @@ func (s *Store) UpsertDailyHRV(ctx context.Context, h *DailyHRV) error {
 		return err
 	}
 	h.UserID = uid
-	return s.db.WithContext(ctx).Clauses(clause.OnConflict{UpdateAll: true}).Create(h).Error
+	return s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		return db.Clauses(clause.OnConflict{UpdateAll: true}).Create(h).Error
+	})
 }
 
 // UpsertRacePrediction upserts a race_predictions row.
@@ -453,7 +469,9 @@ func (s *Store) UpsertRacePrediction(ctx context.Context, p *RacePrediction) err
 		return err
 	}
 	p.UserID = uid
-	return s.db.WithContext(ctx).Clauses(clause.OnConflict{UpdateAll: true}).Create(p).Error
+	return s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		return db.Clauses(clause.OnConflict{UpdateAll: true}).Create(p).Error
+	})
 }
 
 // MetaKeyLastSyncTime is the sync_meta key holding the RFC3339 UTC timestamp of
@@ -480,7 +498,9 @@ func (s *Store) SetMeta(ctx context.Context, userID, key, value string) error {
 	}
 	v := value
 	row := &SyncMeta{UserID: uid, Key: key, Value: &v}
-	return s.db.WithContext(ctx).Clauses(clause.OnConflict{UpdateAll: true}).Create(row).Error
+	return s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		return db.Clauses(clause.OnConflict{UpdateAll: true}).Create(row).Error
+	})
 }
 
 // validateFenceUnlocked is the lock-free fence probe for hint-class writes:
@@ -568,6 +588,9 @@ func (s *Store) saveCredential(ctx context.Context, c *ProviderCredential, verif
 		return err
 	}
 	c.UserID = uid
+	if claim, ok := ctx.Value(managedOnboardingWriteKey{}).(managedOnboardingWrite); ok && !verifiedLogin {
+		return s.refreshManagedOnboardingCredential(ctx, claim, c)
+	}
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if verifiedLogin {
 			fence, err := lockAccountWrites(tx, uid)
@@ -595,6 +618,48 @@ func (s *Store) saveCredential(ctx context.Context, c *ProviderCredential, verif
 			return markWatchReady(tx, uid, now)
 		}
 		return nil
+	})
+}
+
+func (s *Store) refreshManagedOnboardingCredential(ctx context.Context, claim managedOnboardingWrite, c *ProviderCredential) error {
+	staleBinding := job.NewPermanentError("binding_revision_changed", ErrOnboardingSyncStaleBinding)
+	if claim.job.UserID != c.UserID {
+		return staleBinding
+	}
+	return withDeadlockRetry(func() error {
+		return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			var stored ProviderCredential
+			err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				Where("user_id = ? AND provider = ?", c.UserID, c.Provider).First(&stored).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return staleBinding
+			}
+			if err != nil {
+				return err
+			}
+			var binding WatchBindingState
+			err = tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("user_id = ?", c.UserID).First(&binding).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return staleBinding
+			}
+			if err != nil {
+				return err
+			}
+			if binding.Provider == nil || *binding.Provider != c.Provider || binding.Revision != claim.revision {
+				return staleBinding
+			}
+			if c.ProviderUserID != nil &&
+				((stored.ProviderUserID != nil && *stored.ProviderUserID != *c.ProviderUserID) ||
+					(binding.ProviderAccountID != nil && *binding.ProviderAccountID != *c.ProviderUserID)) {
+				return staleBinding
+			}
+			if err := validateManagedOnboardingAttempt(tx, claim.job); err != nil {
+				return err
+			}
+			return tx.Model(&stored).UpdateColumns(map[string]any{
+				"secret": c.Secret, "region": c.Region, "updated_at": c.UpdatedAt,
+			}).Error
+		})
 	})
 }
 

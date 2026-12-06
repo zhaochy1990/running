@@ -87,7 +87,7 @@ func TestHistoricalCalibrationReplayWorkerProcess(t *testing.T) {
 	}
 	defer store.Close()
 	store.SetTSBlobStore(replayBlobStore(t))
-	for _, migrate := range []func(context.Context) error{store.AutoMigrate, store.AutoMigrateWatch, store.AutoMigrateHistoricalRecompute} {
+	for _, migrate := range []func(context.Context) error{store.AutoMigrate, store.AutoMigrateWatch, store.AutoMigrateHistoricalRecompute, store.AutoMigrateHistoricalMetrics} {
 		if err := migrate(ctx); err != nil {
 			t.Fatal(err)
 		}

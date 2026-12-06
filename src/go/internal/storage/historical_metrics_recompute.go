@@ -232,6 +232,9 @@ func (s *Store) ClaimOrCreateHistoricalMetricsRun(ctx context.Context, spec Hist
 	res := &HistoricalMetricsClaimResult{}
 	claim := func(tx *gorm.DB) error {
 		*res = HistoricalMetricsClaimResult{}
+		if err := guardHistoricalReservation(ctx, tx, spec.UserID, spec.BindingRevision, &HistoricalRecomputeRun{}); err != nil {
+			return err
+		}
 		var active []HistoricalMetricsRun
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("user_id = ? AND state IN ?", spec.UserID,
@@ -243,6 +246,9 @@ func (s *Store) ClaimOrCreateHistoricalMetricsRun(ctx context.Context, spec Hist
 			spec.BindingRevision, spec.PolicyVersion, spec.PolicyRevision, spec.InputFingerprint,
 			spec.CalibrationRunID, spec.CalibrationBundleFingerprint)
 		for i := range active {
+			if managedHistoricalClaimConflicts(ctx, active[i].BindingRevision, active[i].LastJobID) {
+				return ErrManagedHistoricalRunBusy
+			}
 			if historicalMetricsIdentity(active[i]) == newIdentity {
 				res.Run, res.Created = &active[i], false
 				return nil // merge: same pinned revision → same logical run
@@ -283,7 +289,7 @@ func (s *Store) ClaimOrCreateHistoricalMetricsRun(ctx context.Context, spec Hist
 		return nil
 	}
 	txErr := withDeadlockRetry(func() error {
-		return s.db.WithContext(ctx).Transaction(claim)
+		return s.onboardingTransaction(ctx, claim)
 	})
 	if txErr != nil {
 		return nil, txErr
@@ -329,10 +335,12 @@ func (s *Store) StageHistoricalMetrics(ctx context.Context, rows []*HistoricalMe
 	for _, r := range rows {
 		r.CreatedAt, r.UpdatedAt = now, now
 	}
-	return s.db.WithContext(ctx).Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "run_id"}, {Name: "kind"}, {Name: "item_key"}},
-		DoUpdates: clause.AssignmentColumns([]string{"payload", "updated_at"}),
-	}).CreateInBatches(rows, 200).Error
+	return s.onboardingWrite(ctx, func(tx *gorm.DB) error {
+		return tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "run_id"}, {Name: "kind"}, {Name: "item_key"}},
+			DoUpdates: clause.AssignmentColumns([]string{"payload", "updated_at"}),
+		}).CreateInBatches(rows, 200).Error
+	})
 }
 
 // AdvanceHistoricalMetricsCheckpoint records chunk progress: the phase only
@@ -346,7 +354,7 @@ func (s *Store) AdvanceHistoricalMetricsCheckpoint(ctx context.Context, runID, p
 		HistoricalMetricsPhaseL1:       4,
 		HistoricalMetricsPhasePublish:  5,
 	}
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return s.onboardingTransaction(ctx, func(tx *gorm.DB) error {
 		var rows []HistoricalMetricsRun
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("run_id = ?", runID).Limit(1).Find(&rows).Error; err != nil {
@@ -552,7 +560,7 @@ func (s *Store) PublishHistoricalMetricsRun(ctx context.Context, runID string) (
 		PersonalBest: int64(len(pbs)), ActivityL1: int64(len(l1)),
 	}
 	now := time.Now().UTC()
-	txErr := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	txErr := s.onboardingTransaction(ctx, func(tx *gorm.DB) error {
 		var runs []HistoricalMetricsRun
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("run_id = ?", runID).Limit(1).Find(&runs).Error; err != nil {
@@ -668,30 +676,32 @@ func (s *Store) FinalizeHistoricalMetricsRun(ctx context.Context, runID, state, 
 	if state != HistoricalMetricsStateCompleted && state != HistoricalMetricsStateCompletedWithGaps {
 		return fmt.Errorf("storage: invalid historical metrics finalize state %q", state)
 	}
-	res := s.db.WithContext(ctx).Model(&HistoricalMetricsRun{}).
-		Where("run_id = ? AND state IN ?", runID,
-			[]string{HistoricalMetricsStatePending, HistoricalMetricsStateRunning}).
-		Updates(map[string]any{
-			"state":              state,
-			"output_fingerprint": outputFingerprint,
-			"activities_total":   totals.ActivitiesTotal,
-			"activities_staged":  int(counts.ActivityLoad),
-			"activities_skipped": int(counts.ActivitySkip),
-			"days_total":         totals.DaysTotal,
-			"days_staged":        int(counts.DailyLoad),
-			"personal_bests":     int(counts.PersonalBest),
-			"l1_written":         int(counts.ActivityL1),
-			"l1_skipped":         totals.L1Skipped,
-			"l1_unavailable":     totals.L1Unavailable,
-			"updated_at":         time.Now().UTC(),
-		})
-	if res.Error != nil {
-		return res.Error
-	}
-	if res.RowsAffected == 0 {
-		return fmt.Errorf("storage: historical metrics run %s not finalizable (not active)", runID)
-	}
-	return nil
+	return s.onboardingWrite(ctx, func(tx *gorm.DB) error {
+		res := tx.Model(&HistoricalMetricsRun{}).
+			Where("run_id = ? AND state IN ?", runID,
+				[]string{HistoricalMetricsStatePending, HistoricalMetricsStateRunning}).
+			Updates(map[string]any{
+				"state":              state,
+				"output_fingerprint": outputFingerprint,
+				"activities_total":   totals.ActivitiesTotal,
+				"activities_staged":  int(counts.ActivityLoad),
+				"activities_skipped": int(counts.ActivitySkip),
+				"days_total":         totals.DaysTotal,
+				"days_staged":        int(counts.DailyLoad),
+				"personal_bests":     int(counts.PersonalBest),
+				"l1_written":         int(counts.ActivityL1),
+				"l1_skipped":         totals.L1Skipped,
+				"l1_unavailable":     totals.L1Unavailable,
+				"updated_at":         time.Now().UTC(),
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return fmt.Errorf("storage: historical metrics run %s not finalizable (not active)", runID)
+		}
+		return nil
+	})
 }
 
 // HistoricalMetricsTotals carries the executor-computed totals (window sizes
@@ -706,18 +716,22 @@ type HistoricalMetricsTotals struct {
 // SupersedeHistoricalMetricsRun marks an active run superseded with a reason.
 // Idempotent; only active states transition.
 func (s *Store) SupersedeHistoricalMetricsRun(ctx context.Context, runID, reason string) error {
-	return s.db.WithContext(ctx).Model(&HistoricalMetricsRun{}).
-		Where("run_id = ? AND state IN ?", runID,
-			[]string{HistoricalMetricsStatePending, HistoricalMetricsStateRunning}).
-		Updates(map[string]any{"state": HistoricalMetricsStateSuperseded,
-			"supersede_reason": reason, "updated_at": time.Now().UTC()}).Error
+	return s.onboardingWrite(ctx, func(tx *gorm.DB) error {
+		return tx.Model(&HistoricalMetricsRun{}).
+			Where("run_id = ? AND state IN ?", runID,
+				[]string{HistoricalMetricsStatePending, HistoricalMetricsStateRunning}).
+			Updates(map[string]any{"state": HistoricalMetricsStateSuperseded,
+				"supersede_reason": reason, "updated_at": time.Now().UTC()}).Error
+	})
 }
 
 // FailHistoricalMetricsRun records a terminal failure.
 func (s *Store) FailHistoricalMetricsRun(ctx context.Context, runID, msg string) error {
-	return s.db.WithContext(ctx).Model(&HistoricalMetricsRun{}).
-		Where("run_id = ? AND state IN ?", runID,
-			[]string{HistoricalMetricsStatePending, HistoricalMetricsStateRunning}).
-		Updates(map[string]any{"state": HistoricalMetricsStateFailed,
-			"last_error": msg, "updated_at": time.Now().UTC()}).Error
+	return s.onboardingWrite(ctx, func(tx *gorm.DB) error {
+		return tx.Model(&HistoricalMetricsRun{}).
+			Where("run_id = ? AND state IN ?", runID,
+				[]string{HistoricalMetricsStatePending, HistoricalMetricsStateRunning}).
+			Updates(map[string]any{"state": HistoricalMetricsStateFailed,
+				"last_error": msg, "updated_at": time.Now().UTC()}).Error
+	})
 }

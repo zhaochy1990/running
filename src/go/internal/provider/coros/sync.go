@@ -119,7 +119,7 @@ func (p *Provider) IsLoggedIn(user string) (bool, error) {
 
 // Login authenticates and persists credentials for user.
 func (p *Provider) Login(ctx context.Context, user string, in provider.LoginCredentials) (provider.LoginResult, error) {
-	client := p.newClient(Credentials{}, p.saver(user))
+	client := p.newClient(Credentials{}, p.saver(context.Background(), user))
 	c, err := client.Login(ctx, in.Email, in.Password)
 	if err != nil {
 		return provider.LoginResult{Success: false, Message: err.Error()}, err
@@ -128,8 +128,8 @@ func (p *Provider) Login(ctx context.Context, user string, in provider.LoginCred
 }
 
 // saver returns a CredentialSaver that persists to the credential store for user.
-func (p *Provider) saver(user string) CredentialSaver {
-	return func(c Credentials) error { return p.creds.Save(context.Background(), user, c) }
+func (p *Provider) saver(ctx context.Context, user string) CredentialSaver {
+	return func(c Credentials) error { return p.creds.Save(context.WithoutCancel(ctx), user, c) }
 }
 
 // clientFor loads credentials and builds an authenticated client for user.
@@ -141,7 +141,7 @@ func (p *Provider) clientFor(ctx context.Context, user string) (*Client, error) 
 	if c.AccessToken == "" {
 		return nil, provider.ErrAuthRequired
 	}
-	return p.newClient(c, p.saver(user)), nil
+	return p.newClient(c, p.saver(ctx, user)), nil
 }
 
 // SyncUser runs a sync for user and returns a summary. Mode governs the activity

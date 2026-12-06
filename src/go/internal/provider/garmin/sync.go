@@ -131,8 +131,8 @@ func (p *Provider) Login(ctx context.Context, user string, in provider.LoginCred
 }
 
 // saver returns a CredentialSaver that persists to the credential store for user.
-func (p *Provider) saver(user string) CredentialSaver {
-	return func(c Credentials) error { return p.creds.Save(context.Background(), user, c) }
+func (p *Provider) saver(ctx context.Context, user string) CredentialSaver {
+	return func(c Credentials) error { return p.creds.Save(context.WithoutCancel(ctx), user, c) }
 }
 
 // clientFor loads credentials, builds an authenticated client, and loads the
@@ -145,7 +145,7 @@ func (p *Provider) clientFor(ctx context.Context, user string) (*Client, error) 
 	if !c.LoggedIn() {
 		return nil, provider.ErrAuthRequired
 	}
-	client := p.newClient(c, p.saver(user))
+	client := p.newClient(c, p.saver(ctx, user))
 	if err := client.ensureProfile(ctx); err != nil {
 		return nil, err
 	}

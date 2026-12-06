@@ -199,13 +199,13 @@ _Avoid_: 生成 job、background task、把整个任务笼统叫“生成”、�
 
 （Go 侧新用户建档流程；实现设计见 `docs/adr/0011`（watch_sync）、`0012`（cmd/api）、`0015`（compute port）。）
 
-**Onboarding 流水线（onboarding pipeline）**：
-为一名新用户建档的 Go pipeline：`sync`（全量 watch sync）→ `calibration`（个人基线）→ `compute`（派生指标与历史）。Web 由 `POST /api/{user}/sync` 的 `mode:"full"` 启动，返回的 `run_id` 由 `GET /api/pipelines/{run_id}` 轮询。
-_Avoid_: 把 pipeline `done` 叫作 onboarding 完成、onboarding_compute（已废弃运行时名称）
+**Onboarding 流水线**
 
-**Onboarding 完成（onboarding finalization）**：
-pipeline `done` 只表示可完成；用户点击 **Enter STRIDE** 后才以该成功 `run_id` 调用 `POST /api/users/me/onboarding/complete`。服务端验证归属、pipeline、终态、profile 与手表就绪后写 completion marker；不会启动、重试或关联任务。`GET /api/users/me/sync-status` 是 legacy/read-only associated-run API，不用于 Web 轮询。
-_Avoid_: pipeline success = onboarding complete、sync-status poll
+首次同步 `onboarding_initial_sync` 发布近期活动、健康和看板的覆盖结果，成功时派发关联的 `onboarding_backfill`。历史补齐分块推进较早活动、辅助任务和历史分析。首次 Run 是绑表版本的主记录，覆盖、检查点和分析证据按其 Run ID 归属。手动全量同步沿用 `onboarding`，存量分阶段 session 可由旧 Worker 路径收尾。详见 devops#1194。
+
+**Onboarding 完成**
+
+`POST /api/users/me/onboarding/complete` 根据资料就绪写入用户的完成标记。旧客户端可以提交可选的成功全量 Run 供验证。首次和历史数据各自通过 `GET /api/users/me/onboarding/sync` 的 readiness 读取。
 
 ## 手表数据同步
 

@@ -96,6 +96,10 @@ func (s *Service) syncUser(c *gin.Context) {
 	// Match POST /pipelines idempotency semantics: a repeat key resolves to the
 	// same run, and a unique-key race is recovered by looking it up.
 	idem := c.GetHeader("Idempotency-Key")
+	if reservedPipelineIdempotencyKey(idem) {
+		c.JSON(http.StatusBadRequest, errorResponse{Error: reservedIdempotencyKeyError})
+		return
+	}
 	if idem != "" {
 		if existing, err := s.runsIdem.PipelineRunByIdempotencyKey(c.Request.Context(), userID, idem); err == nil {
 			c.JSON(http.StatusOK, startPipelineResponse{RunID: existing.RunID, PipelineName: existing.Name, Deduplicated: true})

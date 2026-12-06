@@ -29,9 +29,11 @@ func (s *Store) ReplaceAbilitySnapshot(ctx context.Context, userID string, rows 
 	if len(rows) == 0 {
 		return nil
 	}
-	return s.db.WithContext(ctx).
-		Clauses(clause.OnConflict{UpdateAll: true}).
-		CreateInBatches(&rows, 200).Error
+	return s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		return db.
+			Clauses(clause.OnConflict{UpdateAll: true}).
+			CreateInBatches(&rows, 200).Error
+	})
 }
 
 // UpsertActivityAbility inserts or updates one activity's L1 + contribution row
@@ -45,9 +47,11 @@ func (s *Store) UpsertActivityAbility(ctx context.Context, userID string, row *A
 	if row.ComputedAt.IsZero() {
 		row.ComputedAt = time.Now().UTC()
 	}
-	return s.db.WithContext(ctx).
-		Clauses(clause.OnConflict{UpdateAll: true}).
-		Create(row).Error
+	return s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		return db.
+			Clauses(clause.OnConflict{UpdateAll: true}).
+			Create(row).Error
+	})
 }
 
 // UpsertVo2MaxPB inserts or updates a vo2max_pb row on (user_id, race_type,
@@ -64,22 +68,22 @@ func (s *Store) UpsertVo2MaxPB(ctx context.Context, userID string, row *Vo2MaxPB
 	if row.UpdatedAt.IsZero() {
 		row.UpdatedAt = time.Now().UTC()
 	}
-	where := s.db.WithContext(ctx).Where("user_id = ? AND race_type = ? AND label_id = ?", uid, row.RaceType, row.LabelID)
-	var existing Vo2MaxPB
-	err = where.First(&existing).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return s.db.WithContext(ctx).Create(row).Error
-	}
-	if err != nil {
-		return err
-	}
-	// Only overwrite when the new candidate strictly improves vdot (or the
-	// existing row has no vdot yet), matching the Python guard.
-	if existing.Vdot != nil && row.Vdot != nil && *row.Vdot <= *existing.Vdot {
-		return nil
-	}
-	return where.Updates(map[string]any{
-		"distance_m": row.DistanceM, "duration_s": row.DurationS, "vdot": row.Vdot,
-		"pb_date": row.PBDate, "even_paced": row.EvenPaced, "updated_at": row.UpdatedAt,
-	}).Error
+	return s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		where := db.Where("user_id = ? AND race_type = ? AND label_id = ?", uid, row.RaceType, row.LabelID)
+		var existing Vo2MaxPB
+		err := where.First(&existing).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return db.Create(row).Error
+		}
+		if err != nil {
+			return err
+		}
+		if existing.Vdot != nil && row.Vdot != nil && *row.Vdot <= *existing.Vdot {
+			return nil
+		}
+		return where.Updates(map[string]any{
+			"distance_m": row.DistanceM, "duration_s": row.DurationS, "vdot": row.Vdot,
+			"pb_date": row.PBDate, "even_paced": row.EvenPaced, "updated_at": row.UpdatedAt,
+		}).Error
+	})
 }

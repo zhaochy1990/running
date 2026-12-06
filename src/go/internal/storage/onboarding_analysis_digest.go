@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+
+	"github.com/zhaochy1990/stride/internal/utils/timefmt"
 )
 
 // OnboardingAnalysisDigest is the aggregate change marker of one user's
@@ -59,6 +61,14 @@ func onboardingAnalysisDigest(db *gorm.DB, userID, fromDay, toDay string) (Onboa
 		return OnboardingAnalysisDigest{}, err
 	}
 	var d OnboardingAnalysisDigest
+	start, err := time.ParseInLocation(time.DateOnly, fromDay, timefmt.Shanghai)
+	if err != nil {
+		return d, err
+	}
+	end, err := time.ParseInLocation(time.DateOnly, toDay, timefmt.Shanghai)
+	if err != nil {
+		return d, err
+	}
 
 	var act struct {
 		Count   int64
@@ -66,12 +76,17 @@ func onboardingAnalysisDigest(db *gorm.DB, userID, fromDay, toDay string) (Onboa
 		DistSum *float64
 		DurSum  *float64
 	}
-	err = db.Table("activities").
+	activityQuery := db.Table("activities").
 		Select(`COUNT(*) AS count, MAX(synced_at) AS max_sync,
 			COALESCE(SUM(distance_m), 0) AS dist_sum, COALESCE(SUM(duration_s), 0) AS dur_sum`).
-		Where("user_id = ?", uid).
-		Where("DATE(date + INTERVAL 8 HOUR) >= ? AND DATE(date + INTERVAL 8 HOUR) <= ?", fromDay, toDay).
-		Scan(&act).Error
+		Where("user_id = ?", uid)
+	startUTC, endUTC := start.UTC(), end.AddDate(0, 0, 1).UTC()
+	if startUTC.Year() < 1 || endUTC.Year() > 9999 {
+		activityQuery = activityQuery.Where("DATE(date + INTERVAL 8 HOUR) >= ? AND DATE(date + INTERVAL 8 HOUR) <= ?", fromDay, toDay)
+	} else {
+		activityQuery = activityQuery.Where("date >= ? AND date < ?", startUTC, endUTC)
+	}
+	err = activityQuery.Scan(&act).Error
 	if err != nil {
 		return d, fmt.Errorf("storage: analysis digest activities: %w", err)
 	}

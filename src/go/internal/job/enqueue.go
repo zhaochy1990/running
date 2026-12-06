@@ -113,3 +113,17 @@ func (e *StoreEnqueuer) Enqueue(ctx context.Context, spec EnqueueSpec) (string, 
 	}
 	return j.ID, nil
 }
+
+func (e *StoreEnqueuer) PublishManaged(ctx context.Context, jobID string) error {
+	store, ok := e.store.(interface {
+		ClaimManagedPublish(context.Context, string, time.Time) (*Job, bool, error)
+	})
+	if !ok {
+		return errors.New("job store does not support managed publication")
+	}
+	j, acquired, err := store.ClaimManagedPublish(ctx, jobID, e.now())
+	if err != nil || !acquired {
+		return err
+	}
+	return e.pub.PublishWork(ctx, Message{JobID: jobID, UserID: j.UserID})
+}

@@ -70,6 +70,20 @@ type jobStateResponse struct {
 
 // pipelineStepResponse is one step in a run's aggregate state.
 type pipelineStepResponse struct {
+	LegacyJobID  string                `json:"legacy_job_id,omitempty"`
+	ChunkSeq     *int                  `json:"chunk_seq,omitempty"`
+	Outcome      string                `json:"outcome,omitempty"`
+	Reason       string                `json:"reason,omitempty"`
+	ErrorMessage string                `json:"error_message,omitempty"`
+	CheckpointAt *time.Time            `json:"checkpoint_at,omitempty"`
+	TargetFrom   string                `json:"target_from,omitempty"`
+	TargetTo     string                `json:"target_to,omitempty"`
+	ScannedFrom  *string               `json:"scanned_from,omitempty"`
+	ScannedTo    *string               `json:"scanned_to,omitempty"`
+	ObservedFrom *string               `json:"observed_from,omitempty"`
+	ObservedTo   *string               `json:"observed_to,omitempty"`
+	Jobs         []pipelineJobResponse `json:"jobs,omitempty"`
+
 	Name              string `json:"name"`
 	JobType           string `json:"job_type"`
 	Status            string `json:"status"`
@@ -78,7 +92,26 @@ type pipelineStepResponse struct {
 }
 
 // runStateResponse is the GET /pipelines/{run_id} body.
+type pipelineJobResponse struct {
+	Attempt             int        `json:"attempt,omitempty"`
+	JobID               string     `json:"job_id"`
+	Status              job.Status `json:"status"`
+	ChunkSeq            *int       `json:"chunk_seq,omitempty"`
+	CreatedAt           time.Time  `json:"created_at"`
+	CompletedAt         *time.Time `json:"completed_at,omitempty"`
+	ErrorMessage        string     `json:"error_message,omitempty"`
+	RecomputeRunID      string     `json:"recompute_run_id,omitempty"`
+	CalibrationRunID    string     `json:"calibration_run_id,omitempty"`
+	AnalysisAsOfDay     string     `json:"analysis_as_of_day,omitempty"`
+	recomputeCheckpoint bool
+}
+
 type runStateResponse struct {
+	ParentRunID    string `json:"parent_run_id,omitempty"`
+	SuccessorRunID string `json:"successor_run_id,omitempty"`
+	Outcome        string `json:"outcome,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+
 	RunID        string                 `json:"run_id"`
 	UserID       string                 `json:"user_id,omitempty"`
 	CreatedBy    string                 `json:"created_by,omitempty"`
@@ -182,10 +215,14 @@ func toRunStateResponse(r *job.PipelineRun) runStateResponse {
 			Status:            string(s.Status),
 			JobID:             s.JobID,
 			ContinueOnFailure: s.ContinueOnFailure,
+			Outcome:           s.Outcome, Reason: s.Reason, ErrorMessage: s.ErrorMessage, LegacyJobID: s.LegacyJobID,
+		}
+		if r.Managed && s.JobID != "" {
+			steps[i].ChunkSeq = &s.ChunkSeq
 		}
 	}
 	return runStateResponse{
-		RunID:        r.RunID,
+		RunID: r.RunID, ParentRunID: r.ParentRunID, Outcome: r.Outcome, Reason: r.Reason,
 		UserID:       r.UserID,
 		CreatedBy:    r.CreatedBy,
 		PipelineName: r.Name,

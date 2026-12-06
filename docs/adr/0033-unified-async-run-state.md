@@ -114,3 +114,8 @@ Two facts make unification cheap right now:
   (GORM), so there is no hand-written migration. Dropping `plan_jobs` from the
   `coach_agent` database is a one-off operator step — nothing in the TS runtimes
   creates or writes it any more.
+
+
+## Update (devops#1194) — resumable pipeline steps
+
+Managed Go Pipeline Runs opt into transactional step dispatch, same-step continuation, and a linked Run on success. The current step and queued Job commit together. The Worker publishes after commit and uses persisted availability, attempt-sensitive transitions, and reconciliation to recover missing pointers and callbacks. The initial and backfill onboarding Runs continue to use `pipeline_runs` and `jobs` for their lifecycles. Provider checkpoints and coverage remain domain records keyed by the initial Run ID. Legacy linear steps retain their dispatch behavior.

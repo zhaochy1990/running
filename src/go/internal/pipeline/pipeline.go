@@ -23,12 +23,19 @@ type StepDef struct {
 	Name              string
 	JobType           string
 	ContinueOnFailure bool
+	InputJSON         string
+	Continue          func(*job.Job) (string, bool)
+	ContinuationDelay func(*job.Job) time.Duration
+	Rewind            func(*job.Job) (targetStep string, inputJSON string, delay time.Duration)
+	Background        bool
 }
 
 // Def is a named linear pipeline.
 type Def struct {
-	Name  string
-	Steps []StepDef
+	Name     string
+	Steps    []StepDef
+	Managed  bool
+	FollowOn string
 }
 
 // Registry holds pipeline definitions, keyed by name.
@@ -137,6 +144,9 @@ func (o *Orchestrator) startPipeline(ctx context.Context, runID, name, userID, c
 	if !ok {
 		return "", fmt.Errorf("pipeline: unknown definition %q", name)
 	}
+	if def.Managed {
+		return "", fmt.Errorf("pipeline: definition %q requires managed start", name)
+	}
 	now := o.now()
 	steps := make([]job.PipelineStep, len(def.Steps))
 	for i, s := range def.Steps {
@@ -220,7 +230,7 @@ func (o *Orchestrator) OnJobStarted(ctx context.Context, j *job.Job) error {
 	// delivery from rewinding it. Mutate supplies cross-process serialization.
 	changed, err := o.store.Mutate(ctx, j.PipelineRunID, func(run *job.PipelineRun) (bool, error) {
 		i := stepIndexByJobID(run, j.ID)
-		if i < 0 || run.Steps[i].Status != job.StatusQueued {
+		if i < 0 || run.Managed && run.Status.Terminal() || run.Steps[i].Status != job.StatusQueued {
 			return false, nil
 		}
 		run.Steps[i].Status = job.StatusRunning
@@ -247,6 +257,10 @@ const completionClaimTTL = 5 * time.Minute
 func (o *Orchestrator) OnJobCompleted(ctx context.Context, j *job.Job) error {
 	if j.PipelineRunID == "" {
 		return nil
+	}
+
+	if j.Managed {
+		return o.applyManagedResult(ctx, j)
 	}
 
 	var nextSpec *job.EnqueueSpec
@@ -363,6 +377,10 @@ func (o *Orchestrator) OnJobFailed(ctx context.Context, j *job.Job) error {
 	if j.PipelineRunID == "" {
 		return nil
 	}
+	if j.Managed {
+		return o.applyManagedResult(ctx, j)
+	}
+
 	now := o.now()
 	var nextSpec *job.EnqueueSpec
 	changed, err := o.store.Mutate(ctx, j.PipelineRunID, func(run *job.PipelineRun) (bool, error) {

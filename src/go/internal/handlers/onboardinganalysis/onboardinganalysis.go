@@ -193,12 +193,16 @@ func New(cfg Config) job.Handler {
 			// these inputs.
 			return stageResultJSON(rawCov, published.AsOfDay, published.CoverageFrom, published.CoverageTo), nil
 		}
-		if published != nil {
+		if published != nil && !j.Managed {
 			// A changed input revision supersedes the old result: flag it
 			// stale — its true as-of stays readable until this run lands.
 			if err := cfg.Store.MarkOnboardingRecentAnalysisStale(ctx, sess.SessionID, true); err != nil {
 				return "", err
 			}
+		}
+
+		if j.Managed {
+			ctx = storage.WithManagedOnboardingAnalysisInputs(ctx, fromDay, asOfDay, sess.AnchorDay, fingerprint)
 		}
 
 		// Run the canonical analysis steps against the pinned inputs.
@@ -257,8 +261,20 @@ func New(cfg Config) job.Handler {
 			s := string(b)
 			row.DomainsJSON = &s
 		}
-		if err := cfg.Store.UpsertOnboardingRecentAnalysis(ctx, row); err != nil {
-			return "", err
+		var publishErr error
+		if j.Managed {
+			managed, ok := cfg.Store.(interface {
+				PublishManagedRecentAnalysis(context.Context, *job.Job, int64, string, *storage.OnboardingRecentAnalysis) error
+			})
+			if !ok {
+				return "", job.NewPermanentError("bad_wiring", errors.New("managed analysis publication unavailable"))
+			}
+			publishErr = managed.PublishManagedRecentAnalysis(ctx, j, sess.BindingRevision, fromDay, row)
+		} else {
+			publishErr = cfg.Store.UpsertOnboardingRecentAnalysis(ctx, row)
+		}
+		if publishErr != nil {
+			return "", publishErr
 		}
 		_ = hb("analysis", 100)
 
@@ -302,7 +318,7 @@ func topUpRecentRaw(ctx context.Context, cfg Config, j *job.Job, hb job.Heartbea
 	if err != nil {
 		return err
 	}
-	synthetic := &job.Job{ID: j.ID, UserID: sess.UserID, InputJSON: string(input)}
+	synthetic := &job.Job{ID: j.ID, UserID: sess.UserID, InputJSON: string(input), Managed: j.Managed}
 	resJSON, err := cfg.RawStage(ctx, synthetic, func(stage string, pct int) error {
 		return hb("topup:"+stage, pct)
 	})

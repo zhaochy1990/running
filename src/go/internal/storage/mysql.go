@@ -302,6 +302,13 @@ func (s *Store) Close() error {
 type jobStore struct{ db *gorm.DB }
 
 func (s *jobStore) Create(ctx context.Context, j *job.Job) error {
+	if strings.HasPrefix(j.IdempotencyKey, OnboardingSyncJobKeyPrefix) {
+		return s.createLegacyOnboardingJob(ctx, j)
+	}
+	return s.create(ctx, j)
+}
+
+func (s *jobStore) create(ctx context.Context, j *job.Job) error {
 	err := s.db.WithContext(ctx).Create(toJobModel(j)).Error
 	if isDuplicateKey(err) {
 		return job.ErrConflict
@@ -350,6 +357,17 @@ func (s *jobStore) Update(ctx context.Context, j *job.Job) error {
 func (s *jobStore) Claim(ctx context.Context, jobID string, now time.Time) (*job.Job, bool, error) {
 	var claimed *job.Job
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var queued jobModel
+		query := tx.Model(&jobModel{}).Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("jobs.id = ? AND jobs.status = ?", jobID, string(job.StatusQueued)).
+			Where("(jobs.managed = ? OR jobs.available_at IS NULL OR jobs.available_at <= ?)", false, now)
+		err := managedPriority(query, now).Take(&queued).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
 		result := tx.Model(&jobModel{}).Where("id = ? AND status = ?", jobID, string(job.StatusQueued)).
 			Updates(map[string]interface{}{
 				"status":        string(job.StatusRunning),
@@ -357,6 +375,7 @@ func (s *jobStore) Claim(ctx context.Context, jobID string, now time.Time) (*job
 				"error_code":    "",
 				"error_message": "",
 				"updated_at":    now,
+				"heartbeat_at":  gorm.Expr("CASE WHEN managed = ? THEN ? ELSE heartbeat_at END", true, now),
 			})
 		if result.Error != nil {
 			return result.Error
@@ -411,6 +430,15 @@ func (s *jobStore) transition(ctx context.Context, jobID string, tr job.JobTrans
 		"status":     string(tr.To),
 		"updated_at": time.Now().UTC().Truncate(time.Millisecond),
 	}
+	if tr.AvailableAt != nil {
+		updates["available_at"] = *tr.AvailableAt
+	}
+	if tr.ResetPublish {
+		updates["publish_after"] = nil
+	}
+	if tr.FailureRetry {
+		updates["failure_retries"] = gorm.Expr("failure_retries + 1")
+	}
 	if tr.Attempts != nil {
 		updates["attempts"] = *tr.Attempts
 	}
@@ -452,6 +480,9 @@ func (s *jobStore) transition(ctx context.Context, jobID string, tr job.JobTrans
 	query := s.db.WithContext(ctx).Model(&jobModel{}).Where("id = ?", jobID)
 	if tr.From != nil {
 		query = query.Where("status = ?", string(*tr.From))
+	}
+	if tr.ClaimAttempt != nil {
+		query = query.Where("attempts = ?", *tr.ClaimAttempt)
 	}
 	if tr.AttemptsLT != nil {
 		query = query.Where("attempts < ?", *tr.AttemptsLT)
@@ -711,6 +742,12 @@ func (s *pipelineStore) Update(ctx context.Context, r *job.PipelineRun) error {
 // saved before the lock is released. Callers must keep external side effects
 // (broker publication and completion listeners) outside this transaction.
 func (s *pipelineStore) Mutate(ctx context.Context, runID string, fn func(*job.PipelineRun) (bool, error)) (bool, error) {
+	return s.mutate(ctx, runID, func(run *job.PipelineRun, _ *gorm.DB) (bool, error) {
+		return fn(run)
+	})
+}
+
+func (s *pipelineStore) mutate(ctx context.Context, runID string, fn func(*job.PipelineRun, *gorm.DB) (bool, error)) (bool, error) {
 	changed := false
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var m pipelineRunModel
@@ -725,7 +762,7 @@ func (s *pipelineStore) Mutate(ctx context.Context, runID string, fn func(*job.P
 		if err != nil {
 			return err
 		}
-		changed, err = fn(run)
+		changed, err = fn(run, tx)
 		if err != nil || !changed {
 			return err
 		}

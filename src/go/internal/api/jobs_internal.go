@@ -67,6 +67,10 @@ func (s *Service) createInternalJob(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, errorResponse{Error: "invalid job_id"})
 		return
 	}
+	if reservedJobIdempotencyKey(body.IdempotencyKey) {
+		c.JSON(http.StatusBadRequest, errorResponse{Error: reservedIdempotencyKeyError})
+		return
+	}
 
 	ctx := c.Request.Context()
 	if body.IdempotencyKey != "" {

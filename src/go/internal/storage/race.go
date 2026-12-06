@@ -9,6 +9,7 @@ import (
 
 	"github.com/zhaochy1990/stride/internal/normalize"
 	"github.com/zhaochy1990/stride/internal/racedetection"
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -182,8 +183,13 @@ func (s *Store) InsertRace(ctx context.Context, race *Race) (bool, error) {
 	if race.Evidence == "" {
 		race.Evidence = racedetection.RaceEvidenceModelScore
 	}
-	tx := s.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(race)
-	return tx.RowsAffected == 1, tx.Error
+	var changed bool
+	err = s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		tx := db.Clauses(clause.OnConflict{DoNothing: true}).Create(race)
+		changed = tx.RowsAffected == 1
+		return tx.Error
+	})
+	return changed, err
 }
 
 // LinkRaceToCalendarItem attaches a calendar match to an already-confirmed
@@ -196,13 +202,18 @@ func (s *Store) LinkRaceToCalendarItem(ctx context.Context, userID, labelID stri
 	}
 	// evidence <> user_cleared keeps the rematch path from re-chaining a link
 	// the athlete explicitly rejected.
-	tx := s.db.WithContext(ctx).Model(&Race{}).
-		Where("user_id = ? AND label_id = ? AND race_calendar_item_id IS NULL AND evidence <> ?", uid, labelID, racedetection.RaceEvidenceUserCleared).
-		Updates(map[string]any{
-			"race_calendar_item_id": itemID,
-			"evidence":              racedetection.RaceEvidenceCalendarMatch,
-		})
-	return tx.RowsAffected == 1, tx.Error
+	var changed bool
+	err = s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		tx := db.Model(&Race{}).
+			Where("user_id = ? AND label_id = ? AND race_calendar_item_id IS NULL AND evidence <> ?", uid, labelID, racedetection.RaceEvidenceUserCleared).
+			Updates(map[string]any{
+				"race_calendar_item_id": itemID,
+				"evidence":              racedetection.RaceEvidenceCalendarMatch,
+			})
+		changed = tx.RowsAffected == 1
+		return tx.Error
+	})
+	return changed, err
 }
 
 // RacesWithoutCalendarLink returns the activity projections of a user's
@@ -378,10 +389,15 @@ func (s *Store) UpdateRaceCalendarItemStartFromConsensus(ctx context.Context, it
 	if err != nil {
 		return false, err
 	}
-	tx := s.db.WithContext(ctx).Exec(
-		"UPDATE race_calendar_item SET start_point = ?, updated_at = CURRENT_TIMESTAMP(3) WHERE id = ?",
-		string(point), itemID)
-	return tx.RowsAffected == 1, tx.Error
+	var changed bool
+	err = s.onboardingWrite(ctx, func(db *gorm.DB) error {
+		tx := db.Exec(
+			"UPDATE race_calendar_item SET start_point = ?, updated_at = CURRENT_TIMESTAMP(3) WHERE id = ?",
+			string(point), itemID)
+		changed = tx.RowsAffected == 1
+		return tx.Error
+	})
+	return changed, err
 }
 
 // LongRunStart is one HM/FM-band activity start with its identity, used to
@@ -447,9 +463,11 @@ func (s *Store) BackfillActivityStartCoordinates(ctx context.Context, userID str
 		if !ok {
 			continue
 		}
-		if err := s.db.WithContext(ctx).Model(&Activity{}).
-			Where("user_id = ? AND label_id = ?", uid, label).
-			Updates(map[string]any{"start_gps_lat": lat, "start_gps_lon": lon}).Error; err != nil {
+		if err := s.onboardingWrite(ctx, func(db *gorm.DB) error {
+			return db.Model(&Activity{}).
+				Where("user_id = ? AND label_id = ?", uid, label).
+				Updates(map[string]any{"start_gps_lat": lat, "start_gps_lon": lon}).Error
+		}); err != nil {
 			return filled, err
 		}
 		filled++

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 
 	"github.com/zhaochy1990/stride/internal/catalog"
@@ -196,14 +197,42 @@ func (s *Service) enqueueHistoricalAnalysis(ctx context.Context, sess *storage.O
 	if err != nil {
 		return err
 	}
-	_, err = s.enq.Enqueue(ctx, job.EnqueueSpec{
+	spec := job.EnqueueSpec{
 		Type: kind, UserID: sess.UserID, CreatedBy: storage.OnboardingHistoricalActor,
 		IdempotencyKey: key, InputJSON: string(raw),
-	})
+	}
+	if store, ok := s.store.(*storage.Store); ok && s.historicalPublisher != nil {
+		err = s.enqueueOwnedLegacyHistorical(ctx, store, sess.SessionID, spec)
+	} else {
+		_, err = s.enq.Enqueue(ctx, spec)
+	}
 	if errors.Is(err, job.ErrConflict) {
 		return nil
 	}
 	return err
+}
+
+func (s *Service) enqueueOwnedLegacyHistorical(ctx context.Context, store *storage.Store, sessionID string, spec job.EnqueueSpec) error {
+	now := time.Now().UTC()
+	candidate := &job.Job{
+		ID: uuid.NewString(), Type: spec.Type, UserID: spec.UserID, CreatedBy: spec.CreatedBy,
+		IdempotencyKey: spec.IdempotencyKey, InputJSON: spec.InputJSON, Status: job.StatusQueued,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	reserved, err := store.ReserveLegacyOnboardingHistoricalJob(ctx, sessionID, candidate)
+	if err != nil || !reserved {
+		return err
+	}
+	if err := s.historicalPublisher.PublishWork(ctx, job.Message{JobID: candidate.ID, UserID: candidate.UserID}); err != nil {
+		failedAt := time.Now().UTC()
+		candidate.Status, candidate.ErrorCode, candidate.ErrorMessage = job.StatusFailed, "publish_failed", "work publication failed"
+		candidate.CompletedAt, candidate.UpdatedAt = &failedAt, failedAt
+		if updateErr := store.Jobs().Update(ctx, candidate); updateErr != nil {
+			return fmt.Errorf("legacy historical publish failure could not be durably closed: %w", errors.Join(err, updateErr))
+		}
+		return &job.PublishFailedError{JobID: candidate.ID, Err: err}
+	}
+	return nil
 }
 
 func (s *Service) blockHistoricalAnalysis(ctx context.Context, sess *storage.OnboardingSyncSession, reason string, interruptions int64) error {

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -177,10 +178,13 @@ type fakeAuthLookup struct {
 	search    []authsvc.AdminUser
 	searchErr error
 
+	mu                   sync.Mutex
 	gotBearer, gotSearch string
 }
 
 func (f *fakeAuthLookup) AdminGetUser(_ context.Context, adminBearer, userID string) (*authsvc.AdminUser, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.gotBearer = adminBearer
 	if u, ok := f.users[userID]; ok {
 		return u, nil
@@ -189,6 +193,8 @@ func (f *fakeAuthLookup) AdminGetUser(_ context.Context, adminBearer, userID str
 }
 
 func (f *fakeAuthLookup) AdminListUsers(_ context.Context, adminBearer, search string) ([]authsvc.AdminUser, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.gotBearer, f.gotSearch = adminBearer, search
 	if f.searchErr != nil {
 		return nil, f.searchErr
