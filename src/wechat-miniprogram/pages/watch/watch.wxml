@@ -67,6 +67,12 @@
               <view wx:if="{{item.error}}">{{item.error}}</view>
             </view>
           </view>
+          <view wx:if="{{syncCanRetry || syncRetrying}}" class="watch-sync-retry">
+            <view wx:if="{{syncRetryError}}" class="watch-sync-retry__error">{{syncRetryError}}</view>
+            <button class="btn btn--primary" bindtap="onRetrySync" loading="{{syncRetrying}}" disabled="{{syncRetrying || disconnecting}}">
+              {{syncRetrying ? '正在提交重试' : '重试同步失败项'}}
+            </button>
+          </view>
           <view wx:if="{{historicalAnalysisText}}" class="watch-meta-row">
             <text class="watch-meta-row__label">历史分析</text>
             <text class="watch-meta-row__value">{{historicalAnalysisText}}</text>

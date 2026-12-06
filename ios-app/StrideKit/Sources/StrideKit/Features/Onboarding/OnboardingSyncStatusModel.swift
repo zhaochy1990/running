@@ -7,10 +7,6 @@ import Observation
 /// 一个只读 GET 轮询器，被首页所有页面共享：**绝不创建 session**（创建只
 /// 发生一次，在 onboarding 提交步）**且绝不写任何东西**——worker 在服务端，
 /// 退出 App / 切后台 / 换设备回来看到的是同一个 session，本模型只观察。
-///
-/// 停轮三态：终态（链不再自行推进）、404（尚无 session——session 前的老
-/// 用户，banner 永不出现）、403（双开关关闭——原禁用语义）。瞬态错误保留
-/// 上一视图继续轮询（后台失败不清已展示的近期数据或完成标记）。
 @MainActor
 @Observable
 public final class OnboardingSyncStatusModel {
@@ -28,6 +24,11 @@ public final class OnboardingSyncStatusModel {
         guard let view, !dismissed else { return false }
         return view.state != "superseded" && (view.state != "completed" || view.readiness.historicalAnalysis != .notStarted
             || view.stages.contains { $0.gaps?.contains { ($0.healthHistoryDays ?? 0) > 0 } == true })
+    }
+
+    public var canRetry: Bool {
+        guard let view else { return false }
+        return view.state == "failed" || (view.state == "completed_with_gaps" && view.readiness.auxiliary == .failed)
     }
 
     private var api: APIClient?
@@ -89,7 +90,7 @@ public final class OnboardingSyncStatusModel {
     /// 显式重试入口（banner 的「重试失败项」）：POST {retry:true} 只恢复
     /// 未完成的工作，成功抓取过的范围服务端不重拉；非终态即恢复轮询。
     public func retry() async {
-        guard !retrying, let api else { return }
+        guard canRetry, !retrying, let api else { return }
         retrying = true
         retryError = nil
         defer { retrying = false }
@@ -117,8 +118,6 @@ public final class OnboardingSyncStatusModel {
             view = next
             return OnboardingSessionDisplay.shouldPoll(next)
         } catch let error as ApiError {
-            // 404 = 尚无 session（session 前老用户）；403 = 双开关关闭（入口
-            // 不存在）。两者静默停轮，banner 永不出现，旧语义原样保留。
             if error.statusCode == 404 || error.statusCode == 403 {
                 view = nil
                 return false

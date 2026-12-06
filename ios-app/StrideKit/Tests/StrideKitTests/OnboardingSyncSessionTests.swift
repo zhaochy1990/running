@@ -98,7 +98,6 @@ import Testing
     // MARK: - 纯展示口径（与 Web sessionModel.ts 同表）
 
     @Test func stateAndReadinessLabelsMatchWebCopy() {
-        #expect(OnboardingSessionDisplay.stateLabel("waiting_legacy") == "接管已有同步任务")
         #expect(OnboardingSessionDisplay.stateLabel("dispatching") == "正在启动同步")
         #expect(OnboardingSessionDisplay.stateLabel("running") == "同步进行中")
         #expect(OnboardingSessionDisplay.stateLabel("failed") == "同步失败")
@@ -113,7 +112,6 @@ import Testing
         #expect(OnboardingSessionDisplay.isTerminal("failed"))
         #expect(OnboardingSessionDisplay.isTerminal("superseded"))
         #expect(!OnboardingSessionDisplay.isTerminal("running"))
-        #expect(!OnboardingSessionDisplay.isTerminal("waiting_legacy"))
 
         #expect(OnboardingSessionDisplay.readinessLabel(.ready) == "已就绪")
         #expect(OnboardingSessionDisplay.readinessLabel(.readyWithGaps) == "已就绪（有缺项）")
@@ -197,8 +195,8 @@ import Testing
 
     private static let pollInterval: Duration = .milliseconds(15)
 
-    private func viewData(state: String) -> Data {
-        jsonData(#"{"session_id":"s-1","state":"\#(state)","shell_ready":true,"provider":"coros","binding_revision":1,"anchor_day":"2026-11-17","retry_count":0,"stages":[],"readiness":{"shell_ready":true,"recent_data":"running","recent_analysis":"pending","extended_data":"not_started","historical_data":"not_started","historical_analysis":"not_started","auxiliary":"not_started"}}"#)
+    private func viewData(state: String, auxiliary: String = "not_started") -> Data {
+        jsonData(#"{"session_id":"s-1","state":"\#(state)","shell_ready":true,"provider":"coros","binding_revision":1,"anchor_day":"2026-11-17","retry_count":0,"stages":[],"readiness":{"shell_ready":true,"recent_data":"running","recent_analysis":"pending","extended_data":"not_started","historical_data":"not_started","historical_analysis":"not_started","auxiliary":"\#(auxiliary)"}}"#)
     }
 
     private func makeStatus(_ transport: MockTransport) -> OnboardingSyncStatusModel {
@@ -271,15 +269,18 @@ import Testing
         #expect(!status.shouldShowBanner)
     }
 
-    @Test func retryPostsRetryTrueAndResumesPolling() async throws {
+    @Test(arguments: ["failed", "completed_with_gaps"])
+    func retryPostsRetryTrueAndResumesPolling(state: String) async throws {
         let transport = MockTransport()
-        await transport.plan("/api/users/me/onboarding/sync", responses: [(200, viewData(state: "failed"))])
+        let auxiliary = state == "completed_with_gaps" ? "failed" : "not_started"
+        await transport.plan("/api/users/me/onboarding/sync", responses: [(200, viewData(state: state, auxiliary: auxiliary))])
         await transport.plan("/api/users/me/onboarding/sync", "POST", responses: [(200, viewData(state: "running"))])
         let status = makeStatus(transport)
 
         status.startPolling()
         try await Task.sleep(for: .milliseconds(100))
-        #expect(status.view?.state == "failed")
+        #expect(status.view?.state == state)
+        #expect(status.canRetry)
 
         // 服务端重试受理：后续 GET 回 running（重放末位响应）
         await transport.plan("/api/users/me/onboarding/sync", responses: [(200, viewData(state: "running"))])
@@ -292,6 +293,21 @@ import Testing
         try await Task.sleep(for: .milliseconds(120))
         let gets = await transport.calls(to: "/api/users/me/onboarding/sync").filter { $0.method == "GET" }.count
         #expect(gets >= 3)
+    }
+
+    @Test func completedWithCoverageGapsDoesNotRetry() async throws {
+        let transport = MockTransport()
+        await transport.plan("/api/users/me/onboarding/sync", responses: [
+            (200, viewData(state: "completed_with_gaps", auxiliary: "ready_with_gaps"))
+        ])
+        let status = makeStatus(transport)
+
+        status.startPolling()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(status.view?.state == "completed_with_gaps")
+        #expect(!status.canRetry)
+        await status.retry()
+        #expect(await transport.calls(to: "/api/users/me/onboarding/sync").allSatisfy { $0.method == "GET" })
     }
 
     @Test func retryFailureSurfacesErrorWithoutLosingView() async throws {
@@ -331,18 +347,12 @@ import Testing
     }
 }
 
-/// OnboardingModel 的 session 提交分支（devops#1016，Web SessionSubmitStep
-/// 等价）：双开关开 → POST 创建/认领 session，shell_ready 确认后才进首页；
-/// 完成走 profile-only（空 body，绝不把 session 的 recent run 喂给旧
-/// finalizer）；403 回退旧 full-run 流程；创建失败不假报后台运行。
 @Suite @MainActor struct OnboardingSessionSubmitTests {
 
     private static let pollInterval: Duration = .milliseconds(15)
 
-    private func profileBody(sessionFlags: Bool) -> Data {
-        let features = sessionFlags
-            ? #"{"sync_data_at_onboarding":true,"onboarding_sync_session":true}"#
-            : #"{"sync_data_at_onboarding":true}"#
+    private func profileBody(syncEnabled: Bool) -> Data {
+        let features = #"{"sync_data_at_onboarding":\#(syncEnabled)}"#
         return jsonData(#"{"id":"u1","onboarding":{"watch_ready":true,"profile_ready":true,"completed_at":"2026-10-01T00:00:00Z"},"features":\#(features)}"#)
     }
 
@@ -354,7 +364,6 @@ import Testing
         let (client, _) = makeTestClient(transport: transport)
         return OnboardingModel(
             api: client,
-            runStore: InMemoryOnboardingRunStore(),
             sessionPollInterval: Self.pollInterval,
             onFinish: finished
         )
@@ -362,16 +371,15 @@ import Testing
 
     // MARK: - 落位与主链
 
-    @Test func sessionFlagsRouteToSessionSubmitStep() async throws {
+    @Test func startsSyncWithoutASeparateOnboardingFeatureFlag() async throws {
         let transport = MockTransport()
-        await transport.plan("/api/users/me/profile", responses: [(200, profileBody(sessionFlags: true))])
+        await transport.plan("/api/users/me/profile", responses: [(200, profileBody(syncEnabled: true))])
         await transport.plan("/api/users/me/onboarding/sync", "POST", responses: [(200, sessionBody(shellReady: false))])
         await transport.plan("/api/users/me/onboarding/sync", responses: [(200, sessionBody(shellReady: false))])
         let model = makeModel(transport) {}
 
         await model.refresh()
         #expect(model.step == .sync)
-        #expect(model.sessionMode)
         #expect(model.sessionPhase == .adopting)
         // session 模式不碰旧 full-run 入口
         #expect(await transport.count(path: "/api/u1/sync") == 0)
@@ -379,7 +387,7 @@ import Testing
 
     @Test func shellReadyCompletesProfileOnlyAndEntersHome() async throws {
         let transport = MockTransport()
-        await transport.plan("/api/users/me/profile", responses: [(200, profileBody(sessionFlags: true))])
+        await transport.plan("/api/users/me/profile", responses: [(200, profileBody(syncEnabled: true))])
         await transport.plan("/api/users/me/onboarding/sync", "POST", responses: [(200, sessionBody(shellReady: true))])
         await transport.plan("/api/users/me/onboarding/complete", "POST", responses: [(200, jsonData(#"{}"#))])
         var finished = 0
@@ -393,10 +401,9 @@ import Testing
         #expect(await transport.count(path: "/api/u1/sync") == 0)
     }
 
-    @Test func waitingLegacyAdoptsByPollingUntilShellReady() async throws {
+    @Test func pollsUntilShellReady() async throws {
         let transport = MockTransport()
-        await transport.plan("/api/users/me/profile", responses: [(200, profileBody(sessionFlags: true))])
-        // POST 先回 waiting_legacy（shell 未就绪，服务端接管旧 full run）
+        await transport.plan("/api/users/me/profile", responses: [(200, profileBody(syncEnabled: true))])
         await transport.plan("/api/users/me/onboarding/sync", "POST", responses: [(200, sessionBody(shellReady: false))])
         // GET 轮到 shell_ready
         await transport.plan("/api/users/me/onboarding/sync", responses: [
@@ -413,43 +420,31 @@ import Testing
         #expect(finished == 1)
     }
 
-    @Test func flagsOffKeepsLegacyFlowUntouched() async throws {
+    @Test func syncDisabledInProfileAllowsEnteringWithoutStartingAnImport() async throws {
         let transport = MockTransport()
-        await transport.plan("/api/users/me/profile", responses: [(200, profileBody(sessionFlags: false))])
-        await transport.plan("/api/users/u1/pipelines", responses: [(200, jsonData(#"{"pipelines":[]}"#))])
-        await transport.plan("/api/u1/sync", "POST", responses: [(202, jsonData(#"{"run_id":"run-1","pipeline_name":"onboarding"}"#))])
+        await transport.plan("/api/users/me/profile", responses: [(200, profileBody(syncEnabled: false))])
         let model = makeModel(transport) {}
 
         await model.refresh()
-        #expect(!model.sessionMode)
-        #expect(model.sessionPhase == nil)
+        #expect(model.step == .ready)
         #expect(await transport.count(path: "/api/users/me/onboarding/sync") == 0)
-        #expect(await transport.count(path: "/api/u1/sync") == 1)
+        #expect(await transport.count(path: "/api/u1/sync") == 0)
     }
 
-    // MARK: - 403 回退与失败语义
-
-    @Test func forbiddenFallsBackToLegacyFullRunFlow() async throws {
+    @Test func unrelatedForbiddenResponseLeavesSyncCreationRetryable() async throws {
         let transport = MockTransport()
-        await transport.plan("/api/users/me/profile", responses: [
-            (200, profileBody(sessionFlags: true)),
-            (200, profileBody(sessionFlags: true)),
-        ])
-        await transport.plan("/api/users/me/onboarding/sync", "POST", responses: [(403, jsonData(#"{"error":"onboarding_sync_not_enabled"}"#))])
-        // 回退后走旧链：认领查询 + 触发
-        await transport.plan("/api/users/u1/pipelines", responses: [(200, jsonData(#"{"pipelines":[]}"#))])
-        await transport.plan("/api/u1/sync", "POST", responses: [(202, jsonData(#"{"run_id":"run-9","pipeline_name":"onboarding"}"#))])
+        await transport.plan("/api/users/me/profile", responses: [(200, profileBody(syncEnabled: true))])
+        await transport.plan("/api/users/me/onboarding/sync", "POST", responses: [(403, jsonData(#"{"error":"forbidden"}"#))])
         let model = makeModel(transport) {}
 
         await model.refresh()
-        #expect(!model.sessionMode)
-        #expect(model.sessionPhase == nil)
-        #expect(await transport.count(path: "/api/u1/sync") == 1)
+        #expect(model.sessionPhase == .createFailed)
+        #expect(await transport.count(path: "/api/u1/sync") == 0)
     }
 
     @Test func noWatchProviderIsCreateFailedWithHonestCopy() async throws {
         let transport = MockTransport()
-        await transport.plan("/api/users/me/profile", responses: [(200, profileBody(sessionFlags: true))])
+        await transport.plan("/api/users/me/profile", responses: [(200, profileBody(syncEnabled: true))])
         await transport.plan("/api/users/me/onboarding/sync", "POST", responses: [(409, jsonData(#"{"error":"no_watch_provider"}"#))])
         var finished = 0
         let model = makeModel(transport) { finished += 1 }
@@ -465,7 +460,7 @@ import Testing
 
     @Test func createServerErrorOffersRetryThatRecreates() async throws {
         let transport = MockTransport()
-        await transport.plan("/api/users/me/profile", responses: [(200, profileBody(sessionFlags: true))])
+        await transport.plan("/api/users/me/profile", responses: [(200, profileBody(syncEnabled: true))])
         await transport.plan("/api/users/me/onboarding/sync", "POST", responses: [
             (500, Data()),
             (200, sessionBody(shellReady: true)),
@@ -484,7 +479,7 @@ import Testing
 
     @Test func enterFailureIsRetryableWithoutRecreatingSession() async throws {
         let transport = MockTransport()
-        await transport.plan("/api/users/me/profile", responses: [(200, profileBody(sessionFlags: true))])
+        await transport.plan("/api/users/me/profile", responses: [(200, profileBody(syncEnabled: true))])
         await transport.plan("/api/users/me/onboarding/sync", "POST", responses: [(200, sessionBody(shellReady: true))])
         await transport.plan("/api/users/me/onboarding/complete", "POST", responses: [
             (500, Data()),
@@ -502,16 +497,15 @@ import Testing
         #expect(await transport.calls(to: "/api/users/me/onboarding/sync").filter { $0.method == "POST" }.count == 1)
     }
 
-    @Test func bindWatchLookupFailureSurfacesInSessionView() async throws {
+    @Test func bindWatchSyncCreationFailureSurfacesInSessionView() async throws {
         let transport = MockTransport()
-        await transport.plan("/api/users/me/profile", responses: [(200, jsonData(#"{"id":"u1","onboarding":{"watch_ready":false,"profile_ready":true,"completed_at":"2026-10-01T00:00:00Z"},"features":{"sync_data_at_onboarding":true,"onboarding_sync_session":true}}"#))])
+        await transport.plan("/api/users/me/profile", responses: [(200, jsonData(#"{"id":"u1","onboarding":{"watch_ready":false,"profile_ready":true,"completed_at":"2026-10-01T00:00:00Z"},"features":{"sync_data_at_onboarding":true}}"#))])
         await transport.plan("/api/users/me/watch/login", "POST", responses: [(200, jsonData(#"{"ok":true}"#))])
         let model = makeModel(transport) {}
 
         await model.refresh()
         #expect(model.step == .watch)
-        // 绑定成功后兜底取 userId 失败（5xx）→ 错误必须落在 session 视图可见字段
-        await transport.plan("/api/users/me/profile", responses: [(500, Data())])
+        await transport.plan("/api/users/me/onboarding/sync", "POST", responses: [(500, Data())])
         model.watchProvider = .coros
         model.watchEmail = "a@b.c"
         model.watchPassword = "pw"
@@ -524,9 +518,9 @@ import Testing
 
     // MARK: - 绑表步衔接（onboarding 内联绑表后直接走 session 提交）
 
-    @Test func bindWatchInSessionModeStartsSessionSubmit() async throws {
+    @Test func bindWatchStartsSyncSubmit() async throws {
         let transport = MockTransport()
-        await transport.plan("/api/users/me/profile", responses: [(200, profileBody(sessionFlags: true))])
+        await transport.plan("/api/users/me/profile", responses: [(200, profileBody(syncEnabled: true))])
         await transport.plan("/api/users/me/watch/login", "POST", responses: [(200, jsonData(#"{"ok":true}"#))])
         await transport.plan("/api/users/me/onboarding/sync", "POST", responses: [(200, sessionBody(shellReady: true))])
         await transport.plan("/api/users/me/onboarding/complete", "POST", responses: [(200, jsonData(#"{}"#))])
@@ -534,12 +528,10 @@ import Testing
         let model = makeModel(transport) { finished += 1 }
 
         // 落位到绑表步（watch_ready false）
-        await transport.plan("/api/users/me/profile", responses: [(200, jsonData(#"{"id":"u1","onboarding":{"watch_ready":false,"profile_ready":true,"completed_at":"2026-10-01T00:00:00Z"},"features":{"sync_data_at_onboarding":true,"onboarding_sync_session":true}}"#))])
+        await transport.plan("/api/users/me/profile", responses: [(200, jsonData(#"{"id":"u1","onboarding":{"watch_ready":false,"profile_ready":true,"completed_at":"2026-10-01T00:00:00Z"},"features":{"sync_data_at_onboarding":true}}"#))])
         await model.refresh()
         #expect(model.step == .watch)
 
-        // 重新计划 profile（绑表成功后 currentUserID 兜底再取一次）
-        await transport.plan("/api/users/me/profile", responses: [(200, profileBody(sessionFlags: true))])
         model.watchProvider = .coros
         model.watchEmail = "a@b.c"
         model.watchPassword = "pw"
@@ -549,10 +541,6 @@ import Testing
     }
 }
 
-/// 全局装配（devops#1016）：AppModel 持有状态模型并在进入 loggedIn 时启动
-/// 只读观察（404/403 静默停轮——老用户无 banner）；登出/会话失效清空；
-/// 已完成 onboarding 的用户从 profile 绑表走 session 创建入口（开关关则
-/// 维持旧 full-run fire-and-forget）。
 @Suite @MainActor struct OnboardingSessionAppWiringTests {
 
     private static let pollInterval: Duration = .milliseconds(15)
@@ -561,13 +549,11 @@ import Testing
         jsonData(#"{"session_id":"s-1","state":"\#(state)","shell_ready":true,"provider":"coros","binding_revision":1,"anchor_day":"2026-11-17","retry_count":0,"stages":[],"readiness":{"shell_ready":true,"recent_data":"running","recent_analysis":"pending","extended_data":"not_started","historical_data":"not_started","historical_analysis":"not_started","auxiliary":"not_started"}}"#)
     }
 
-    private func loggedInApp(_ transport: MockTransport, sessionFlags: Bool) async -> AppModel {
+    private func loggedInApp(_ transport: MockTransport, syncEnabled: Bool) async -> AppModel {
         let (client, store) = makeTestClient(transport: transport)
         await store.save(access: "acc", refresh: "ref", expiresIn: 300)
         await transport.plan("/api/users/me", responses: [(200, jsonData(#"{"id":"u1","email":"a@b.c"}"#))])
-        let features = sessionFlags
-            ? #"{"sync_data_at_onboarding":true,"onboarding_sync_session":true}"#
-            : #"{"sync_data_at_onboarding":true}"#
+        let features = #"{"sync_data_at_onboarding":\#(syncEnabled)}"#
         await transport.plan("/api/users/me/profile", responses: [(
             200, jsonData(#"{"id":"u1","onboarding":{"watch_ready":true,"profile_ready":true,"completed_at":"2026-09-01"},"features":\#(features)}"#)
         )])
@@ -580,7 +566,7 @@ import Testing
     @Test func enteringLoggedInObservesOnceAndStopsOnNoSession() async throws {
         let transport = MockTransport()
         await transport.plan("/api/users/me/onboarding/sync", responses: [(404, Data())])
-        let app = await loggedInApp(transport, sessionFlags: true)
+        let app = await loggedInApp(transport, syncEnabled: true)
 
         #expect(app.phase == .loggedIn)
         try await Task.sleep(for: .milliseconds(100))
@@ -591,7 +577,7 @@ import Testing
 
     @Test func finishOnboardingStartsObservingForFreshSession() async throws {
         let transport = MockTransport()
-        let app = await loggedInApp(transport, sessionFlags: true)
+        let app = await loggedInApp(transport, syncEnabled: true)
         await transport.plan("/api/users/me/onboarding/sync", responses: [(404, Data())])
         try await Task.sleep(for: .milliseconds(100))
         #expect(await transport.count(path: "/api/users/me/onboarding/sync") == 1)
@@ -607,7 +593,7 @@ import Testing
     @Test func logoutClearsStatusForNextAccount() async throws {
         let transport = MockTransport()
         await transport.plan("/api/users/me/onboarding/sync", responses: [(200, sessionBody(state: "running"))])
-        let app = await loggedInApp(transport, sessionFlags: true)
+        let app = await loggedInApp(transport, syncEnabled: true)
         try await Task.sleep(for: .milliseconds(80))
         #expect(app.onboardingSyncStatus.view != nil)
 
@@ -627,9 +613,9 @@ import Testing
         await transport.plan("/api/users/me/watch/login", "POST", responses: [(200, jsonData(#"{"ok":true}"#))])
     }
 
-    @Test func watchBindWithSessionFlagsCreatesSessionNotFullRun() async throws {
+    @Test func watchBindCreatesOnboardingSync() async throws {
         let transport = MockTransport()
-        let app = await loggedInApp(transport, sessionFlags: true)
+        let app = await loggedInApp(transport, syncEnabled: true)
         await planWatchBind(transport)
         await transport.plan("/api/users/me/onboarding/sync", "POST", responses: [(200, sessionBody(state: "dispatching"))])
         await transport.plan("/api/users/me/onboarding/sync", responses: [(200, sessionBody(state: "dispatching"))])
@@ -648,14 +634,10 @@ import Testing
         #expect(await transport.count(path: "/api/u1/sync") == 0)
     }
 
-    @Test func watchBindWithoutSessionFlagsKeepsLegacyFullRun() async throws {
+    @Test func watchBindWithSyncDisabledSkipsImport() async throws {
         let transport = MockTransport()
-        let app = await loggedInApp(transport, sessionFlags: false)
+        let app = await loggedInApp(transport, syncEnabled: false)
         await planWatchBind(transport)
-        // 旧链：认领查询 + 触发（无指针）
-        await transport.plan("/api/users/u1/pipelines", responses: [(200, jsonData(#"{"pipelines":[]}"#))])
-        await transport.plan("/api/u1/sync", "POST", responses: [(202, jsonData(#"{"run_id":"run-1","pipeline_name":"onboarding"}"#))])
-
         let watch = WatchModel(provider: nil, redirect: .profileEdit)
         await watch.activate(app: app)
         watch.selectProvider(.coros)
@@ -664,7 +646,7 @@ import Testing
         await watch.connect()
 
         try await Task.sleep(for: .milliseconds(150))
-        #expect(await transport.count(path: "/api/u1/sync") == 1)
+        #expect(await transport.count(path: "/api/u1/sync") == 0)
         // session 创建入口不被触碰（bootstrap 观察轮的只读 GET 不算）
         let sessionPosts = await transport.calls(to: "/api/users/me/onboarding/sync").filter { $0.method == "POST" }
         #expect(sessionPosts.isEmpty)

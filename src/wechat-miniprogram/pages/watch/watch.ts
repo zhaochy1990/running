@@ -6,8 +6,21 @@ import {
   type WatchInfo,
   type WatchProvider,
 } from '../../services/watch';
-import { getOnboardingSyncSession, isSessionEntryUnavailable } from '../../services/onboarding-sync';
-import { historicalAnalysisLabel, isSessionTerminal, SESSION_POLL_MS, toSyncStatusViewModel, type SyncStageRow } from '../../utils/onboardingSession';
+import {
+  getOnboardingSyncSession,
+  isNoSession,
+  isOnboardingSyncDisabled,
+  retryOnboardingSyncSession,
+  type OnboardingSyncView,
+} from '../../services/onboarding-sync';
+import {
+  canRetryOnboardingSync,
+  historicalAnalysisLabel,
+  isSessionTerminal,
+  SESSION_POLL_MS,
+  toSyncStatusViewModel,
+  type SyncStageRow,
+} from '../../utils/onboardingSession';
 import { ApiError } from '../../services/request';
 import { triggerSyncAfterBind } from '../../services/onboarding';
 import { userStore } from '../../store/index';
@@ -28,6 +41,9 @@ interface WatchPageData {
   syncStatusText: string;
   syncStages: SyncStageRow[];
   syncDetailsOpen: boolean;
+  syncCanRetry: boolean;
+  syncRetrying: boolean;
+  syncRetryError: string;
   connected: boolean;
   error: string;
   success: string;
@@ -56,6 +72,8 @@ interface WatchPageHandlers {
   _historicalTimer?: ReturnType<typeof setTimeout>;
   fetchWatch(): Promise<void>;
   toggleSyncDetails(): void;
+  applySyncView(view: OnboardingSyncView, generation: number): void;
+  onRetrySync(): Promise<void>;
   onBack(): void;
   onSelectProvider(e: WechatMiniprogram.TouchEvent): void;
   onBackToProviders(): void;
@@ -128,6 +146,9 @@ Page<WatchPageData, WatchPageHandlers>({
     syncStatusText: '',
     syncStages: [],
     syncDetailsOpen: false,
+    syncCanRetry: false,
+    syncRetrying: false,
+    syncRetryError: '',
     connected: false,
     error: '',
     success: '',
@@ -161,6 +182,7 @@ Page<WatchPageData, WatchPageHandlers>({
   },
 
   onShow() {
+    this.setData({ syncCanRetry: false, syncRetrying: false, syncRetryError: '' });
     void this.fetchWatch();
     this.stopHistoricalAnalysisPoll();
     void this.pollHistoricalAnalysis(this._historicalGeneration ?? 0);
@@ -183,21 +205,56 @@ Page<WatchPageData, WatchPageHandlers>({
     try {
       const view = await getOnboardingSyncSession();
       if (generation !== this._historicalGeneration) return;
-      const sync = view.state === 'superseded' ? null : toSyncStatusViewModel(view);
-      this.setData({
-        historicalAnalysisText: historicalAnalysisLabel(view),
-        syncStatusText: sync?.stateText ?? '',
-        syncStages: sync?.stages ?? [],
-      });
-      if (isSessionTerminal(view.state) && !view.historical_analysis_poll) return;
+      this.applySyncView(view, generation);
+      return;
     } catch (err) {
       if (generation !== this._historicalGeneration) return;
-      if (isSessionEntryUnavailable(err)) {
-        this.setData({ historicalAnalysisText: '', syncStatusText: '', syncStages: [] });
+      if (isNoSession(err) || isOnboardingSyncDisabled(err)) {
+        this.setData({ historicalAnalysisText: '', syncStatusText: '', syncStages: [], syncCanRetry: false, syncRetryError: '' });
         return;
       }
     }
     this._historicalTimer = setTimeout(() => void this.pollHistoricalAnalysis(generation), SESSION_POLL_MS);
+  },
+
+  applySyncView(view, generation) {
+    const sync = view.state === 'superseded' ? null : toSyncStatusViewModel(view);
+    const canRetry = canRetryOnboardingSync(view);
+    this.setData({
+      historicalAnalysisText: historicalAnalysisLabel(view),
+      syncStatusText: sync?.stateText ?? '',
+      syncStages: sync?.stages ?? [],
+      syncCanRetry: canRetry,
+      syncRetryError: canRetry ? this.data.syncRetryError : '',
+    });
+    if (!isSessionTerminal(view.state) || view.historical_analysis_poll) {
+      this._historicalTimer = setTimeout(() => void this.pollHistoricalAnalysis(generation), SESSION_POLL_MS);
+    }
+  },
+
+  async onRetrySync() {
+    const { connected, disconnecting, syncCanRetry, syncRetrying } = this.data;
+    if (!connected || disconnecting || !syncCanRetry || syncRetrying) return;
+
+    this.stopHistoricalAnalysisPoll();
+    const generation = this._historicalGeneration ?? 0;
+    this.setData({ syncRetrying: true, syncRetryError: '' });
+    try {
+      const view = await retryOnboardingSyncSession();
+      if (generation !== this._historicalGeneration) return;
+
+      this.applySyncView(view, generation);
+      if (canRetryOnboardingSync(view)) {
+        this.setData({ syncRetryError: '同步任务仍显示失败，请稍后重试' });
+      }
+    } catch {
+      if (generation !== this._historicalGeneration) return;
+
+      this.setData({ syncRetryError: '暂时无法确认是否开始重试，请稍后再试' });
+      this._historicalTimer = setTimeout(() => void this.pollHistoricalAnalysis(generation), SESSION_POLL_MS);
+    } finally {
+      if (generation === this._historicalGeneration) this.setData({ syncRetrying: false });
+    }
   },
 
   toggleSyncDetails() {
@@ -262,15 +319,9 @@ Page<WatchPageData, WatchPageHandlers>({
       });
       wx.showToast({ title: '绑定成功', icon: 'success' });
       await this.fetchWatch();
-      // 绑表后触发同步 —— 服务端的 watchLogin 自己不触发（它只置 watch_ready），
-      // 所以这一步得由客户端补上；默认路径随后去 onboarding 页看进度。
-      // 这里不等触发结果再跳：绑表是用户可见动作，不值得为它加一次往返延迟 ——
-      // 旧路径 onboarding 页自己的 onShow 会重算落点并接着续跑；session 路径
-      // POST 返回即已可靠持久化（devops#1015），后台由服务端 worker 推进（带
-      // redirect 时用户直接回来源页，不再有页面盯着它，失败仅 console 记录）。
       const userId = userStore.getState().user?.id;
       if (userId) {
-        void triggerSyncAfterBind(userId).catch((err) => {
+        void triggerSyncAfterBind().catch((err) => {
           console.warn('[onboarding] 绑表后触发同步失败（同步页会重试）:', err);
         });
         // 带 redirect 进来（issue #864）：绑定成功回来源页（如抽奖活动页），

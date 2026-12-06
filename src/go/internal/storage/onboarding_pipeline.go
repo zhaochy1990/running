@@ -35,21 +35,33 @@ func onboardingPipelineKey(revision int64) string {
 	return fmt.Sprintf("%s:%d", OnboardingInitialPipeline, revision)
 }
 
-func (s *Store) ClaimOnboardingPipeline(ctx context.Context, userID, provider string, create bool, prepare func(string, int64) (*job.PipelineRun, *job.Job, error)) (*OnboardingSyncSession, string, error) {
+func (s *Store) ClaimOnboardingPipeline(ctx context.Context, userID, provider string, prepare func(string, int64) (*job.PipelineRun, *job.Job, error)) (*OnboardingSyncSession, string, error) {
 	uid, err := canonicalUserID(userID)
 	if err != nil {
 		return nil, "", err
 	}
 	var run *job.PipelineRun
-	var legacy *OnboardingSyncSession
 	var firstJob string
 	err = withDeadlockRetry(func() error {
-		run, legacy, firstJob = nil, nil, ""
+		run, firstJob = nil, ""
 		return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			var binding WatchBindingState
 			err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("user_id = ?", uid).First(&binding).Error
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil
+				var credential ProviderCredential
+				err = tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("provider_user_id").
+					Where("user_id = ? AND provider = ?", uid, provider).Take(&credential).Error
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return ErrOnboardingSyncStaleBinding
+				}
+				if err != nil {
+					return err
+				}
+				binding = WatchBindingState{
+					UserID: uid, Provider: &provider, ProviderAccountID: credential.ProviderUserID,
+					Revision: 1, UpdatedAt: time.Now().UTC(),
+				}
+				err = tx.Create(&binding).Error
 			}
 			if err != nil {
 				return err
@@ -57,54 +69,38 @@ func (s *Store) ClaimOnboardingPipeline(ctx context.Context, userID, provider st
 			if binding.Provider == nil || *binding.Provider != provider {
 				return ErrOnboardingSyncStaleBinding
 			}
-			store := &Store{db: tx}
-			run, err = store.PipelineRunByIdempotencyKey(ctx, uid, onboardingPipelineKey(binding.Revision))
-			keyConflict := err == nil
-			if keyConflict {
-				if run.Name == OnboardingInitialPipeline && run.Managed {
-					return nil
-				}
-				run = nil
-				err = &job.ErrNotFound{Key: onboardingPipelineKey(binding.Revision)}
-			}
-			if !job.IsNotFound(err) {
-				return err
-			}
-			var existing OnboardingSyncSession
-			err = tx.Where("user_id = ? AND binding_revision = ?", uid, binding.Revision).Order("created_at DESC").First(&existing).Error
-			if err == nil {
-				legacy = &existing
-				return nil
-			}
-			if !errors.Is(err, gorm.ErrRecordNotFound) || !create {
-				if !errors.Is(err, gorm.ErrRecordNotFound) {
-					return err
-				}
-				return nil
-			}
-			var full int64
-			if err := tx.Model(&pipelineRunModel{}).Where("user_id = ? AND name = ? AND status IN ?", uid, "onboarding", []job.Status{job.StatusQueued, job.StatusRunning}).Count(&full).Error; err != nil || full > 0 {
-				return err
-			}
-			if keyConflict {
-				return ErrOnboardingPipelineKeyConflict
-			}
-			prepared, j, err := prepare(onboardingPipelineKey(binding.Revision), binding.Revision)
-			if err != nil {
-				return err
-			}
-			if err := (&pipelineStore{db: tx}).CreateManaged(ctx, prepared, j); err != nil {
-				return err
-			}
-			run, firstJob = prepared, j.ID
-			return nil
+			run, firstJob, err = claimOnboardingPipelineRun(ctx, tx, uid, binding.Revision, prepare)
+			return err
 		})
 	})
-	if err != nil || run == nil {
-		return legacy, "", err
+	if err != nil {
+		return nil, "", err
 	}
 	session, err := s.onboardingPipelineSession(ctx, run)
 	return session, firstJob, err
+}
+
+func claimOnboardingPipelineRun(ctx context.Context, tx *gorm.DB, uid string, revision int64, prepare func(string, int64) (*job.PipelineRun, *job.Job, error)) (*job.PipelineRun, string, error) {
+	key := onboardingPipelineKey(revision)
+	pipelines := &pipelineStore{db: tx}
+	existing, err := pipelines.byIdempotencyKey(ctx, uid, key)
+	if err == nil {
+		if existing.Name != OnboardingInitialPipeline || !existing.Managed {
+			return nil, "", ErrOnboardingPipelineKeyConflict
+		}
+		return existing, "", nil
+	}
+	if !job.IsNotFound(err) {
+		return nil, "", err
+	}
+	prepared, first, err := prepare(key, revision)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := pipelines.CreateManaged(ctx, prepared, first); err != nil {
+		return nil, "", err
+	}
+	return prepared, first.ID, nil
 }
 
 func (s *Store) onboardingPipelineSession(ctx context.Context, run *job.PipelineRun) (*OnboardingSyncSession, error) {
@@ -161,7 +157,7 @@ func (s *Store) onboardingPipelineSession(ctx context.Context, run *job.Pipeline
 	case active.Status == job.StatusFailed:
 		sess.State = OnboardingSyncStateFailed
 		sess.LastError = &active.ErrorMessage
-	case (active != run || run.CreatedBy == OnboardingLegacyMigrationActor) && active.Status == job.StatusDone:
+	case active.Status == job.StatusDone:
 		sess.State = OnboardingSyncStateCompleted
 		if active.Outcome == "completed_with_gaps" || run.Outcome == "completed_with_gaps" {
 			sess.State = OnboardingSyncStateCompletedWithGaps

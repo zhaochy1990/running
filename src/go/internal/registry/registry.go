@@ -113,8 +113,8 @@ func Build(providerName string, store *storage.Store, delay time.Duration) (prov
 	return build(providerName, store, store, delay)
 }
 
-func BuildForWatchLogin(providerName string, store *storage.Store, delay time.Duration) (provider.Provider, error) {
-	return build(providerName, store, store.WatchLoginCredentials(), delay)
+func BuildForWatchLogin(providerName string, store *storage.Store, delay time.Duration, onboarding storage.WatchLoginOnboarding) (provider.Provider, error) {
+	return build(providerName, store, store.WatchLoginCredentials(onboarding), delay)
 }
 
 type credentialBackend interface {

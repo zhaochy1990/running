@@ -3,8 +3,6 @@ import test from "node:test";
 import mysql from "mysql2/promise";
 import { MySqlDataProvider } from "../../src/data/mysqlDataProvider.js";
 
-/** devops#1013：getSyncCoverage 只读 onboarding sync 四张表，无 session 返回 null。 */
-
 function fakePool(resultByTable: Record<string, unknown[]>, calls: Array<{ sql: string; values: unknown[] }>) {
   return {
     async query(sql: string, values: unknown[]) {
@@ -17,13 +15,14 @@ function fakePool(resultByTable: Record<string, unknown[]>, calls: Array<{ sql: 
   } as never;
 }
 
-test("getSyncCoverage returns null without a session (legacy user, not missing data)", async () => {
+test("getSyncCoverage returns null without an initial pipeline for the current binding", async () => {
   const calls: Array<{ sql: string; values: unknown[] }> = [];
-  const provider = new MySqlDataProvider(fakePool({ onboarding_sync_sessions: [] }, calls));
+  const provider = new MySqlDataProvider(fakePool({ pipeline_runs: [] }, calls));
   assert.equal(await provider.getSyncCoverage("athlete-1"), null);
   assert.equal(calls.length, 1);
-  assert.match(calls[0]?.sql ?? "", /state <> 'superseded'/);
-  assert.match(calls[0]?.sql ?? "", /ORDER BY created_at DESC/);
+  assert.match(calls[0]?.sql ?? "", /COALESCE\(i.outcome, ''\) <> 'superseded'/);
+  assert.match(calls[0]?.sql ?? "", /JOIN watch_binding_state w ON w.user_id = i.user_id/);
+  assert.match(calls[0]?.sql ?? "", /CONCAT\('onboarding_initial_sync:', w.revision\)/);
   assert.deepEqual(calls[0]?.values, ["athlete-1"]);
 });
 
@@ -32,16 +31,21 @@ test("getSyncCoverage reads Go-written rows and derives the API-view semantics",
   const provider = new MySqlDataProvider(
     fakePool(
       {
-        onboarding_sync_sessions: [
+        pipeline_runs: [
           {
-            session_id: "sess-go-1",
+            initial_run_id: "run-go-1",
             provider: "coros",
             binding_revision: 4,
             anchor_day: "2026-11-10",
             state: "running",
-            shell_ready: 1,
+            backfill_running: 1,
             last_error: null,
             updated_at: new Date("2026-11-17T08:00:00Z"),
+            initial_steps: JSON.stringify([{ name: "recent_raw", status: "done" }]),
+            backfill_steps: JSON.stringify([
+              { name: "recent_analysis", status: "done" },
+              { name: "historical_raw", status: "running" },
+            ]),
           },
         ],
         onboarding_sync_stage_coverage: [
@@ -82,7 +86,6 @@ test("getSyncCoverage reads Go-written rows and derives the API-view semantics",
             last_error: null,
           },
         ],
-        onboarding_sync_dispatches: [{ stage: "recent_analysis", status: "dispatched" }],
         onboarding_recent_analysis: [
           {
             as_of_day: "2026-11-16",
@@ -102,7 +105,7 @@ test("getSyncCoverage reads Go-written rows and derives the API-view semantics",
 
   const coverage = await provider.getSyncCoverage("athlete-1");
   assert.ok(coverage);
-  assert.equal(coverage.sessionId, "sess-go-1");
+  assert.equal(coverage.sessionId, "run-go-1");
   assert.equal(coverage.provider, "coros");
   assert.equal(coverage.bindingRevision, 4);
   assert.equal(coverage.readiness.recentData, "ready");
@@ -114,9 +117,8 @@ test("getSyncCoverage reads Go-written rows and derives the API-view semantics",
   assert.deepEqual(coverage.stages.find((stage) => stage.stage === "historical_raw")?.gaps, [
     { from: "2026-05-01", to: "2026-05-02", reason: "vendor deleted" },
   ]);
-  // 其余三张表都按 session 过滤。
-  const sessionFiltered = calls.filter((call) => call.values[0] === "sess-go-1");
-  assert.equal(sessionFiltered.length, 3);
+  const runFiltered = calls.filter((call) => call.values[0] === "run-go-1");
+  assert.equal(runFiltered.length, 2);
 });
 
 test("getSyncCoverage against real Go-seeded MySQL when the shared fixture is provided", {
@@ -135,9 +137,10 @@ test("getSyncCoverage against real Go-seeded MySQL when the shared fixture is pr
   try {
     const provider = new MySqlDataProvider(pool);
     const coverage = await provider.getSyncCoverage(String(expected.user_id));
-    assert.ok(coverage, "session seeded by the Go fixture must be readable");
+    assert.ok(coverage, "initial pipeline seeded by the Go fixture must be readable");
     assert.equal(coverage.sessionId, expected.session_id);
     assert.equal(coverage.readiness.recentData, String(expected.recent_data));
+    assert.deepEqual(coverage.stages.find((stage) => stage.stage === "recent_raw")?.gaps, expected.recent_gaps);
     assert.equal(coverage.readiness.recentAnalysis, String(expected.recent_analysis));
     assert.equal(coverage.readiness.historicalData, String(expected.historical_data));
     assert.equal(coverage.recentAnalysisDetail?.asOfDay ?? null, expected.as_of_day ?? null);
@@ -150,52 +153,73 @@ test("getSyncCoverage against real Go-seeded MySQL when the shared fixture is pr
   }
 });
 
-test("Coach sees a live manual recompute after the last checkpoint goes stale", async () => {
-  const { createServer } = await import("node:http");
-  const { once } = await import("node:events");
-  const now = new Date();
-  const old = new Date(now.getTime() - 60 * 60 * 1000);
-  const userId = "fixture-athlete";
-  const jobID = "current-historical-chunk";
-  let gotRequest = false;
-  const server = createServer((req, res) => {
-    gotRequest = req.url === `/api/internal/jobs/${jobID}` && req.headers["x-internal-token"] === "fixture-internal";
-    res.setHeader("content-type", "application/json");
-    res.end(JSON.stringify({ job_id: jobID, user_id: userId, status: "running", heartbeat_at: now.toISOString() }));
-  });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  try {
-    const address = server.address();
-    assert.ok(address && typeof address === "object");
-    const pool = fakePool(
+test("getSyncCoverage uses backfill steps to report auxiliary work and historical analysis", async () => {
+  const calls: Array<{ sql: string; values: unknown[] }> = [];
+  const provider = new MySqlDataProvider(
+    fakePool(
       {
-        onboarding_sync_sessions: [
+        pipeline_runs: [
           {
-            session_id: "session",
+            initial_run_id: "run",
             binding_revision: 1,
             provider: "coros",
             anchor_day: "2026-11-21",
-            state: "completed",
-            shell_ready: 1,
+            state: "running",
+            backfill_running: true,
             last_error: null,
-            created_at: old,
-            updated_at: old,
+            created_at: new Date("2026-11-21T10:00:00Z"),
+            updated_at: new Date("2026-11-21T10:00:00Z"),
+            initial_steps: JSON.stringify([{ name: "recent_raw", status: "done" }]),
+            backfill_steps: JSON.stringify([
+              { name: "historical_raw", status: "done", outcome: "completed_with_gaps" },
+              { name: "race_detection", status: "done" },
+              { name: "route_shapes", status: "done" },
+              { name: "historical_calibration", status: "done" },
+              { name: "historical_metrics", status: "running" },
+            ]),
           },
         ],
-        onboarding_sync_stage_coverage: [
-          { stage: "historical_raw", status: "completed_with_gaps" },
-          { stage: "auxiliary", status: "completed" },
-        ],
-        historical_recompute_runs: [{ last_job_id: jobID, updated_at: old }],
       },
-      [],
-    );
-    const provider = new MySqlDataProvider(pool, { goAPI: { baseUrl: `http://127.0.0.1:${address.port}`, internalToken: "fixture-internal" } });
-    const view = await provider.getSyncCoverage(userId);
-    assert.equal(gotRequest, true);
-    assert.equal(view?.readiness.historicalAnalysis, "running");
-  } finally {
-    server.close();
-  }
+      calls,
+    ),
+  );
+  const view = await provider.getSyncCoverage("fixture-athlete");
+  assert.equal(view?.readiness.auxiliary, "ready");
+  assert.equal(view?.readiness.historicalAnalysis, "running");
+  assert.equal(calls.length, 3);
+});
+
+test("getSyncCoverage reads the optional retry generation and omits intentional skip reasons", async () => {
+  const calls: Array<{ sql: string; values: unknown[] }> = [];
+  const provider = new MySqlDataProvider(
+    fakePool(
+      {
+        pipeline_runs: [
+          {
+            initial_run_id: "run",
+            binding_revision: 1,
+            provider: "coros",
+            anchor_day: "2026-11-21",
+            state: "completed_with_gaps",
+            backfill_running: false,
+            last_error: null,
+            created_at: new Date("2026-11-21T10:00:00Z"),
+            updated_at: new Date("2026-11-21T10:00:00Z"),
+            initial_steps: JSON.stringify([{ name: "recent_raw", status: "done" }]),
+            backfill_steps: JSON.stringify([
+              { name: "route_shapes", status: "queued", retry_generation: 1 },
+              { name: "historical_calibration", status: "done", outcome: "skipped", reason: "automatic_historical_recompute_disabled" },
+              { name: "historical_metrics", status: "done", outcome: "skipped", reason: "automatic_historical_recompute_disabled" },
+            ]),
+          },
+        ],
+      },
+      calls,
+    ),
+  );
+  const view = await provider.getSyncCoverage("fixture-athlete");
+  assert.equal(view?.state, "running");
+  assert.equal(view?.readiness.historicalAnalysis, "not_started");
+  assert.equal(view?.historicalAnalysisReason, undefined);
+  assert.equal(calls.length, 3);
 });

@@ -67,8 +67,7 @@ type Store interface {
 	AppendOnboardingSyncWorkItems(ctx context.Context, sessionID, stage string, specs []storage.OnboardingSyncWorkItemSpec) error
 	ExtendOnboardingSyncStageTarget(ctx context.Context, sessionID, stage, newTo string) error
 	GetOnboardingRecentAnalysis(ctx context.Context, sessionID string) (*storage.OnboardingRecentAnalysis, error)
-	UpsertOnboardingRecentAnalysis(ctx context.Context, row *storage.OnboardingRecentAnalysis) error
-	MarkOnboardingRecentAnalysisStale(ctx context.Context, sessionID string, stale bool) error
+	PublishManagedRecentAnalysis(ctx context.Context, claim *job.Job, revision int64, fromDay string, row *storage.OnboardingRecentAnalysis) error
 	OnboardingAnalysisDigest(ctx context.Context, userID, fromDay, toDay string) (storage.OnboardingAnalysisDigest, error)
 	CalibrationPolicy(ctx context.Context) (storage.RunningCalibrationPolicy, error)
 	ActivitiesInWindow(ctx context.Context, userID, provider string, start, end time.Time) ([]storage.Activity, error)
@@ -193,17 +192,7 @@ func New(cfg Config) job.Handler {
 			// these inputs.
 			return stageResultJSON(rawCov, published.AsOfDay, published.CoverageFrom, published.CoverageTo), nil
 		}
-		if published != nil && !j.Managed {
-			// A changed input revision supersedes the old result: flag it
-			// stale — its true as-of stays readable until this run lands.
-			if err := cfg.Store.MarkOnboardingRecentAnalysisStale(ctx, sess.SessionID, true); err != nil {
-				return "", err
-			}
-		}
-
-		if j.Managed {
-			ctx = storage.WithManagedOnboardingAnalysisInputs(ctx, fromDay, asOfDay, sess.AnchorDay, fingerprint)
-		}
+		ctx = storage.WithManagedOnboardingAnalysisInputs(ctx, fromDay, asOfDay, sess.AnchorDay, fingerprint)
 
 		// Run the canonical analysis steps against the pinned inputs.
 		domains := map[string]domainOutcome{}
@@ -261,20 +250,8 @@ func New(cfg Config) job.Handler {
 			s := string(b)
 			row.DomainsJSON = &s
 		}
-		var publishErr error
-		if j.Managed {
-			managed, ok := cfg.Store.(interface {
-				PublishManagedRecentAnalysis(context.Context, *job.Job, int64, string, *storage.OnboardingRecentAnalysis) error
-			})
-			if !ok {
-				return "", job.NewPermanentError("bad_wiring", errors.New("managed analysis publication unavailable"))
-			}
-			publishErr = managed.PublishManagedRecentAnalysis(ctx, j, sess.BindingRevision, fromDay, row)
-		} else {
-			publishErr = cfg.Store.UpsertOnboardingRecentAnalysis(ctx, row)
-		}
-		if publishErr != nil {
-			return "", publishErr
+		if err := cfg.Store.PublishManagedRecentAnalysis(ctx, j, sess.BindingRevision, fromDay, row); err != nil {
+			return "", err
 		}
 		_ = hb("analysis", 100)
 

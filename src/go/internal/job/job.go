@@ -116,7 +116,6 @@ type PipelineStep struct {
 	JobType           string `json:"job_type"`
 	Status            Status `json:"status"`
 	JobID             string `json:"job_id"`
-	LegacyJobID       string `json:"legacy_job_id,omitempty"`
 	ContinueOnFailure bool   `json:"continue_on_failure,omitempty"`
 	Outcome           string `json:"outcome,omitempty"`
 	Reason            string `json:"reason,omitempty"`

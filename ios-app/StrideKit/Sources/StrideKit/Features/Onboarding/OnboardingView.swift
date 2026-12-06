@@ -62,11 +62,7 @@ public struct OnboardingView: View {
                 WatchStepView(model: model, theme: theme)
             }
         case .sync:
-            if model.sessionMode {
-                SessionSubmitStepView(model: model, theme: theme)
-            } else {
-                SyncStepView(model: model, theme: theme)
-            }
+            SessionSubmitStepView(model: model, theme: theme)
         case .ready:
             ReadyStepView(model: model, theme: theme)
         }
@@ -382,12 +378,6 @@ private struct WatchStepView: View {
     }
 }
 
-// MARK: - 第三步：session 提交（devops#1016，双开关开时的同步步）
-
-/// session 模式的提交步（Web SessionSubmitStep 等价）：不起旧管线、不显示
-/// 六步百分比——只请服务端原子创建/认领 session，shell_ready（session 与
-/// 派发记录均已持久化）确认后 profile-only 完成并自动进首页，进度交给
-/// 全局 banner。确认前不宣称后台在同步（创建失败不假报运行中）。
 private struct SessionSubmitStepView: View {
     @Bindable var model: OnboardingModel
     let theme: any Theme
@@ -418,9 +408,9 @@ private struct SessionSubmitStepView: View {
             VStack(spacing: theme.space(.md)) {
                 submitRow(
                     title: "创建首次同步任务",
-                    status: createFailed ? "失败" : (model.sessionPhase == .creating ? "进行中" : "已就绪"),
+                    status: createFailed ? "失败" : (model.sessionPhase == .creating || model.sessionPhase == .adopting ? "进行中" : "已就绪"),
                     failed: createFailed,
-                    active: model.sessionPhase == .creating,
+                    active: model.sessionPhase == .creating || model.sessionPhase == .adopting,
                     detail: "服务端原子创建或复用你当前手表绑定的同步任务",
                     theme: theme
                 )
@@ -491,8 +481,8 @@ private struct SessionSubmitStepView: View {
 
     private var subtitle: String {
         switch model.sessionPhase {
-        case .createFailed: "后台没有正在运行的同步任务，不会重复导入数据。"
-        case .adopting: "正在接管已有的首次同步任务，进度不会丢失。"
+        case .createFailed: "暂时无法确认同步是否启动，可以安全重试。"
+        case .adopting: "正在确认首次同步任务的状态。"
         default: "已创建可靠的首次同步任务后即进入首页；近期数据会率先可用，历史数据在后台补齐。"
         }
     }
@@ -522,68 +512,6 @@ private struct SessionSubmitStepView: View {
         .padding(theme.space(.md))
         .background(RoundedRectangle(cornerRadius: theme.radius(.md)).fill(theme.surface))
         .overlay(RoundedRectangle(cornerRadius: theme.radius(.md)).stroke(theme.border))
-    }
-}
-
-// MARK: - 第三步：同步（可跳过，旧 full-run 管线）
-
-private struct SyncStepView: View {
-    @Bindable var model: OnboardingModel
-    let theme: any Theme
-
-    var body: some View {
-        let hasError = model.syncError != nil
-        VStack(spacing: theme.space(.xl)) {
-            StepBadge(index: 3, name: "同步", theme: theme)
-
-            Text(model.syncPending ? "还在同步中" : "正在准备你的训练数据")
-                .font(theme.font(.fs22, weight: .bold))
-                .foregroundStyle(theme.foreground)
-            Text(model.syncPending
-                 ? "数据量大时会久一些，下次进来会自动接着同步"
-                 : "首次同步会拉取历史训练并计算能力基线，通常需要十几分钟")
-                .font(theme.font(.fs13))
-                .foregroundStyle(theme.muted)
-                .multilineTextAlignment(.center)
-
-            Text(model.syncError ?? model.syncText)
-                .font(model.syncError == nil ? theme.font(.fs15, weight: GeistWeight.medium) : theme.font(.fs13))
-                .foregroundStyle(model.syncError == nil ? theme.foreground : theme.danger)
-                .multilineTextAlignment(.center)
-
-            if model.syncError == nil {
-                ProgressView(value: Double(model.percent) / 100)
-                    .tint(theme.accent)
-                Text("\(model.percent)%")
-                    .font(theme.font(.fs13, weight: .regular, mono: true))
-                    .foregroundStyle(theme.muted)
-            }
-
-            if hasError {
-                Button {
-                    Task { await model.retrySync() }
-                } label: {
-                    Text("重试")
-                        .font(theme.font(.fs15, weight: .medium))
-                        .foregroundStyle(theme.onAccent)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, theme.space(.md))
-                        .background(RoundedRectangle(cornerRadius: theme.radius(.md)).fill(theme.accent))
-                }
-                .buttonStyle(.plain)
-            }
-
-            Button {
-                model.skipToHome()
-            } label: {
-                Text(hasError ? "稍后再说，先逛逛" : "先进入首页")
-                    .font(theme.font(.fs14))
-                    .foregroundStyle(theme.muted)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(theme.space(.xxl))
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 

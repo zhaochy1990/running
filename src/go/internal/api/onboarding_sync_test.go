@@ -120,7 +120,7 @@ func (h *onboardingSyncHarness) do(method, path, body string, headers map[string
 
 func TestOnboardingSync_Gating(t *testing.T) {
 	// Master switch off → the original disable semantics.
-	h := newOnboardingSyncHarness(t, FeatureConfig{SyncDataAtOnboarding: false, OnboardingSyncSession: true}, "coros")
+	h := newOnboardingSyncHarness(t, FeatureConfig{SyncDataAtOnboarding: false}, "coros")
 	if w := h.do(http.MethodPost, "/api/users/me/onboarding/sync", "", h.bearer(t, testSub)); w.Code != http.StatusForbidden {
 		t.Fatalf("master off POST: code = %d, want 403", w.Code)
 	}
@@ -128,14 +128,8 @@ func TestOnboardingSync_Gating(t *testing.T) {
 		t.Fatalf("master off GET: code = %d, want 403", w.Code)
 	}
 
-	// Rollout switch off (master on) → 403 not_enabled.
-	h2 := newOnboardingSyncHarness(t, FeatureConfig{SyncDataAtOnboarding: true, OnboardingSyncSession: false}, "coros")
-	if w := h2.do(http.MethodPost, "/api/users/me/onboarding/sync", "", h2.bearer(t, testSub)); w.Code != http.StatusForbidden {
-		t.Fatalf("rollout off POST: code = %d, want 403", w.Code)
-	}
-
 	// Auth tier: no token 401, internal token 401 (me endpoints).
-	h3 := newOnboardingSyncHarness(t, FeatureConfig{SyncDataAtOnboarding: true, OnboardingSyncSession: true}, "coros")
+	h3 := newOnboardingSyncHarness(t, FeatureConfig{SyncDataAtOnboarding: true}, "coros")
 	if w := h3.do(http.MethodPost, "/api/users/me/onboarding/sync", "", nil); w.Code != http.StatusUnauthorized {
 		t.Fatalf("no token: code = %d, want 401", w.Code)
 	}
@@ -144,7 +138,7 @@ func TestOnboardingSync_Gating(t *testing.T) {
 	}
 
 	// Capability: no bound provider → 409 no_watch_provider, nothing claimed.
-	h4 := newOnboardingSyncHarness(t, FeatureConfig{SyncDataAtOnboarding: true, OnboardingSyncSession: true}, "")
+	h4 := newOnboardingSyncHarness(t, FeatureConfig{SyncDataAtOnboarding: true}, "")
 	if w := h4.do(http.MethodPost, "/api/users/me/onboarding/sync", "", h4.bearer(t, testSub)); w.Code != http.StatusConflict {
 		t.Fatalf("no provider: code = %d, want 409", w.Code)
 	}
@@ -154,7 +148,7 @@ func TestOnboardingSync_Gating(t *testing.T) {
 }
 
 func TestOnboardingSync_PostCreatesAndGetIsReadOnly(t *testing.T) {
-	h := newOnboardingSyncHarness(t, FeatureConfig{SyncDataAtOnboarding: true, OnboardingSyncSession: true}, "coros")
+	h := newOnboardingSyncHarness(t, FeatureConfig{SyncDataAtOnboarding: true}, "coros")
 
 	w := h.do(http.MethodPost, "/api/users/me/onboarding/sync", `{}`, h.bearer(t, testSub))
 	if w.Code != http.StatusOK {
@@ -183,7 +177,7 @@ func TestOnboardingSync_PostCreatesAndGetIsReadOnly(t *testing.T) {
 	}
 
 	// GET before any session → 404 no_session.
-	h5 := newOnboardingSyncHarness(t, FeatureConfig{SyncDataAtOnboarding: true, OnboardingSyncSession: true}, "coros")
+	h5 := newOnboardingSyncHarness(t, FeatureConfig{SyncDataAtOnboarding: true}, "coros")
 	h5.sessions.viewErr = onboardingsync.ErrNoSession
 	if w := h5.do(http.MethodGet, "/api/users/me/onboarding/sync", "", h5.bearer(t, testSub)); w.Code != http.StatusNotFound {
 		t.Fatalf("no session GET: code = %d, want 404", w.Code)
@@ -191,7 +185,7 @@ func TestOnboardingSync_PostCreatesAndGetIsReadOnly(t *testing.T) {
 }
 
 func TestOnboardingSync_RetryRouting(t *testing.T) {
-	h := newOnboardingSyncHarness(t, FeatureConfig{SyncDataAtOnboarding: true, OnboardingSyncSession: true}, "coros")
+	h := newOnboardingSyncHarness(t, FeatureConfig{SyncDataAtOnboarding: true}, "coros")
 	if w := h.do(http.MethodPost, "/api/users/me/onboarding/sync", `{"retry":true}`, h.bearer(t, testSub)); w.Code != http.StatusOK {
 		t.Fatalf("retry POST: code = %d, want 200", w.Code)
 	}
@@ -200,7 +194,7 @@ func TestOnboardingSync_RetryRouting(t *testing.T) {
 	}
 
 	// A malformed body is rejected.
-	h6 := newOnboardingSyncHarness(t, FeatureConfig{SyncDataAtOnboarding: true, OnboardingSyncSession: true}, "coros")
+	h6 := newOnboardingSyncHarness(t, FeatureConfig{SyncDataAtOnboarding: true}, "coros")
 	if w := h6.do(http.MethodPost, "/api/users/me/onboarding/sync", `{`, h6.bearer(t, testSub)); w.Code != http.StatusBadRequest {
 		t.Fatalf("malformed body: code = %d, want 400", w.Code)
 	}
@@ -209,7 +203,7 @@ func TestOnboardingSync_RetryRouting(t *testing.T) {
 // The fake's View result must round-trip through the real handler unchanged —
 // pin the JSON shape the clients (T10-T12) will code against.
 func TestOnboardingSync_ViewJSONShape(t *testing.T) {
-	h := newOnboardingSyncHarness(t, FeatureConfig{SyncDataAtOnboarding: true, OnboardingSyncSession: true}, "coros")
+	h := newOnboardingSyncHarness(t, FeatureConfig{SyncDataAtOnboarding: true}, "coros")
 	h.sessions.view.DispatchGeneration = 16
 	h.sessions.view.RetryCount = 16
 	w := h.do(http.MethodGet, "/api/users/me/onboarding/sync", "", h.bearer(t, testSub))

@@ -73,11 +73,11 @@ describe("api 401-refresh", () => {
     expect(refreshMock).not.toHaveBeenCalled();
   });
 
-  it("posts a completed pipeline run when finalizing onboarding", async () => {
+  it("completes onboarding with the saved profile", async () => {
     const fetchMock = vi.fn().mockResolvedValueOnce(resp(200, { state: "complete" }));
     vi.stubGlobal("fetch", fetchMock);
 
-    await expect(postOnboardingComplete("run-123")).resolves.toEqual({
+    await expect(postOnboardingComplete()).resolves.toEqual({
       ok: true,
       status: 200,
       data: { state: "complete" },
@@ -87,7 +87,7 @@ describe("api 401-refresh", () => {
       expect.objectContaining({
         method: "POST",
         headers: expect.objectContaining({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ run_id: "run-123" }),
+        body: JSON.stringify({}),
       }),
     );
   });
@@ -124,14 +124,14 @@ describe("api 401-refresh", () => {
     vi.stubGlobal("fetch", fetchMock);
     refreshMock.mockResolvedValueOnce(undefined);
 
-    const out = await postOnboardingComplete("run-123");
+    const out = await postOnboardingComplete();
     expect(out).toEqual({ ok: true, status: 200, data: { state: "done" } });
     expect(fetchMock).toHaveBeenCalledTimes(2);
     for (const [url, init] of fetchMock.mock.calls) {
       expect(url).toBe("/api/users/me/onboarding/complete");
       expect(init.method).toBe("POST");
       expect(init.headers).toMatchObject({ "Content-Type": "application/json" });
-      expect(init.body).toBe(JSON.stringify({ run_id: "run-123" }));
+      expect(init.body).toBe(JSON.stringify({}));
     }
   });
 

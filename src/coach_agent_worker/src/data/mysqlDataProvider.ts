@@ -28,10 +28,9 @@ import type {
   RunningCalibration,
   StrengthRecordSummary,
   SyncCoverage,
-  SyncDispatchRow,
+  SyncPipelineSnapshot,
   SyncReadiness,
   SyncRecentAnalysisRow,
-  SyncSessionRow,
   SyncStageCoverageRow,
   UserInjury,
   UserProfile,
@@ -46,13 +45,22 @@ import type { Pool, RowDataPacket } from "mysql2/promise";
 import { z } from "zod";
 import type { MySqlConfig } from "../config.js";
 import { createStridePool } from "../db/mysql.js";
-import { GoJobClient } from "../goClient/jobClient.js";
 import policyContract from "./calibrationPolicyContract.json" with { type: "json" };
 
 const logger = getLogger("coach:activityDetails");
 type GoActivityAPI = { baseUrl: string; internalToken: string };
 // Mirrors Go's strength activity filter in storage/activity_read.go.
 const WATCH_STRENGTH_PREDICATE = "(a.sport_type IN (402, 800) OR a.sport = 'strength' OR lower(coalesce(a.sport_name, '')) LIKE '%strength%')";
+const onboardingPipelineSteps = z.array(
+  z.object({
+    name: z.string(),
+    status: z.string(),
+    outcome: z.string().optional(),
+    retry_generation: z.number().int().optional(),
+    error_code: z.string().optional(),
+    error_message: z.string().optional(),
+  }),
+);
 const manualStrengthActions = z.array(
   z.object({
     name: z.string(),
@@ -940,57 +948,71 @@ export class MySqlDataProvider implements DataProvider {
     };
   }
 
-  /**
-   * 首次同步覆盖快照（devops#1013）：只读 Go-owned onboarding sync 四张表，
-   * 推导交给 @stride/coach-agent 的 deriveSyncCoverage（与 Go GET view 同语义）。
-   * 无 session（老用户 / 分阶段同步未开）返回 null——null ≠ 数据不存在。
-   */
   async getSyncCoverage(userId: string): Promise<SyncCoverage | null> {
-    const [sessionRows] = await this.pool.query<RowDataPacket[]>(
-      `SELECT session_id, provider, binding_revision, anchor_day, state, shell_ready, last_error, updated_at, created_at, historical_analysis_reason
-         FROM onboarding_sync_sessions
-        WHERE user_id = ? AND state <> 'superseded'
-        ORDER BY created_at DESC
+    const [pipelineRows] = await this.pool.query<RowDataPacket[]>(
+      `SELECT i.run_id AS initial_run_id, w.provider, w.revision AS binding_revision,
+              JSON_UNQUOTE(JSON_EXTRACT(i.input_json, '$.anchor_day')) AS anchor_day,
+              CASE
+                WHEN COALESCE(b.status, i.status) = 'failed' THEN 'failed'
+                WHEN COALESCE(b.status, i.status) = 'done' AND (b.outcome = 'completed_with_gaps' OR i.outcome = 'completed_with_gaps') THEN 'completed_with_gaps'
+                WHEN COALESCE(b.status, i.status) = 'done' THEN 'completed'
+                ELSE 'running'
+              END AS state,
+              COALESCE(b.status IN ('queued', 'running'), FALSE) AS backfill_running,
+              CASE WHEN COALESCE(b.status, i.status) = 'failed' THEN COALESCE(b.error_message, i.error_message) ELSE NULL END AS last_error,
+              COALESCE(b.updated_at, i.updated_at) AS updated_at, i.created_at,
+              i.steps_json AS initial_steps, b.steps_json AS backfill_steps
+         FROM pipeline_runs i
+         JOIN watch_binding_state w ON w.user_id = i.user_id AND w.provider IS NOT NULL
+         LEFT JOIN pipeline_runs b
+           ON b.parent_run_id = i.run_id AND b.user_id = i.user_id AND b.name = 'onboarding_backfill' AND b.managed = TRUE
+        WHERE i.user_id = ? AND i.name = 'onboarding_initial_sync' AND i.managed = TRUE
+          AND i.idempotency_key = CONCAT('onboarding_initial_sync:', w.revision)
+          AND COALESCE(i.outcome, '') <> 'superseded' AND COALESCE(b.outcome, '') <> 'superseded'
         LIMIT 1`,
       [userId],
     );
-    const sessionRow = sessionRows[0] as (SyncSessionRow & { created_at: Date }) | undefined;
-    if (!sessionRow) return null;
-    const sessionId = sessionRow.session_id;
-    const [coverageRows, dispatchRows, analysisRows] = await Promise.all([
+    const pipeline = pipelineRows[0] as
+      | (SyncPipelineSnapshot & {
+          created_at: Date;
+          initial_steps: string;
+          backfill_steps: string | null;
+        })
+      | undefined;
+    if (!pipeline) return null;
+    const steps = [pipeline.initial_steps, pipeline.backfill_steps].flatMap((source) => (source ? onboardingPipelineSteps.parse(JSON.parse(source)) : []));
+    const [coverageRows, analysisRows] = await Promise.all([
       this.pool.query<RowDataPacket[]>(
         `SELECT stage, status, target_from, target_to, scanned_from, scanned_to,
-                observed_from, observed_to, gaps_json, last_error
+                observed_from, observed_to,
+                CASE WHEN gaps_json = 'null' AND gaps_json_overflow IS NOT NULL THEN gaps_json_overflow ELSE gaps_json END AS gaps_json,
+                last_error
            FROM onboarding_sync_stage_coverage
           WHERE session_id = ?
           ORDER BY stage ASC`,
-        [sessionId],
+        [pipeline.initial_run_id],
       ),
-      this.pool.query<RowDataPacket[]>(`SELECT stage, status FROM onboarding_sync_dispatches WHERE session_id = ?`, [sessionId]),
       this.pool.query<RowDataPacket[]>(
         `SELECT as_of_day, status, stale, domains_json, coverage_from, coverage_to, input_fingerprint, computed_at
            FROM onboarding_recent_analysis
           WHERE session_id = ?
           LIMIT 1`,
-        [sessionId],
+        [pipeline.initial_run_id],
       ),
     ]);
-    const analysisRow = analysisRows[0][0] as SyncRecentAnalysisRow | undefined;
+    const analysis = analysisRows[0][0] as SyncRecentAnalysisRow | undefined;
     const coverage = coverageRows[0] as unknown as SyncStageCoverageRow[];
-    const historical = await this.readHistoricalSyncAnalysis(userId, sessionRow, coverage, analysisRow);
-    return deriveSyncCoverage(sessionRow, coverage, dispatchRows[0] as unknown as SyncDispatchRow[], analysisRow ?? null, historical);
+    const metrics = steps.find((step) => step.name === "historical_metrics");
+    const historical =
+      metrics?.status === "done" && metrics.outcome !== "skipped" ? await this.readHistoricalSyncAnalysis(userId, pipeline, analysis) : undefined;
+    return deriveSyncCoverage(pipeline, coverage, steps, analysis ?? null, historical);
   }
 
-  // Mirror Go's read-only projection from frozen and published runs. The old
-  // recent snapshot remains intact, including its own as-of day and gaps.
   private async readHistoricalSyncAnalysis(
     userId: string,
-    session: SyncSessionRow & { created_at: Date },
-    coverage: SyncStageCoverageRow[],
+    pipeline: SyncPipelineSnapshot & { created_at: Date },
     analysis: SyncRecentAnalysisRow | undefined,
   ): Promise<Parameters<typeof deriveSyncCoverage>[4]> {
-    const terminal = (stage: string) => coverage.some((row) => row.stage === stage && (row.status === "completed" || row.status === "completed_with_gaps"));
-    if (!terminal("historical_raw")) return undefined;
     const [runs] = await this.pool.query<RowDataPacket[]>(
       `SELECT m.run_id, m.state, m.published_at, m.analysis_as_of_day, m.target_from_day, m.target_to_day
          FROM historical_metrics_recompute_runs AS m
@@ -1003,7 +1025,7 @@ export class MySqlDataProvider implements DataProvider {
           AND m.published_at IS NOT NULL AND m.output_fingerprint IS NOT NULL
           AND m.user_id = ? AND m.binding_revision = ? AND m.created_at >= ?
         ORDER BY m.published_at DESC, m.run_id DESC LIMIT 1`,
-      [userId, session.binding_revision, session.created_at],
+      [userId, pipeline.binding_revision, pipeline.created_at],
     );
     const run = runs[0];
     if (run) {
@@ -1053,28 +1075,7 @@ export class MySqlDataProvider implements DataProvider {
         },
       };
     }
-    if (!terminal("auxiliary") || session.historical_analysis_reason) return undefined;
-    const [runsInProgress] = await this.pool.query<RowDataPacket[]>(
-      `SELECT last_job_id, updated_at FROM historical_recompute_runs
-        WHERE user_id = ? AND binding_revision = ? AND created_at >= ? AND state IN ('pending', 'running')
-        UNION ALL
-        SELECT last_job_id, updated_at FROM historical_metrics_recompute_runs
-        WHERE user_id = ? AND binding_revision = ? AND created_at >= ? AND state IN ('pending', 'running')`,
-      [userId, session.binding_revision, session.created_at, userId, session.binding_revision, session.created_at],
-    );
-    const cutoff = Date.now() - 15 * 60 * 1000;
-    if (runsInProgress.some((candidate) => new Date(candidate.updated_at).getTime() >= cutoff)) return { readiness: "running" };
-    const jobIDs = runsInProgress.flatMap((candidate) => (typeof candidate.last_job_id === "string" ? [candidate.last_job_id] : []));
-    if (!this.goAPI?.internalToken || jobIDs.length === 0) return { readiness: "pending" };
-
-    // Go owns job state. Check its lease when a real chunk outlives the
-    // checkpoint freshness window (including manual runs with auto disabled).
-    const jobs = new GoJobClient(this.goAPI.baseUrl, this.goAPI.internalToken, (input, options) =>
-      fetch(input, { ...options, redirect: "error", signal: AbortSignal.timeout(3_000) }),
-    );
-    const observed = await Promise.all(jobIDs.map((id) => jobs.get(id).catch(() => null)));
-    const active = observed.some((job) => job?.userId === userId && job.status === "running" && (job.heartbeatAt ?? job.updatedAt).getTime() >= cutoff);
-    return { readiness: active ? "running" : "pending" };
+    return undefined;
   }
 
   /** Release the pool — only if this provider opened it via `create()`. */

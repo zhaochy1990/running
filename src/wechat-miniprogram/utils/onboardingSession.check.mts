@@ -4,6 +4,7 @@
  */
 import {
   READINESS_SUMMARY,
+  canRetryOnboardingSync,
   gapText,
   historicalAnalysisLabel,
   isSessionTerminal,
@@ -25,7 +26,6 @@ function eq(actual: unknown, expected: unknown, what: string): void {
 }
 
 // —— 状态文案：与 Web sessionModel.ts 一一对应（两端契约）——
-eq(sessionStateLabel('waiting_legacy'), '接管已有同步任务', 'waiting_legacy label');
 eq(sessionStateLabel('dispatching'), '正在启动同步', 'dispatching label');
 eq(sessionStateLabel('running'), '同步进行中', 'running label');
 eq(sessionStateLabel('failed'), '同步失败', 'failed label');
@@ -38,7 +38,7 @@ eq(sessionStateLabel('weird_future_state'), 'weird_future_state', 'unknown state
 for (const s of ['completed', 'completed_with_gaps', 'failed', 'superseded']) {
   eq(isSessionTerminal(s), true, `${s} is terminal`);
 }
-for (const s of ['waiting_legacy', 'dispatching', 'running']) {
+for (const s of ['dispatching', 'running']) {
   eq(isSessionTerminal(s), false, `${s} is not terminal`);
 }
 
@@ -116,6 +116,13 @@ const view: OnboardingSyncView = {
   updated_at: '2026-11-17T00:10:00Z',
 };
 
+eq(canRetryOnboardingSync(view), true, 'failed sync can be retried');
+eq(canRetryOnboardingSync({ ...view, state: 'completed_with_gaps', readiness: { ...view.readiness, auxiliary: 'failed' } }), true, 'optional route-shape failure can be retried');
+eq(canRetryOnboardingSync({ ...view, state: 'completed_with_gaps', stages: [view.stages[0]], readiness: { ...view.readiness, historical_data: 'ready_with_gaps' } }), false, 'provider coverage gaps cannot be retried');
+eq(canRetryOnboardingSync({ ...view, state: 'completed' }), false, 'complete sync cannot be retried');
+eq(canRetryOnboardingSync({ ...view, state: 'running' }), false, 'running sync cannot be retried');
+eq(canRetryOnboardingSync({ ...view, state: 'superseded' }), false, 'replaced binding cannot be retried');
+
 const vm = toSyncStatusViewModel(view);
 eq(vm.stateText, '同步失败', 'vm state text');
 eq(vm.tone, 'bad', 'vm failed tone');
@@ -156,7 +163,7 @@ eq(runningVm.errorText, '', 'running no error');
 const unknownStage = { ...view, stages: [{ ...view.stages[0], stage: 'future_stage' }] } as OnboardingSyncView;
 eq(toSyncStatusViewModel(unknownStage).stages[0].label, 'future_stage', 'unknown stage falls back to raw name');
 
-// —— 提交步文案：创建失败不许假报后台在跑；接管与链路失败各有准确说法 ——
+// —— 提交步文案：创建失败不许假报后台在跑；确认与链路失败各有准确说法 ——
 eq(
   sessionStepTexts('creating', 'create', false).title,
   '正在准备你的训练数据',
@@ -168,9 +175,9 @@ eq(
   'creating subtitle promises home entry after recent data is ready',
 );
 eq(
-  sessionStepTexts('adopting', 'create', false).title,
-  '正在接管已有同步任务',
-  'adopting title',
+  sessionStepTexts('confirming', 'create', false).title,
+  '正在确认首次同步任务',
+  'confirming title',
 );
 // preparing（用户拍板 11-17）：onboarding 内等近 90 天数据，历史明确说后台补。
 const preparing = sessionStepTexts('preparing', 'sync', false);
@@ -220,10 +227,10 @@ eq(
 );
 const createFailed = sessionStepTexts('creating', 'create', true);
 eq(createFailed.title, '同步任务创建失败', 'create-failed title');
-eq(createFailed.subtitle, '后台没有正在运行的同步任务，不会重复导入数据', 'create-failed must not claim background sync');
+eq(createFailed.subtitle, '暂时无法确认同步是否启动，可以安全重试', 'create-failed must not claim background sync');
 eq(createFailed.retryLabel, '重试创建', 'create-failed retry label');
 eq(createFailed.progressText, '', 'create-failed hides progress card');
-const syncFailed = sessionStepTexts('adopting', 'sync', true);
+const syncFailed = sessionStepTexts('confirming', 'sync', true);
 eq(syncFailed.title, '同步失败', 'sync-failed title');
 eq(syncFailed.subtitle, '已完成的范围不会丢失；重试只恢复失败项，不重复导入', 'sync-failed keeps completed ranges');
 eq(syncFailed.retryLabel, '重试失败项', 'sync-failed retry label');

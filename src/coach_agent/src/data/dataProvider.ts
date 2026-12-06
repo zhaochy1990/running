@@ -32,11 +32,6 @@ export interface DataProvider {
   searchRaceCalendar(options: RaceCalendarSearchQuery): Promise<RaceCalendarSummary[]>;
   /** 运动员成绩基线（race_predictions + ability L4 + running_calibration）的有界聚合。 */
   getPerformanceBaseline(userId: string, asOfDate: string): Promise<PerformanceBaseline>;
-  /**
-   * 首次同步 session 的覆盖快照（devops#1013）：原始/分析覆盖、as-of、
-   * revision、gaps 与 pending/partial/unavailable。无 session 返回 null——
-   * 老用户或分阶段同步未开（rollout 默认关），null 绝不能当作「数据不存在」。
-   */
   getSyncCoverage(userId: string): Promise<SyncCoverage | null>;
 }
 
@@ -48,10 +43,11 @@ export const SYNC_READINESS_VALUES = ["not_started", "pending", "running", "read
 /** 就绪级别，与 Go onboardingsync.Readiness 词汇一致。 */
 export type SyncReadiness = (typeof SYNC_READINESS_VALUES)[number];
 
-/** 一段永久缺口：厂商确认不可获取的区间（上海自然日）。 */
 export interface SyncStageGap {
   from: string;
   to: string;
+  kind?: "empty" | "transient" | "unavailable";
+  channel?: string;
   reason?: string;
 }
 
@@ -96,14 +92,11 @@ export interface SyncCoverageReadiness {
   auxiliary: SyncReadiness;
 }
 
-/** 用户当前（非 superseded）首次同步 session 的覆盖快照；无 session = null。 */
 export interface SyncCoverage {
   sessionId: string;
-  /** dispatching | running | waiting_legacy | completed | completed_with_gaps | failed */
   state: string;
   provider: string;
   bindingRevision: number;
-  /** session 固定的扫描锚定日（上海自然日），与分析 as-of 分开。 */
   anchorDay: string;
   error: string | null;
   stages: SyncStageCoverage[];

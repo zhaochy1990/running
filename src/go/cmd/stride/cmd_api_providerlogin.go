@@ -14,14 +14,15 @@ import (
 // watch adapter via the registry and calling Login. Keeping it in the command
 // layer keeps the api package free of provider/registry imports (ADR 0013).
 type providerLoginAdapter struct {
-	store *storage.Store
-	delay time.Duration
+	store      *storage.Store
+	delay      time.Duration
+	onboarding storage.WatchLoginOnboarding
 }
 
 func (a providerLoginAdapter) Login(
 	ctx context.Context, providerName, userID, email, password, region string,
 ) (api.WatchLoginResult, error) {
-	p, err := registry.BuildForWatchLogin(providerName, a.store, a.delay)
+	p, err := registry.BuildForWatchLogin(providerName, a.store, a.delay, a.onboarding)
 	if err != nil {
 		return api.WatchLoginResult{}, err
 	}

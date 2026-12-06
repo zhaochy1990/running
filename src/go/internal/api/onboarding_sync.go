@@ -1,15 +1,3 @@
-// onboarding_sync.go is the first-sync session endpoint set (devops#1006,
-// epic devops#1004 T02): POST /api/users/me/onboarding/sync atomically creates
-// or claims the caller's session for their current watch binding, and GET
-// /api/users/me/onboarding/sync serves the strictly read-only readiness view.
-//
-// Gating follows the epic's rollout contract: the sync-data-at-onboarding
-// master switch AND the new onboarding-sync-session rollout switch must both
-// be on (turning the master off keeps the original disable semantics), the
-// caller must be a user-tier JWT ("me" only — a client can never name another
-// user, window, or concurrency), and the user must have a bound provider.
-// Window sizes and stage dispatch are server decisions; the only client input
-// is the optional retry flag.
 package api
 
 import (
@@ -75,10 +63,6 @@ func (o *onboardingSyncRoutes) gate(c *gin.Context) bool {
 		c.JSON(http.StatusForbidden, errorResponse{Error: "sync_disabled"})
 		return false
 	}
-	if !o.features.OnboardingSyncSession {
-		c.JSON(http.StatusForbidden, errorResponse{Error: "onboarding_sync_not_enabled"})
-		return false
-	}
 	return true
 }
 
@@ -92,7 +76,6 @@ type onboardingSyncPostInput struct {
 // postSync godoc
 //
 //	@Summary		Create or claim the current user's first-sync session
-//	@Description	Atomically creates (or, for a repeat request on the same watch binding, claims) the caller's first-sync session and durably records its stage dispatch intent. Returns shell_ready=true ONLY when the session and its reliable dispatch records are persisted. Concurrent clients on the same binding always resolve to the same session; a rebind supersedes the old session. An in-flight legacy full sync is adopted (waited on and reconciled), never duplicated. body {"retry":true} re-dispatches only unfinished work of the existing session — successfully fetched ranges are reused, never re-pulled. Requires the sync master switch and the onboarding-sync-session rollout switch.
 //	@Tags			onboarding
 //	@Accept			json
 //	@Produce		json

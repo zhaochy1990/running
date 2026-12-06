@@ -289,12 +289,6 @@
   transition: width 0.4s ease;
 }
 
-.ob-progress__hint {
-  margin-top: 20rpx;
-  font-size: 24rpx;
-  color: var(--color-text-muted);
-}
-
 /* ---------- 跳过 / 主按钮 ---------- */
 
 .ob-skip {

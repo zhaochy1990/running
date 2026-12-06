@@ -7,32 +7,19 @@
 // 每次回来都按 profile_ready / watch_ready 重新落到该去的那一步。
 // 资料已齐但完成标记没写上（比如上次 complete 请求失败）会补一次，自愈。
 //
-// 同步步有两条互斥路径（devops#1015 / epic devops#1004），由 profile features
-// 双开关决定（见 services/onboarding-sync.ts 与 services/onboarding.ts 头注释）：
-//   - session（新）：POST 创建/认领可靠后即进首页，进度交首页状态卡，不等同步。
-//   - legacy（旧 full-run）：本地指针 + 认领别端 run + 幂等键，页面轮询到终态。
-
-import {
-  completeOnboarding,
-  ensureSync,
-  getOnboardingStatus,
-  retrySync,
-  type SyncResult,
-} from '../../services/onboarding';
+import { completeOnboarding, getOnboardingStatus } from '../../services/onboarding';
 import {
   createOrClaimOnboardingSyncSession,
   getOnboardingSyncSession,
   isNoWatchProvider,
-  isSessionEntryUnavailable,
+  isOnboardingSyncDisabled,
   retryOnboardingSyncSession,
   type OnboardingSyncView,
 } from '../../services/onboarding-sync';
 import { postMyProfile, updateProfile, uploadAvatar } from '../../services/profile';
 import { watchLogin, type WatchProvider } from '../../services/watch';
-import { pollPipeline, type PollPipelineHandle } from '../../services/sync';
 import { SESSION_POLL_MS, gapText, recentProgressText, sessionStepTexts } from '../../utils/onboardingSession';
 import { getActivities } from '../../services/activities';
-import { describeRun } from '../../utils/onboardingSteps';
 import {
   AGE_OPTIONS,
   AGE_VALUES,
@@ -50,13 +37,7 @@ import { defaultShareAppMessage, defaultShareTimeline } from '../../utils/share'
 
 type Step = 'loading' | 'profile' | 'watch' | 'sync' | 'ready';
 
-/** 同步步的入口模式：session（新，双开关开）或 legacy（旧 full-run，兼容路径）。 */
-type SyncMode = 'legacy' | 'session';
-
-/** session 模式的提交阶段：creating = POST 创建/认领中；adopting = 等 shell_ready
- * （接管在途旧 run）；preparing = 等 recent_data 就绪（用户拍板 11-17：onboarding
- * 内等近 90 天数据再进首页，历史继续后台补）。 */
-type SessionPhase = 'creating' | 'adopting' | 'preparing';
+type SessionPhase = 'creating' | 'confirming' | 'preparing';
 
 /** 等 recent_data（近 90 天活动+健康）就绪的软上限：超时放行进首页，绝不无限等
  * （厂商慢/数据量大时由后台继续补，实测 3 年历史用户 ~23s）。 */
@@ -80,8 +61,6 @@ const REGION_OPTIONS = ['中国区', '国际区'];
 
 interface OnboardingPageData {
   step: Step;
-  /** 同步入脚模式（refresh 时按 features 双开关决定；session 提交中 403 会切回 legacy）。 */
-  syncMode: SyncMode;
   // —— 资料步 ——
   avatarUrl: string;
   nickname: string;
@@ -104,18 +83,13 @@ interface OnboardingPageData {
   connecting: boolean;
   watchError: string;
   // —— 同步步 ——
-  syncText: string;
-  percent: number;
   syncError: string;
-  /** 轮询到达上限但 run 还在跑（不是失败） */
-  syncPending: boolean;
   // —— session 模式提交步文案（sessionStepTexts 产出，WXML 只渲染不拼逻辑）——
   sessionTitle: string;
   sessionSubtitle: string;
   sessionProgressText: string;
   /** 失败时的重试按钮文案；进行中为空串（按钮不渲染） */
   sessionRetryLabel: string;
-  /** preparing 进度（recent_raw 覆盖比例 0-95，复用 legacy 的进度条样式） */
   sessionPercent: number;
 }
 
@@ -143,24 +117,16 @@ interface OnboardingPageHandlers {
   onConnect(): Promise<void>;
   onSkipWatch(): void;
   // 同步步
-  applySyncResult(res: SyncResult): Promise<void>;
-  startPolling(runId: string): void;
   onRetrySync(): Promise<void>;
-  cancelPoll(): void;
   currentUserId(): string;
   goHome(): void;
-  // session 模式
   applySessionSync(retry?: boolean): Promise<void>;
-  applyLegacySync(): Promise<void>;
   waitForSessionShellReady(): void;
   waitForRecentData(): void;
   cancelSessionPoll(): void;
   enterHomeAfterSession(): void;
   applySessionStepTexts(phase: SessionPhase, errorMode: 'create' | 'sync', hasError: boolean): void;
 
-  /** 轮询句柄存实例上，避免模块级状态在多实例间串扰（同 profile.ts）。 */
-  _pollHandle?: PollPipelineHandle;
-  /** session shell_ready 轮询定时器（session 模式没有 run 指针，只有这一个 timer）。 */
   _sessionTimer?: ReturnType<typeof setTimeout> | null;
   /** session 轮询代数：新的 applySessionSync / cancelSessionPoll 使旧的异步链失效。 */
   _sessionGen?: number;
@@ -173,7 +139,6 @@ Page<OnboardingPageData, OnboardingPageHandlers>({
   onShareTimeline: defaultShareTimeline,
   data: {
     step: 'loading',
-    syncMode: 'legacy',
     avatarUrl: '',
     nickname: '',
     sexIndex: 0,
@@ -193,10 +158,7 @@ Page<OnboardingPageData, OnboardingPageHandlers>({
     regionOptions: REGION_OPTIONS,
     connecting: false,
     watchError: '',
-    syncText: '',
-    percent: 0,
     syncError: '',
-    syncPending: false,
     sessionTitle: '',
     sessionSubtitle: '',
     sessionProgressText: '',
@@ -213,19 +175,11 @@ Page<OnboardingPageData, OnboardingPageHandlers>({
   },
 
   onUnload() {
-    this.cancelPoll();
     this.cancelSessionPoll();
   },
 
   currentUserId(): string {
     return userStore.getState().user?.id || '';
-  },
-
-  cancelPoll() {
-    if (this._pollHandle) {
-      this._pollHandle.cancel();
-      this._pollHandle = undefined;
-    }
   },
 
   cancelSessionPoll() {
@@ -248,7 +202,6 @@ Page<OnboardingPageData, OnboardingPageHandlers>({
 
   // 唯一的落点决策：每次进页面都按服务端状态重算该停在哪一步。
   async refresh() {
-    this.cancelPoll();
     this.cancelSessionPoll();
     this.setData({ step: 'loading', formError: '', watchError: '', syncError: '' });
 
@@ -260,10 +213,6 @@ Page<OnboardingPageData, OnboardingPageHandlers>({
       this.setData({ step: 'profile', formError: '加载失败，请检查网络后重试' });
       return;
     }
-
-    // 入口模式由服务端双开关决定（features 回显），页面只跟随不缓存：
-    // 开关翻转后的下一次进页面自然切到对应路径。
-    this.setData({ syncMode: status.sessionMode ? 'session' : 'legacy' });
 
     if (!status.profileReady) {
       this.setData({ step: 'profile' });
@@ -278,16 +227,11 @@ Page<OnboardingPageData, OnboardingPageHandlers>({
       return;
     }
 
-    const userId = this.currentUserId();
-    if (!userId) {
+    if (!status.syncEnabled || !this.currentUserId()) {
       this.setData({ step: 'ready' });
       return;
     }
-    if (status.sessionMode) {
-      await this.applySessionSync();
-      return;
-    }
-    await this.applyLegacySync();
+    await this.applySessionSync();
   },
 
   // --- 资料步 ---
@@ -429,11 +373,7 @@ Page<OnboardingPageData, OnboardingPageHandlers>({
         this.setData({ step: 'ready' });
         return;
       }
-      if (this.data.syncMode === 'session') {
-        await this.applySessionSync();
-        return;
-      }
-      await this.applyLegacySync();
+      await this.applySessionSync();
     } catch (err) {
       this.setData({
         connecting: false,
@@ -455,22 +395,11 @@ Page<OnboardingPageData, OnboardingPageHandlers>({
 
   // --- 同步步 ---
 
-  // session 模式（devops#1015）：POST 创建/认领 → shell_ready 后等近 90 天数据
-  // （recent_data）就绪再 profile-only 完成进首页（用户拍板 11-17：同步完 90 天
-  // 再进，历史/分析后台补齐且不再有首页常驻同步卡）。没有本地指针与幂等键：同绑定
-  // 多端并发 POST 解析到同一 session，杀进程 / 换设备 / 重新登录后再来一次也只是
-  // 认领，不会重复起 full。创建失败如实报错，不假报「后台正在同步」。retry=true
-  // 走显式重试：只重新派发失败项，已成功范围服务端复用凭据不重拉。
   async applySessionSync(retry = false) {
     this.cancelSessionPoll();
-    this.cancelPoll();
     this.setData({
       step: 'sync',
-      syncMode: 'session',
       syncError: '',
-      syncPending: false,
-      syncText: '',
-      percent: 0,
       sessionPercent: 0,
     });
     this.applySessionStepTexts('creating', retry ? 'sync' : 'create', false);
@@ -479,10 +408,8 @@ Page<OnboardingPageData, OnboardingPageHandlers>({
     try {
       view = retry ? await retryOnboardingSyncSession() : await createOrClaimOnboardingSyncSession();
     } catch (err) {
-      if (isSessionEntryUnavailable(err)) {
-        // 读 profile 与提交之间开关被关：入口对该客户端已不存在 → 旧流程接管。
-        console.warn('[onboarding] session 入口不可用（开关关闭/未接线），回退旧 full-run 流程');
-        await this.applyLegacySync();
+      if (isOnboardingSyncDisabled(err)) {
+        this.setData({ step: 'ready' });
         return;
       }
       if (isNoWatchProvider(err)) {
@@ -498,8 +425,6 @@ Page<OnboardingPageData, OnboardingPageHandlers>({
     }
 
     if (view.shell_ready) {
-      // shell_ready 即 session+派发记录已持久化；再等近 90 天数据就绪才进首页
-      // （已就绪——如 retry 场景——直接进）。分析/历史/辅助独立就绪，不在此等。
       const rd = view.readiness.recent_data;
       if (rd === 'ready' || rd === 'ready_with_gaps') {
         this.enterHomeAfterSession();
@@ -509,9 +434,7 @@ Page<OnboardingPageData, OnboardingPageHandlers>({
       this.waitForRecentData();
       return;
     }
-    // shell_ready=false（waiting_legacy：服务端在接管在途的旧 full run）不是失败：
-    // 轮询只读视图直到 session 与可靠派发记录都已持久化，再等近期数据。
-    this.applySessionStepTexts('adopting', 'create', false);
+    this.applySessionStepTexts('confirming', 'create', false);
     this.waitForSessionShellReady();
   },
 
@@ -524,26 +447,6 @@ Page<OnboardingPageData, OnboardingPageHandlers>({
       sessionProgressText: texts.progressText,
       sessionRetryLabel: texts.retryLabel,
     });
-  },
-
-  // 旧 full-run 路径（开关关闭时的兼容行为，语义与 devops#1015 之前完全一致）。
-  async applyLegacySync() {
-    this.cancelSessionPoll();
-    this.setData({ syncMode: 'legacy', syncError: '', syncPending: false });
-    const userId = this.currentUserId();
-    if (!userId) {
-      this.setData({ step: 'ready' });
-      return;
-    }
-    try {
-      await this.applySyncResult(await ensureSync(userId));
-    } catch (err) {
-      console.error('[onboarding] 启动同步失败:', err);
-      this.setData({
-        step: 'sync',
-        syncError: friendlyApiError(err, '同步启动失败，请重试'),
-      });
-    }
   },
 
   waitForSessionShellReady() {
@@ -559,18 +462,15 @@ Page<OnboardingPageData, OnboardingPageHandlers>({
           return;
         }
         if (view.state === 'failed') {
-          // 接管期间链路判了失败：如实展示（区别于创建失败），重试走 retry 只恢复失败项。
-          console.error('[onboarding] session 接管期间失败:', view.error);
-          this.applySessionStepTexts('adopting', 'sync', true);
+          console.error('[onboarding] 确认首次同步期间失败:', view.error);
+          this.applySessionStepTexts('confirming', 'sync', true);
           this.setData({ syncError: friendlyMessage(view.error, '同步失败，请重试') });
           return;
         }
       } catch (err) {
         if ((this._sessionGen || 0) !== gen) return;
-        // 暂时性错误继续等；入口被关掉则交回旧流程（它会重算落点）。
-        if (isSessionEntryUnavailable(err)) {
-          console.warn('[onboarding] 等 shell_ready 期间入口被关闭，回退旧流程');
-          await this.applyLegacySync();
+        if (isOnboardingSyncDisabled(err)) {
+          this.setData({ step: 'ready' });
           return;
         }
         console.warn('[onboarding] 查询 session 状态暂时失败，继续轮询');
@@ -593,9 +493,7 @@ Page<OnboardingPageData, OnboardingPageHandlers>({
         view = await getOnboardingSyncSession();
       } catch (err) {
         if ((this._sessionGen || 0) !== gen) return;
-        if (isSessionEntryUnavailable(err)) {
-          // 入口被关（回滚中）：session 已持久化，服务端 sweep 会继续推进 → 进首页。
-          console.warn('[onboarding] 等 recent_data 期间入口被关闭，直接进首页');
+        if (isOnboardingSyncDisabled(err)) {
           this.enterHomeAfterSession();
           return;
         }
@@ -650,85 +548,10 @@ Page<OnboardingPageData, OnboardingPageHandlers>({
 
   enterHomeAfterSession() {
     this.cancelSessionPoll();
-    // profile-only 完成在 refresh()/保存资料时已做（幂等、自愈），新 run 从不交给
-    // 旧完成验证 —— 这里直接按既有安全 redirect 语义进首页。
     this.goHome();
   },
 
-  async applySyncResult(res: SyncResult) {
-    switch (res.phase) {
-      case 'disabled':
-      case 'done':
-        this.setData({ step: 'ready' });
-        return;
-      case 'no-watch':
-        this.setData({ step: 'watch' });
-        return;
-      case 'running':
-        if (res.runId) this.startPolling(res.runId);
-        return;
-      case 'failed':
-        this.setData({ step: 'sync', syncError: friendlyMessage(res.message, '同步失败，请稍后再试') });
-        return;
-    }
-  },
-
-  startPolling(runId: string) {
-    this.cancelPoll();
-    console.log(`[onboarding] 开始轮询 run ${runId}`);
-    this.setData({ step: 'sync', percent: 0, syncText: '正在准备同步…', syncError: '', syncPending: false });
-
-    const handle = pollPipeline(runId, {
-      onProgress: (run) => {
-        const p = describeRun(run);
-        this.setData({
-          syncText: `第 ${p.stepIndex}/${p.stepTotal} 步 · ${p.label}`,
-          percent: p.percent,
-        });
-      },
-    });
-    this._pollHandle = handle;
-
-    handle.promise
-      .then(() => {
-        if (this._pollHandle !== handle) return; // 已被新的轮询/卸载取代
-        this._pollHandle = undefined;
-        this.setData({ percent: 100, step: 'ready' });
-      })
-      .catch((err: unknown) => {
-        if (this._pollHandle !== handle) return;
-        this._pollHandle = undefined;
-        // 哨兵先截住（都非失败）：cancelled = 用户主动取消；「同步超时」= 60 分钟
-        // 轮询上限，pipeline 还在跑（生产最长见过 51 分钟），让用户先走，下次进
-        // 页面靠本地指针接着续跑。
-        if (err instanceof Error && err.message === 'cancelled') return;
-        if (err instanceof Error && err.message === '同步超时') {
-          console.warn('[onboarding] 轮询到达上限，run 仍在跑，交给下次续跑');
-          this.setData({ syncPending: true, syncText: '还在同步中' });
-          return;
-        }
-        console.error('[onboarding] 同步失败:', err);
-        this.setData({ syncError: friendlyApiError(err, '同步失败，请稍后再试') });
-      });
-  },
-
   async onRetrySync() {
-    this.setData({ syncError: '', syncPending: false });
-    // session 模式：显式重试（POST retry:true）——已成功的范围服务端复用凭据，
-    // 只重新派发失败项；创建失败场景没有 session，服务端会退化为一次创建。
-    if (this.data.syncMode === 'session') {
-      await this.applySessionSync(true);
-      return;
-    }
-    const userId = this.currentUserId();
-    if (!userId) return;
-    try {
-      await this.applySyncResult(await retrySync(userId));
-    } catch (err) {
-      console.error('[onboarding] 重试失败:', err);
-      this.setData({
-        syncError: friendlyApiError(err, '重试失败，请稍后再试'),
-      });
-    }
+    await this.applySessionSync(true);
   },
 });

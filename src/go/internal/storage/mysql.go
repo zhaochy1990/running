@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	gomysql "github.com/go-sql-driver/mysql"
@@ -302,13 +301,6 @@ func (s *Store) Close() error {
 type jobStore struct{ db *gorm.DB }
 
 func (s *jobStore) Create(ctx context.Context, j *job.Job) error {
-	if strings.HasPrefix(j.IdempotencyKey, OnboardingSyncJobKeyPrefix) {
-		return s.createLegacyOnboardingJob(ctx, j)
-	}
-	return s.create(ctx, j)
-}
-
-func (s *jobStore) create(ctx context.Context, j *job.Job) error {
 	err := s.db.WithContext(ctx).Create(toJobModel(j)).Error
 	if isDuplicateKey(err) {
 		return job.ErrConflict
@@ -346,10 +338,6 @@ func (s *jobStore) byIdempotencyKey(ctx context.Context, userID, key string) (*j
 }
 
 func (s *jobStore) Update(ctx context.Context, j *job.Job) error {
-	if j.Status == job.StatusQueued && j.ErrorCode == job.RetryableErrorCode &&
-		strings.HasPrefix(j.IdempotencyKey, OnboardingSyncJobKeyPrefix) {
-		return s.requeueOnboardingJobAfterFailure(ctx, j)
-	}
 	// Save writes all columns for the row identified by the primary key (id).
 	return s.db.WithContext(ctx).Save(toJobModel(j)).Error
 }

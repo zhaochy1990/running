@@ -97,14 +97,7 @@ export interface MyProfile {
     coach_chat?: boolean;
     coach_chat_debug?: boolean;
     coach_chat_max_message_chars?: number;
-    // When true, onboarding blocks on a full watch-history sync (minutes) before
-    // entering the app; when false/undefined, the fast health-only flow is used.
     sync_data_at_onboarding?: boolean;
-    // Rollout switch for the first-sync session entry points
-    // (POST/GET /users/me/onboarding/sync). The session entry is used only when
-    // this AND sync_data_at_onboarding are both true; otherwise the legacy
-    // full-run pipeline flow runs (devops#1014).
-    onboarding_sync_session?: boolean;
   };
 }
 
@@ -232,13 +225,8 @@ export function disconnectWatch() {
   return deleteJSON<{ ok: boolean; provider: string }>("/users/me/watch");
 }
 
-// Onboarding completion is profile-derived: a client that just finished a
-// legacy full-run submits the run for verification; a client on the
-// first-sync-session path (or one that skipped the optional watch sync)
-// submits no run at all (devops#1014 — the session's recent run is never
-// handed to the legacy-run finalizer).
-export function postOnboardingComplete(runId?: string) {
-  return postJSON<{ state?: string; error?: string; detail?: string }>("/users/me/onboarding/complete", runId ? { run_id: runId } : {});
+export function postOnboardingComplete() {
+  return postJSON<{ state?: string; error?: string; detail?: string }>("/users/me/onboarding/complete", {});
 }
 
 // ---------------------------------------------------------------------------
@@ -283,13 +271,13 @@ export interface OnboardingSyncStageView {
 
 export interface OnboardingSyncView {
   session_id: string;
-  // waiting_legacy | dispatching | running | completed | completed_with_gaps | failed | superseded
   state: string;
   shell_ready: boolean;
   provider: string;
   binding_revision: number;
   anchor_day: string;
-  legacy_run_id?: string | null;
+  initial_run_id?: string;
+  backfill_run_id?: string;
   retry_count: number;
   historical_analysis_reason?: string;
   historical_analysis_poll?: boolean;
@@ -308,8 +296,6 @@ export interface OnboardingSyncView {
   updated_at: string;
 }
 
-// Read-only session status. Throws ApiError(404) when no session exists yet
-// and ApiError(403) when either rollout switch is off.
 export function getOnboardingSyncSession() {
   return fetchJSON<OnboardingSyncView>("/users/me/onboarding/sync");
 }

@@ -176,7 +176,7 @@ _Avoid_: task、message、消息
 _Avoid_: worker、processor
 
 **Pipeline（任务流水线）**：
-一个具名的、线性的 job 步骤序列（如 onboarding：full_sync → onboarding_compute）。
+一个具名的 job 步骤序列（如 `data_sync`）。流水线可在一个步骤内连续处理多批数据，也可在成功后启动关联的流水线。
 _Avoid_: workflow、DAG、job chain
 
 **Pipeline Run（流水线运行）**：
@@ -201,11 +201,11 @@ _Avoid_: 生成 job、background task、把整个任务笼统叫“生成”、�
 
 **Onboarding 流水线**
 
-首次同步 `onboarding_initial_sync` 发布近期活动、健康和看板的覆盖结果，成功时派发关联的 `onboarding_backfill`。历史补齐分块推进较早活动、辅助任务和历史分析。首次 Run 是绑表版本的主记录，覆盖、检查点和分析证据按其 Run ID 归属。手动全量同步沿用 `onboarding`，存量分阶段 session 可由旧 Worker 路径收尾。详见 devops#1194。
+现有手表同步能力开启时，新绑定和 `onboarding_initial_sync` 的 Run 与首条 Job 一起提交，同一绑定版本只创建一条首次同步 Run。首次同步发布近期活动、健康和看板的覆盖结果，完成后启动关联的 `onboarding_backfill`。历史补齐分块推进较早活动、辅助任务和历史分析。两条 Run 及其 Job 负责运行状态。覆盖、检查点和分析证据按首次 Run ID 归属。手动全量同步由独立的 `onboarding` 流水线处理。详见 devops#1194。
 
 **Onboarding 完成**
 
-`POST /api/users/me/onboarding/complete` 根据资料就绪写入用户的完成标记。旧客户端可以提交可选的成功全量 Run 供验证。首次和历史数据各自通过 `GET /api/users/me/onboarding/sync` 的 readiness 读取。
+`POST /api/users/me/onboarding/complete` 根据资料就绪写入用户的完成标记。旧客户端可以提交可选的成功全量 Run 供验证。首次和历史数据各自通过 `GET /api/users/me/onboarding/sync` 的 readiness 读取。响应的 `session_id` 是首次 Run ID 的兼容字段。
 
 ## 手表数据同步
 
@@ -246,7 +246,7 @@ COROS 平台侧的账号标识，仅用于向 COROS 发起请求；不代表也�
 _Avoid_: user_id、STRIDE UUID
 
 **手表同步任务（watch_sync）**：
-在异步 worker 中运行一名用户手表数据同步的任务；以用户 UUID 作分区键，按 payload 决定全量/增量与内容范围，进度写回任务行。Go runtime 的 onboarding pipeline 使用 `sync → calibration → compute`；Python compatibility worker 仍单独使用 `onboarding_full_sync → onboarding_calibration → onboarding_backfill`。
+在异步 Worker 中运行一名用户手表数据同步的任务。以用户 UUID 作分区键，按 payload 决定全量或增量与内容范围，进度写回任务行。手动全量 `onboarding` 和增量 `data_sync` 都以 `watch_sync` 开始。首次同步和历史补齐的分段抓取使用 `onboarding_recent_sync`。
 _Avoid_: 把 Python compatibility topology 当作 Go catalog、coros_sync、同步 handler
 
 **同步游标（Sync Cursor）**：

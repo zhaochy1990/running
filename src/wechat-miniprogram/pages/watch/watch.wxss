@@ -206,6 +206,16 @@
   overflow-wrap: anywhere;
 }
 
+.watch-sync-retry {
+  margin-top: 16rpx;
+}
+
+.watch-sync-retry__error {
+  margin-bottom: 12rpx;
+  color: var(--color-accent);
+  font-size: 24rpx;
+}
+
 .watch-meta-row {
   display: flex;
   justify-content: space-between;

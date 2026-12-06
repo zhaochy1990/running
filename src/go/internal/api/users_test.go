@@ -455,7 +455,7 @@ func TestGetProfile_RequiresUserTier(t *testing.T) {
 }
 
 func TestGetProfile_EmptyDefaults(t *testing.T) {
-	h := newUserHarness(t, FeatureConfig{SyncDataAtOnboarding: true, OnboardingSyncSession: true, CoachChatMaxMessageChars: 8000})
+	h := newUserHarness(t, FeatureConfig{SyncDataAtOnboarding: true, CoachChatMaxMessageChars: 8000})
 	w := h.do(http.MethodGet, "/api/users/me/profile", "", h.bearer(t, testSub))
 	if w.Code != http.StatusOK {
 		t.Fatalf("code = %d, want 200: %s", w.Code, w.Body.String())
@@ -479,9 +479,7 @@ func TestGetProfile_EmptyDefaults(t *testing.T) {
 	if !resp.Features.SyncDataAtOnboarding || !resp.Features.OnboardingSyncSession || resp.Features.CoachChatMaxMessageChars != 8000 {
 		t.Errorf("features = %+v, want sync=true session=true chars=8000", resp.Features)
 	}
-	// The rollout switch is deployment-global: when it is off the flag stays
-	// false so clients keep the legacy full-run onboarding entry.
-	off := newUserHarness(t, FeatureConfig{SyncDataAtOnboarding: true})
+	off := newUserHarness(t, FeatureConfig{})
 	w2 := off.do(http.MethodGet, "/api/users/me/profile", "", off.bearer(t, testSub))
 	if w2.Code != http.StatusOK {
 		t.Fatalf("code = %d, want 200: %s", w2.Code, w2.Body.String())
@@ -491,7 +489,7 @@ func TestGetProfile_EmptyDefaults(t *testing.T) {
 		t.Fatalf("decode: %v", err)
 	}
 	if resp2.Features.OnboardingSyncSession {
-		t.Errorf("features = %+v, want session=false when the rollout switch is off", resp2.Features)
+		t.Errorf("features = %+v, want session=false when onboarding data sync is disabled", resp2.Features)
 	}
 }
 

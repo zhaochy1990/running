@@ -130,6 +130,28 @@ describe("OnboardingSyncBanner", () => {
     expect(await screen.findByText(/同步进行中/)).toBeInTheDocument();
   });
 
+  it("offers retry for a failed auxiliary step after backfill completes with gaps", async () => {
+    const running = view({ readiness: { ...view().readiness, auxiliary: "running" } });
+    mocks.getOnboardingSyncSession.mockResolvedValueOnce(
+      view({
+        state: "completed_with_gaps",
+        readiness: { ...view().readiness, auxiliary: "failed" },
+      }),
+    ).mockResolvedValue(running);
+    mocks.postOnboardingSyncSession.mockResolvedValue({ ok: true, status: 200, data: running });
+
+    renderBanner();
+
+    const retry = await screen.findByRole("button", { name: "重试失败项" });
+    expect(screen.getByText(/同步完成（部分缺项）/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "查看近期活动" })).toBeInTheDocument();
+    fireEvent.click(retry);
+
+    await waitFor(() => expect(mocks.postOnboardingSyncSession).toHaveBeenCalledWith(true));
+    expect(await screen.findByText(/同步进行中/)).toBeInTheDocument();
+    await waitFor(() => expect(mocks.getOnboardingSyncSession).toHaveBeenCalledTimes(2));
+  });
+
   it("hides for completed sessions and keeps gaps visible for completed_with_gaps", async () => {
     mocks.getOnboardingSyncSession.mockResolvedValue(view({ state: "completed" }));
     const first = renderBanner();
@@ -146,6 +168,7 @@ describe("OnboardingSyncBanner", () => {
 
     expect(await screen.findByLabelText("首次数据同步状态")).toBeInTheDocument();
     expect(screen.getByText(/同步完成（部分缺项）/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "重试失败项" })).not.toBeInTheDocument();
   });
 
   it("collapses and expands, persisting the choice", async () => {

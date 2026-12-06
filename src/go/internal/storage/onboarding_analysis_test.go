@@ -1,9 +1,3 @@
-// onboarding_analysis_test.go is the devops#1009 (T05) storage suite: the
-// recent-analysis stage rows (ensure-once, idempotent work-item append,
-// forward-only target extension), the published result row lifecycle
-// (upsert-supersede / stale), and the input digest + fingerprint that drive
-// refresh invalidation. Real MySQL like the rest of the onboarding-sync
-// storage suite (skips without STRIDE_WORKER_TEST_MYSQL_DSN).
 package storage
 
 import (
@@ -12,6 +6,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/zhaochy1990/stride/internal/job"
 )
 
 func TestOnboardingSyncAnalysisStageRows(t *testing.T) {
@@ -19,38 +15,14 @@ func TestOnboardingSyncAnalysisStageRows(t *testing.T) {
 	ctx := context.Background()
 	uid := uuid.NewString()
 
-	res, err := st.ClaimOrCreateOnboardingSyncSession(ctx, claimSpec(uid))
-	if err != nil {
-		t.Fatalf("claim: %v", err)
-	}
-	sid := res.Session.SessionID
-
-	// Ensure is idempotent: a second call (a concurrent sweep racing the
-	// advance pass) must not create a second dispatch/coverage row.
-	if err := st.EnsureOnboardingSyncStage(ctx, sid, OnboardingSyncStageRecentAnalysis,
-		"2026-08-18", "2026-11-16", "key1"); err != nil {
-		t.Fatalf("ensure: %v", err)
-	}
-	if err := st.EnsureOnboardingSyncStage(ctx, sid, OnboardingSyncStageRecentAnalysis,
-		"2026-08-18", "2026-11-16", "key2"); err != nil {
-		t.Fatalf("ensure again: %v", err)
-	}
-	disp, err := st.ListOnboardingSyncDispatches(ctx, sid)
-	if err != nil {
-		t.Fatalf("list dispatches: %v", err)
-	}
-	var analysis *OnboardingSyncDispatch
-	for _, d := range disp {
-		if d.Stage == OnboardingSyncStageRecentAnalysis {
-			if analysis != nil {
-				t.Fatal("duplicate analysis dispatch")
-			}
-			analysis = d
+	sid := seedOnboardingCoverage(t, st, uid).InitialRunID
+	for range 2 {
+		if err := st.PrepareOnboardingPipelineStage(ctx, sid, OnboardingSyncStageRecentAnalysis,
+			nil, "2026-08-18", "2026-11-16"); err != nil {
+			t.Fatalf("prepare analysis stage: %v", err)
 		}
 	}
-	if analysis == nil {
-		t.Fatal("missing analysis dispatch")
-	}
+
 	cov, err := st.GetOnboardingSyncStageCoverage(ctx, sid, OnboardingSyncStageRecentAnalysis)
 	if err != nil || cov == nil {
 		t.Fatalf("analysis coverage = %+v err=%v, want a row", cov, err)
@@ -79,51 +51,6 @@ func TestOnboardingSyncAnalysisStageRows(t *testing.T) {
 		t.Fatalf("want %d work items after double append, got %d", want, len(rows))
 	}
 
-	// The refresh requeue supersedes a DONE dispatch (devops#1009): done →
-	// pending under the new key, while the retry requeue keeps its
-	// "done is never re-armed" contract (see TestOnboardingSyncDispatchStateMachine).
-	if _, err := st.MarkOnboardingSyncDispatchDispatched(ctx, analysis, "job-x"); err != nil {
-		t.Fatalf("dispatch mark: %v", err)
-	}
-	if _, err := st.MarkOnboardingSyncDispatchDone(ctx, analysis.ID, "job-x"); err != nil {
-		t.Fatalf("terminal mark: %v", err)
-	}
-	observed := analysis
-	keyFor := func(int) string { return "refresh-key" }
-	if err := st.SetOnboardingSyncSessionState(ctx, sid, OnboardingSyncStateCompleted, nil); err != nil {
-		t.Fatalf("completed session: %v", err)
-	}
-	if changed, err := st.RefreshOnboardingSyncAnalysis(ctx, observed, keyFor); err != nil || !changed {
-		t.Fatalf("refresh requeue: changed=%v err=%v", changed, err)
-	}
-	after, err := st.ListOnboardingSyncDispatches(ctx, sid)
-	if err != nil {
-		t.Fatalf("list after refresh: %v", err)
-	}
-	for _, d := range after {
-		if d.Stage == OnboardingSyncStageRecentAnalysis {
-			analysis = d
-			if d.Status != OnboardingSyncDispatchPending || d.IdempotencyKey != "refresh-key" {
-				t.Fatalf("refresh-requeued analysis dispatch = %+v, want pending/refresh-key", d)
-			}
-		}
-	}
-
-	// A delayed sweep of the old key loses even after the new job is done.
-	if marked, err := st.MarkOnboardingSyncDispatchDispatched(ctx, analysis, "job-refresh"); err != nil || !marked {
-		t.Fatalf("dispatch refresh: marked=%v err=%v", marked, err)
-	}
-	if changed, err := st.MarkOnboardingSyncDispatchDone(ctx, analysis.ID, "job-refresh"); err != nil || !changed {
-		t.Fatalf("complete refresh: changed=%v err=%v", changed, err)
-	}
-	if changed, err := st.RefreshOnboardingSyncAnalysis(ctx, observed, keyFor); err != nil || changed {
-		t.Fatalf("stale refresh observation: changed=%v err=%v", changed, err)
-	}
-	sess, err := st.GetOnboardingSyncSessionByID(ctx, sid)
-	if err != nil || sess.DispatchGeneration != 1 || sess.FailRetryCount != 0 {
-		t.Fatalf("refresh counters: %+v err=%v", sess, err)
-	}
-
 	// Target extension is forward-only.
 	if err := st.ExtendOnboardingSyncStageTarget(ctx, sid, OnboardingSyncStageRecentRaw, "2026-11-18"); err != nil {
 		t.Fatalf("extend: %v", err)
@@ -146,11 +73,7 @@ func TestOnboardingSyncAnalysisResultRowLifecycle(t *testing.T) {
 	ctx := context.Background()
 	uid := uuid.NewString()
 
-	res, err := st.ClaimOrCreateOnboardingSyncSession(ctx, claimSpec(uid))
-	if err != nil {
-		t.Fatalf("claim: %v", err)
-	}
-	sid := res.Session.SessionID
+	sid := seedOnboardingCoverage(t, st, uid).InitialRunID
 
 	if row, err := st.GetOnboardingRecentAnalysis(ctx, sid); err != nil || row != nil {
 		t.Fatalf("get before publish = %+v err=%v, want nil", row, err)
@@ -166,9 +89,18 @@ func TestOnboardingSyncAnalysisResultRowLifecycle(t *testing.T) {
 	}
 	// A changed input revision only flags the published row stale: its true
 	// as-of stays readable until the superseding run lands.
-	if err := st.MarkOnboardingRecentAnalysisStale(ctx, sid, true); err != nil {
-		t.Fatalf("mark stale: %v", err)
+	backfill := &job.PipelineRun{RunID: uuid.NewString(), ParentRunID: sid, UserID: uid,
+		Name: OnboardingBackfillPipeline, Managed: true, Status: job.StatusRunning, CreatedAt: now, UpdatedAt: now}
+	if err := st.Pipelines().Create(ctx, backfill); err != nil {
+		t.Fatal(err)
 	}
+	refresh := &job.Job{ID: uuid.NewString(), UserID: uid, PipelineRunID: backfill.RunID, Managed: true,
+		Type: "onboarding_recent_analysis", StepName: "recent_analysis_coalesced", Status: job.StatusQueued,
+		CreatedAt: now, UpdatedAt: now}
+	if claimed, err := st.ClaimOnboardingAnalysisRefresh(ctx, sid, refresh, first.InputFingerprint, false, 5*time.Minute); err != nil || claimed == nil {
+		t.Fatalf("claim refresh: %+v, %v", claimed, err)
+	}
+
 	row, err := st.GetOnboardingRecentAnalysis(ctx, sid)
 	if err != nil || row == nil {
 		t.Fatalf("get: %+v %v", row, err)

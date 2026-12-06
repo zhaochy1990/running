@@ -300,9 +300,7 @@ func TestHistoricalCalibrationSingleJobFreezesWholeWindow(t *testing.T) {
 	if len(ledgerRows(t, st, run.RunID)) != TargetDays {
 		t.Fatalf("ledger does not cover the target window")
 	}
-	if active, err := st.LatestOnboardingHistoricalJob(ctx, uid, JobType, time.Time{}, true); err != nil || active != nil {
-		t.Fatalf("the finished run still has a live job: %+v %v", active, err)
-	}
+
 	if got, want := out.result.Stats, (runStats{CurveReads: len(seeded.Runs), UniqueCurves: len(seeded.Runs), EvidenceBuilt: len(seeded.Runs)}); got.CurveReads != want.CurveReads ||
 		got.UniqueCurves != want.UniqueCurves || got.EvidenceBuilt != want.EvidenceBuilt || got.EvidenceReused != 0 {
 		t.Fatalf("a cold run read %+v, want every one of %d curves exactly once and no reuse", got, len(seeded.Runs))

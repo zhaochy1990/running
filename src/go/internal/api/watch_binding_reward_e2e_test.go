@@ -42,7 +42,7 @@ func newWatchRewardE2E(t *testing.T, garminProfileDenied *atomic.Bool) *checkInE
 				t.Fatal(err)
 			}
 		}
-		credentials := store.WatchLoginCredentials()
+		credentials := store.WatchLoginCredentials(nil)
 		mux := http.NewServeMux()
 		mux.HandleFunc("POST /account/login", func(w http.ResponseWriter, r *http.Request) {
 			var payload struct{ Pwd string }
