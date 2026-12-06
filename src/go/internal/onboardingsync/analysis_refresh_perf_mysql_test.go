@@ -1,8 +1,10 @@
 package onboardingsync
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -19,6 +21,7 @@ func TestOnboardingAnalysisRefreshCadenceMySQL(t *testing.T) {
 	ctx := t.Context()
 	legacy := newHarness(t)
 	old := completeThroughAnalysis(t, legacy, uuid.NewString(), storage.OnboardingAnalysisStatusReady)
+	legacy.svc.store = cadenceLegacyStore{Store: legacy.store, sessionID: old.SessionID}
 	current := managed.claim(t)
 	initial := managed.run(t, current.InitialRunID)
 	managed.dispatch(t, initial.Steps[0].JobID, current.UserID)
@@ -137,4 +140,17 @@ func claimManagedCadenceRefresh(t *testing.T, h *onboardingPipelineHarness, sess
 	}
 	h.dispatch(t, reserved.ID, sess.UserID)
 	return true
+}
+
+type cadenceLegacyStore struct {
+	Store
+	sessionID string
+}
+
+func (s cadenceLegacyStore) ListOnboardingSyncSessionsInStates(ctx context.Context, states []string, _ int) ([]*storage.OnboardingSyncSession, error) {
+	sess, err := s.GetOnboardingSyncSessionByID(ctx, s.sessionID)
+	if err != nil || sess == nil || !slices.Contains(states, sess.State) {
+		return nil, err
+	}
+	return []*storage.OnboardingSyncSession{sess}, nil
 }
