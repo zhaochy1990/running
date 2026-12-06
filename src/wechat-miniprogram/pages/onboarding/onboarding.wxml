@@ -78,7 +78,7 @@
           <input
             class="ob-input"
             type="digit"
-            placeholder="170"
+            placeholder="请输入"
             placeholder-class="ob-placeholder"
             value="{{heightCm}}"
             bindinput="onHeightInput"
@@ -89,7 +89,7 @@
           <input
             class="ob-input"
             type="digit"
-            placeholder="65"
+            placeholder="请输入"
             placeholder-class="ob-placeholder"
             value="{{weightKg}}"
             bindinput="onWeightInput"
