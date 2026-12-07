@@ -1,17 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { masterPlanToContent } from "@stride/coach-agent";
-import {
-  type DanielsAudit,
-  type LoadPlan,
-  type MasterPlanAnchor,
-  MasterPlanGraphRequest,
-  masterPlanAvailabilityDetail,
-  type PhaseDivisionIntent,
-  type WeeklyPlan,
-} from "@stride/contract";
+import { type DanielsAudit, type LoadPlan, type MasterPlanAnchor, MasterPlanGraphRequest, type PhaseDivisionIntent, type WeeklyPlan } from "@stride/contract";
 import { ERROR_CODES, type Handler, newPermanentError } from "../../job/errors.js";
 import type { PlanJob } from "../../job/model.js";
 import { type MasterPlanGraphShim, runMasterKernel } from "./kernel.js";
+import { assembleMasterPlanContent } from "./storedContent.js";
 
 export interface MasterPlanHandlerDeps {
   graph: MasterPlanGraphShim;
@@ -60,25 +52,14 @@ export function createMasterPlanJobHandler(deps: MasterPlanHandlerDeps): Handler
     // devops#1043：约束跑课的可用度明细（禁跑日/日内窗口/双练许可）随
     // content 落库，滚动续排据此还原同一份约束；#222：力量偏好随 content 落库——
     // 滚动续排/调整/伤病维持读回排力量课。
-    const content = masterPlanToContent(kernelResult.plan, goalId, {
-      weekly_run_days_max: request.availability.weekly_run_days_max,
-      strength_sessions_per_week: request.availability.strength_sessions_per_week,
-      strength_available_days: request.availability.strength_available_days,
-      ...masterPlanAvailabilityDetail(request.availability),
-    });
-    content.master_plan_id = masterPlanId;
-    content.candidate_job_id = job.jobId;
-    content.candidate_user_id = job.userId;
-    content.policy = kernelResult.policy;
-    content.skeleton = kernelResult.skeleton;
-    content.anchor = kernelResult.anchor;
-    content.audit = kernelResult.audit;
     // #1024 详情页评估卡：goal_assessment 与四富字段同模式落库（此前只在
     // job result_json，current 读拿不到 → 小程序评估卡无数据可渲染）。
-    content.goal_assessment = kernelResult.goalAssessment;
-    content.warnings = kernelResult.warnings;
     // 首批完整文档随候选内容传递；只有明确启用时 Go 才能写入正式课表。
-    content.weekly_docs = kernelResult.weeklyDocs;
+    const content = assembleMasterPlanContent(kernelResult, goalId, request.availability, {
+      master_plan_id: masterPlanId,
+      candidate_job_id: job.jobId,
+      candidate_user_id: job.userId,
+    });
     return {
       result: JSON.stringify({
         content,

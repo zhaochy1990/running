@@ -1,0 +1,268 @@
+{
+  "schema": "plan-eval-rolling-input/v1",
+  "master_plan_id": "5b1f7c2a-9e3d-4b8a-a614-2c7d9e0f4a15",
+  "source": {
+    "request_id": "plan-eval-4a1c6e92-8d3f-4b70-9c25-6f8e0d1a3b47",
+    "as_of": "2026-08-09T23:59:59+08:00"
+  },
+  "availability": {
+    "weekly_run_days_max": 6,
+    "available_training_windows": [
+      {
+        "day": "monday",
+        "start_time": "06:00",
+        "end_time": "08:00"
+      },
+      {
+        "day": "tuesday",
+        "start_time": "06:00",
+        "end_time": "08:00"
+      },
+      {
+        "day": "wednesday",
+        "start_time": "06:00",
+        "end_time": "08:00"
+      },
+      {
+        "day": "thursday",
+        "start_time": "06:00",
+        "end_time": "08:00"
+      },
+      {
+        "day": "friday",
+        "start_time": "06:00",
+        "end_time": "08:00"
+      },
+      {
+        "day": "saturday",
+        "start_time": "06:00",
+        "end_time": "09:00"
+      }
+    ],
+    "unavailable_days": [
+      "sunday"
+    ],
+    "max_session_duration_min": 180,
+    "allows_double_sessions": false,
+    "preferred_long_run_day": "saturday",
+    "strength_sessions_per_week": 2,
+    "strength_available_days": [
+      "monday",
+      "thursday"
+    ]
+  },
+  "policy": {
+    "phases": [
+      {
+        "canonical": "foundation",
+        "name": "第一阶段·基础期",
+        "start_week": 1,
+        "end_week": 3,
+        "primary_goal": "aerobic_base",
+        "training_goal": "建立有氧基础",
+        "block_mode": "progressive",
+        "rationale": "赛季初有氧储备不足"
+      }
+    ],
+    "taper_weeks": 1,
+    "milestones": [
+      {
+        "phase": "第一阶段·基础期",
+        "signal": "周量",
+        "criterion": "连续 3 周 ≥60km"
+      }
+    ],
+    "gates": [
+      {
+        "phase": "第一阶段·基础期",
+        "signal": "RHR",
+        "criterion": "周均 ≤ 基线+3",
+        "action_if_missed": "降周 15%"
+      },
+      {
+        "phase": "第一阶段·基础期",
+        "signal": "体感",
+        "criterion": "无持续疲劳",
+        "action_if_missed": "转吸收周"
+      }
+    ],
+    "volume_bands": [
+      {
+        "phase": "第一阶段·基础期",
+        "weekly_km_min": 55,
+        "weekly_km_max": 75
+      }
+    ]
+  },
+  "skeleton": {
+    "weeks": [
+      {
+        "week": 1,
+        "canonical": "foundation",
+        "block": 1,
+        "role": "progress",
+        "km": 65,
+        "lr": 24,
+        "q": 1
+      },
+      {
+        "week": 2,
+        "canonical": "foundation",
+        "block": 1,
+        "role": "progress",
+        "km": 65,
+        "lr": 24,
+        "q": 1
+      },
+      {
+        "week": 3,
+        "canonical": "foundation",
+        "block": 1,
+        "role": "progress",
+        "km": 65,
+        "lr": 24,
+        "q": 1
+      }
+    ],
+    "blocks": [
+      {
+        "block": 1,
+        "canonical": "foundation",
+        "start_week": 1,
+        "end_week": 3,
+        "absorb_weeks": [],
+        "boundary": "phase_start"
+      }
+    ],
+    "recovery_policy": [
+      {
+        "id": "normal",
+        "trigger": "体感正常",
+        "action": "常规递进",
+        "depth": "+3~8%/块"
+      }
+    ],
+    "strength_policy": [
+      {
+        "canonical": "foundation",
+        "strength_focus": "基础力量",
+        "quality_family": "E 为主",
+        "strides_note": "不计质量课"
+      }
+    ],
+    "checks": [
+      {
+        "id": "acwr",
+        "pass": true,
+        "detail": "1.12 ≤ 1.3"
+      }
+    ],
+    "milestones": [
+      {
+        "phase": "第一阶段·基础期",
+        "signal": "周量",
+        "criterion": "连续 3 周 ≥60km",
+        "week": 3
+      }
+    ]
+  },
+  "anchor": {
+    "as_of": "2026-08-10",
+    "vdot": 52.9,
+    "vdot_source": "calibration@2026-08-01",
+    "seed": {
+      "ctl": 57,
+      "atl": 57
+    },
+    "coefficient_version": "lsq-20261029",
+    "projection": {
+      "capped": false,
+      "residual": 0
+    }
+  },
+  "audit": {
+    "items": [
+      {
+        "item": "W1 Q 配额",
+        "verdict": "pass",
+        "expectation": "进度周 1 节 T",
+        "actual": "1 节 T"
+      }
+    ],
+    "summary": {
+      "pass": 1,
+      "warn": 0,
+      "fail": 0
+    }
+  },
+  "goal_assessment": {
+    "schema_version": 2,
+    "level": "aggressive_but_plausible",
+    "summary": "Aggressive but plausible goal",
+    "material_conclusions": [
+      {
+        "claim": "goal_requires_improvement",
+        "explanation": "Goal requires improvement",
+        "fact_ids": [
+          "goal.a.improvement_pct"
+        ]
+      }
+    ],
+    "abc_gates": {
+      "A": {
+        "target": {
+          "kind": "time",
+          "time_seconds": 10200,
+          "label": "2:50:00"
+        },
+        "conditions": [
+          {
+            "signal": "race_specific_performance",
+            "criterion": "Complete a race-specific validation effort at the required level",
+            "description": "Evidence gate",
+            "fact_ids": [
+              "goal.a.improvement_pct"
+            ]
+          }
+        ]
+      },
+      "B": {
+        "target": {
+          "kind": "time",
+          "time_seconds": 10380,
+          "label": "2:53:00"
+        },
+        "conditions": [
+          {
+            "signal": "race_specific_performance",
+            "criterion": "Complete a race-specific validation effort at the required level",
+            "description": "Evidence gate",
+            "fact_ids": [
+              "goal.a.matching_pb_seconds"
+            ]
+          }
+        ]
+      },
+      "C": {
+        "target": {
+          "kind": "finish",
+          "time_seconds": null,
+          "label": "Safe completion"
+        },
+        "conditions": [
+          {
+            "signal": "race_specific_performance",
+            "criterion": "Complete a race-specific validation effort at the required level",
+            "description": "Evidence gate",
+            "fact_ids": [
+              "load.current_form"
+            ]
+          }
+        ]
+      }
+    },
+    "conflicts": [],
+    "multi_cycle_path": []
+  },
+  "warnings": []
+}

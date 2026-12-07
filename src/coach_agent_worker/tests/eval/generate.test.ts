@@ -50,7 +50,7 @@ test("a completed kernel run becomes one master_plan artifact holding the season
   if (result.kind !== "artifact") return;
   const artifact = JSON.parse(result.content) as { type: string; plan: { total_weeks: number }; weekly_docs: unknown[] };
   assert.equal(result.artifact_type, "master_plan");
-  assert.deepEqual(Object.keys(artifact).sort(), ["plan", "type", "weekly_docs"]);
+  assert.deepEqual(Object.keys(artifact).sort(), ["plan", "rolling_input", "type", "weekly_docs"]);
   assert.equal(artifact.type, "master_plan");
   assert.equal(artifact.plan.total_weeks, 2);
   assert.equal(artifact.weekly_docs.length, 2);
