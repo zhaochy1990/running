@@ -85,9 +85,17 @@ RunnerSnapshot 在「测试数据」独立维护，运行时 JSON 使用 `schema
 - 滚动读取 `records.active_master_plan`（沿用 `planId/revision/status/content`）、`records.weekly_plan_weeks`（`{week_start, master_plan_id, revision}` 数组）与 `records.weekly_plans`（`{week_start, content}` 数组，content 为完整 `weekly-plan/v1`）。后两字段可在新建快照中省略；滚动必需，空集合须显式 `[]`，已排周记录缺对应完整周课表时 Generate 记录具体周缺口，不连接生产服务。
 - `as_of` 固定为同一上海截止日内的执行时点。快照可选 `as_of` 声明所有 records 已在该精确时点冻结；缺省只声明日末覆盖，日内读取当日无时间戳的负荷、恢复、比赛、PB 或校准时必须报告覆盖缺口，不把整日数据当作早间已知数据。新建请求的 `requested_as_of` 和滚动请求的 `as_of` 必须与该时点一致；省略时由 Worker 注入。工具的活动、赛季和课表读面始终来自同一跑者快照；同日活动还按原始时间戳截到 `as_of`，不可读到执行时点后开始或尚未结束的活动。
 - 新建按 `MasterPlanGraphRequest` 运行本镜像 master kernel；滚动按 `RollingJobRequest` 复用生产 handler 的读档、`fromStoredContent`、周界推导和 `runRollingProjection`，仅将生产写入通道换为执行项内的产物捕获。`expected_start_week` 是可选验收值，Generate 不读取。全马 C、D 使用 2026-10-05 起算的同一赛季与 2026-10-26 时点，已排末周分别 4/2，实际起始周分别 5/4；追赶不生成截至执行日的课。
-- 滚动 Artifact 形状为 `{type:"weekly_plan_batch", master_plan_id, window:{start_week,end_week,mode}, weekly_docs}`，`mode` 为 `boundary` 或 `catch_up`。范围描述最终可发布周（剔除过去日期后），SchemaCheck 检查完整周契约、周号连续性和范围内周数。新建仍为 `{type:"master_plan",plan,weekly_docs}`，赛季及周课契约不另建副本。
+- 滚动 Artifact 形状为 `{type:"weekly_plan_batch", master_plan_id, window:{start_week,end_week,mode}, weekly_docs}`，`mode` 为 `boundary` 或 `catch_up`。范围描述最终可发布周（剔除过去日期后），SchemaCheck 检查完整周契约、周号连续性和范围内周数。新建为 `{type:"master_plan", plan, weekly_docs, rolling_input}`（`rolling_input` 见下方 #1169），赛季及周课契约不另建副本。
 - 半马不在测评入口做版本能力预筛。半马新建与 1:20 滚动交给本镜像真实内核；版本不支持、必要输入缺口、非完成终态及模型故障均回传结构化 Generate 错误；真实内核模型重试耗尽后采用模板兜底的输出在测评中记为 `model_generation_failed` 并保留最近的模型调用错误或输出校验失败原因，不冒充模型成功 Artifact（生产兜底行为不改），由 API 保留 Evaluate 跳过状态，不阻断其他执行项。滚动无可发布新课时回传 `kernel_rolling_no_op`，不伪造空 Artifact。
 - 本票以 Worker 公开交接及现有真实滚动内核的离线测试验收；已发布镜像、八份真实样本和隔离网络 E2E 由波后统一派发，不以模型测试桩替代镜像验收。
+
+#### 完整新建赛季产物：带版本的滚动输入（#1169）
+
+- 新建 `master_plan` Artifact 在 `{type, plan, weekly_docs}` 之外增加 `rolling_input`（`schema: "plan-eval-rolling-input/v1"`）：`policy`、`skeleton`、`anchor`、`audit`、`goal_assessment` 与 `warnings` 取自**同一次 Graph 终态**；`availability` 是本执行项实际冻结请求里的完整可用度；`master_plan_id` 是测评专用赛季 ID（随机 UUID）；`source` 记录冻结请求的 `request_id` 与 `as_of`。赛季目标、日期、周次与首批周课继续读顶层 `plan` 与 `weekly_docs`。`rolling_input` 随原文写入 `plan_eval_artifacts`，字节数、SHA-256、不可变留存和报告导出与原字段一致：Artifact API（`X-Plan-Eval-Sha256`）、终态报告 `artifact_contents` 与库内正文一致，清理 Worker 后仍可回读。旧 Artifact 保持可查看、可导出，现有规则与计划预览读新旧产物的方式不变。
+- 正式候选的 content 组装收敛为 `assembleMasterPlanContent`（Worker `kernel/master/storedContent.ts`），`generate_master_plan` handler 与测评派生共用同一份组装，不维护第二份。
+- 派生入口 `deriveRollingSnapshot`（Worker `eval/rollingInput.ts`）供 #1170 的模拟工具调用：输入 Artifact API 或终态报告给出的 `{id, sha256, content}`、该执行项的冻结请求、**已冻结在滚动执行时点 `asOf` 的快照**与必填的 `exportedAt`（输出可复现）。函数只给快照挂上赛季，不改写截止时点：`asOf` 须与快照自己的 `as_of_day`（声明了 `as_of` 时连同瞬时）一致，且不早于赛季生成时点。快照记录覆盖到该时点由调用方负责，与任何导入的测评快照相同：首批周课之后到 `asOf` 的模拟训练数据先并入快照，再派生。校验顺序：原文哈希（大小写与首尾空白不敏感）→ `rolling_input` 缺失或版本不支持 → `rolling_input.source` 与冻结请求一致 → 比赛目标距离与快照 `race_target` 一致、首批周课非空、赛季从周一起算、首批周课从赛季第 1 周起连续 → `asOf` 在赛季内且早于比赛日。随后用共享契约解析 `plan`、`weekly_docs` 与各中间产物，组装 `records.active_master_plan.content`（与生产落库形状一致，另带 `effective_scope: "plan-eval-snapshot"` 标明仅在测评快照生效），由同一份首批周文档填充内嵌 `weekly_docs`、`weekly_plan_weeks` 与 `weekly_plans`，绑定同一赛季 ID，并经滚动 Worker 自己的读档入口 `fromStoredContent` 复读。输出经契约校验的 `RunnerSnapshot/v1`，走现有测试数据导入与 `weekly_plan_batch` 场景提交；正式候选应用、生产用户库与生产写回通道不在测评链路内。
+- 派生阶段的具体错误（`RollingInputError` 的 `code` 与 `fields`）：`artifact_sha256_mismatch`；`artifact_invalid`（不是 JSON、类型不是 `master_plan`、`plan` 或 `weekly_docs` 不合约，以及首批周课为空、赛季起始日不是周一）；`rolling_input_missing`（旧版 Worker 的产物，列出缺失的滚动必需字段并指引用包含本契约的 Worker 重跑）；`rolling_input_version_unsupported`；`rolling_input_invalid`（逐字段路径）；`rolling_input_source_mismatch`（`rolling_input.source` 或比赛目标距离与冻结输入不是同一次执行）；`weekly_docs_mismatch_season`（周课未从赛季第 1 周起连续归属）；`execution_input_invalid`（冻结请求或快照不合约、快照不是新建赛季或缺少比赛目标、`asOf` 或 `exportedAt` 不是带时区偏移的瞬时、`asOf` 早于赛季生成时点或与快照截止日不一致）；`derived_content_invalid`（组装出的赛季 content 未通过滚动读档契约，例如只有完赛目标而没有时间目标）；`derived_cutoff_outside_season`（`asOf` 不在赛季内或不早于比赛日）。提交阶段沿用现有校验：非法中间产物定位到 `records.active_master_plan.content` 的 JSON 路径，赛季或周课归属不一致定位到 `records.weekly_plan_weeks[i]` 或 `records.weekly_plans[i]`。重跑产生新的执行项与 Artifact，原任务与原 Artifact 保留作血缘。
+- TS→Go 接缝守卫：Go 包 `testdata/` 下的 `master_plan_rolling_input.json` 与 `derived_rolling_snapshot.json` 是 Worker 真实构造与派生的输出，由 Worker 测试逐字节钉住（`WRITE_GO_PLAN_EVAL_FIXTURES=1` 重新生成）；Go 测试用后者走现有的快照导入与提交校验，派生多写一个键或 Schema 重生成后不兼容都会在测试中暴露。
 
 ### 测试数据详情
 
@@ -167,8 +175,26 @@ type RawArtifact = Readonly<{
   content: Uint8Array;
 }>;
 
+type RollingInput = Readonly<{
+  schema: "plan-eval-rolling-input/v1";
+  master_plan_id: string;
+  source: {request_id: string; as_of: string};
+  availability: MasterPlanGraphRequest["availability"];
+  policy: PhaseDivisionIntent;
+  skeleton: LoadPlan;
+  anchor: MasterPlanAnchor;
+  audit: DanielsAudit;
+  goal_assessment: GoalAssessment;
+  warnings: readonly string[];
+}>;
+
 type CheckedArtifact =
-  | {type: "master_plan"; plan: MasterPlan; weekly_docs: readonly WeeklyPlan[]}
+  | {
+      type: "master_plan";
+      plan: MasterPlan;
+      weekly_docs: readonly WeeklyPlan[];
+      rolling_input?: RollingInput;
+    }
   | {
       type: "weekly_plan_batch";
       master_plan_id: string;

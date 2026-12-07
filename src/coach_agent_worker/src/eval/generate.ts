@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   DataProviderMasterPlanContextProvider,
   type MasterPlanContextProvider,
@@ -12,6 +13,7 @@ import type { Heartbeat } from "../job/ports.js";
 import { type MasterPlanGraphShim, runMasterKernel } from "../kernel/master/kernel.js";
 import { type RollingHandlerDeps, runRollingJob } from "../kernel/rolling/handler.js";
 import type { ExecutionInput, GenerateResult } from "./protocol.js";
+import { buildRollingInput } from "./rollingInput.js";
 import { SnapshotDataProvider, type SnapshotNotCoveredError } from "./snapshotDataProvider.js";
 
 export interface GenerateDeps {
@@ -26,7 +28,7 @@ const failed = (code: string, message: string): GenerateResult => ({ kind: "fail
 
 /**
  * 对一条冻结输入执行 Generate：装配只读快照 Provider → 跑本镜像的 master / rolling kernel →
- * 产出 `{type:"master_plan", plan, weekly_docs}` 原文，或结构化错误。错误分三类：
+ * 产出 `{type:"master_plan", plan, weekly_docs, rolling_input}` 原文，或结构化错误。错误分三类：
  * 快照/请求不合约（执行输入不兼容）、快照未覆盖被读取的数据（具体缺口）、kernel 的
  * 非完成终态（沿用它自己的稳定错误码）。
  */
@@ -114,7 +116,12 @@ export async function generateArtifact(input: ExecutionInput, deps: GenerateDeps
     return {
       kind: "artifact",
       artifact_type: "master_plan",
-      content: JSON.stringify({ type: "master_plan", plan: result.plan, weekly_docs: result.weeklyDocs }),
+      content: JSON.stringify({
+        type: "master_plan",
+        plan: result.plan,
+        weekly_docs: result.weeklyDocs,
+        rolling_input: buildRollingInput(result, request as MasterPlanGraphRequest, input.as_of, randomUUID()),
+      }),
     };
   } catch (error) {
     // 图把取数失败收成 infrastructure_failure；把快照未覆盖的具体缺口补回报告。

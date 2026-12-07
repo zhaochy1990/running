@@ -1,0 +1,758 @@
+{
+  "schema": "plan-eval-runner-snapshot/v1",
+  "snapshot_id": "0d7b3e92-5a41-4f86-8c3d-1e9f6a2b7c58",
+  "username": "runner-a",
+  "generation_kind": "rolling_continue",
+  "event": "FM",
+  "target_time": "2:50:00",
+  "as_of_day": "2026-11-08",
+  "as_of": "2026-11-08T23:59:59+08:00",
+  "constraints": {
+    "max_run_days_per_week": 5,
+    "no_run_days": []
+  },
+  "expected_start_week": 2,
+  "records": {
+    "profile": {
+      "userId": "11111111-2222-4333-8333-333333333333",
+      "displayName": "runner-a",
+      "dob": null,
+      "sex": "male",
+      "heightCm": 175,
+      "weightKg": 70,
+      "runningAgeRange": "3+"
+    },
+    "injuries": [],
+    "race_target": {
+      "goal_id": "goal-1",
+      "user_id": "11111111-2222-4333-8333-333333333333",
+      "status": "active",
+      "race_date": "2026-11-22",
+      "race_distance": "FM",
+      "race_name": "西安马拉松",
+      "target_finish_time": "2:50:00",
+      "weekly_training_days": 5
+    },
+    "personal_bests": [],
+    "running_calibration": null,
+    "race_history": [],
+    "activities": [],
+    "daily_training_load": [],
+    "daily_recovery": [],
+    "active_master_plan": {
+      "planId": "9c4a7e1d-6f2b-4d83-b507-8e3a91c2d6b8",
+      "revision": 1,
+      "status": "active",
+      "content": {
+        "status": "draft",
+        "goal": {
+          "race_name": "西安马拉松",
+          "distance": "FM",
+          "race_date": "2026-11-22",
+          "target_time": "2:50:00",
+          "timezone": "Asia/Shanghai",
+          "location": "西安",
+          "goal_id": "goal-1"
+        },
+        "start_date": "2026-11-02",
+        "end_date": "2026-11-22",
+        "total_weeks": 3,
+        "phases": [
+          {
+            "id": "phase-1",
+            "name": "base",
+            "start_date": "2026-11-02",
+            "end_date": "2026-11-22",
+            "focus": "建立赛季起点",
+            "weekly_distance_km_low": 70,
+            "weekly_distance_km_high": 80,
+            "key_session_types": [
+              "long_run"
+            ],
+            "milestone_ids": [],
+            "is_completed": false
+          }
+        ],
+        "weeks": [
+          {
+            "week_index": 1,
+            "week_start": "2026-11-02",
+            "phase_id": "phase-1",
+            "target_weekly_km_low": 60,
+            "target_weekly_km_high": 70,
+            "key_sessions": [],
+            "is_recovery_week": false
+          },
+          {
+            "week_index": 2,
+            "week_start": "2026-11-09",
+            "phase_id": "phase-1",
+            "target_weekly_km_low": 60,
+            "target_weekly_km_high": 70,
+            "key_sessions": [],
+            "is_recovery_week": false
+          },
+          {
+            "week_index": 3,
+            "week_start": "2026-11-16",
+            "phase_id": "phase-1",
+            "target_weekly_km_low": 60,
+            "target_weekly_km_high": 70,
+            "key_sessions": [],
+            "is_recovery_week": false
+          }
+        ],
+        "training_principles": [
+          "循序渐进",
+          "长跑练习碳水、液体与电解质补给"
+        ],
+        "generated_by": "coach_agent",
+        "version": 1,
+        "created_at": "2026-11-02T00:00:00Z",
+        "updated_at": "2026-11-02T00:00:00Z",
+        "availability": {
+          "weekly_run_days_max": 6,
+          "strength_sessions_per_week": 2,
+          "strength_available_days": [
+            "monday",
+            "thursday"
+          ],
+          "available_training_windows": [
+            {
+              "day": "monday",
+              "start_time": "06:00",
+              "end_time": "08:00"
+            },
+            {
+              "day": "tuesday",
+              "start_time": "06:00",
+              "end_time": "08:00"
+            },
+            {
+              "day": "wednesday",
+              "start_time": "06:00",
+              "end_time": "08:00"
+            },
+            {
+              "day": "thursday",
+              "start_time": "06:00",
+              "end_time": "08:00"
+            },
+            {
+              "day": "friday",
+              "start_time": "06:00",
+              "end_time": "08:00"
+            },
+            {
+              "day": "saturday",
+              "start_time": "06:00",
+              "end_time": "09:00"
+            }
+          ],
+          "allows_double_sessions": false,
+          "unavailable_days": [
+            "sunday"
+          ]
+        },
+        "milestones": [],
+        "master_plan_id": "9c4a7e1d-6f2b-4d83-b507-8e3a91c2d6b8",
+        "policy": {
+          "phases": [
+            {
+              "canonical": "foundation",
+              "name": "第一阶段·基础期",
+              "start_week": 1,
+              "end_week": 3,
+              "primary_goal": "aerobic_base",
+              "training_goal": "建立有氧基础",
+              "block_mode": "progressive",
+              "rationale": "赛季初有氧储备不足"
+            }
+          ],
+          "taper_weeks": 1,
+          "milestones": [
+            {
+              "phase": "第一阶段·基础期",
+              "signal": "周量",
+              "criterion": "连续 3 周 ≥60km"
+            }
+          ],
+          "gates": [
+            {
+              "phase": "第一阶段·基础期",
+              "signal": "RHR",
+              "criterion": "周均 ≤ 基线+3",
+              "action_if_missed": "降周 15%"
+            },
+            {
+              "phase": "第一阶段·基础期",
+              "signal": "体感",
+              "criterion": "无持续疲劳",
+              "action_if_missed": "转吸收周"
+            }
+          ],
+          "volume_bands": [
+            {
+              "phase": "第一阶段·基础期",
+              "weekly_km_min": 55,
+              "weekly_km_max": 75
+            }
+          ]
+        },
+        "skeleton": {
+          "weeks": [
+            {
+              "week": 1,
+              "canonical": "foundation",
+              "block": 1,
+              "role": "progress",
+              "km": 65,
+              "lr": 24,
+              "q": 1
+            },
+            {
+              "week": 2,
+              "canonical": "foundation",
+              "block": 1,
+              "role": "progress",
+              "km": 65,
+              "lr": 24,
+              "q": 1
+            },
+            {
+              "week": 3,
+              "canonical": "foundation",
+              "block": 1,
+              "role": "progress",
+              "km": 65,
+              "lr": 24,
+              "q": 1
+            }
+          ],
+          "blocks": [
+            {
+              "block": 1,
+              "canonical": "foundation",
+              "start_week": 1,
+              "end_week": 3,
+              "absorb_weeks": [],
+              "boundary": "phase_start"
+            }
+          ],
+          "recovery_policy": [
+            {
+              "id": "normal",
+              "trigger": "体感正常",
+              "action": "常规递进",
+              "depth": "+3~8%/块"
+            }
+          ],
+          "strength_policy": [
+            {
+              "canonical": "foundation",
+              "strength_focus": "基础力量",
+              "quality_family": "E 为主",
+              "strides_note": "不计质量课"
+            }
+          ],
+          "checks": [
+            {
+              "id": "acwr",
+              "pass": true,
+              "detail": "1.12 ≤ 1.3"
+            }
+          ],
+          "milestones": [
+            {
+              "phase": "第一阶段·基础期",
+              "signal": "周量",
+              "criterion": "连续 3 周 ≥60km",
+              "week": 3
+            }
+          ]
+        },
+        "anchor": {
+          "as_of": "2026-11-02",
+          "vdot": 52.9,
+          "vdot_source": "calibration@2026-10-24",
+          "seed": {
+            "ctl": 57,
+            "atl": 57
+          },
+          "coefficient_version": "lsq-20261029",
+          "projection": {
+            "capped": false,
+            "residual": 0
+          }
+        },
+        "audit": {
+          "items": [
+            {
+              "item": "W1 Q 配额",
+              "verdict": "pass",
+              "expectation": "进度周 1 节 T",
+              "actual": "1 节 T"
+            }
+          ],
+          "summary": {
+            "pass": 1,
+            "warn": 0,
+            "fail": 0
+          }
+        },
+        "goal_assessment": {
+          "schema_version": 2,
+          "level": "aggressive_but_plausible",
+          "summary": "Aggressive but plausible goal",
+          "material_conclusions": [
+            {
+              "claim": "goal_requires_improvement",
+              "explanation": "Goal requires improvement",
+              "fact_ids": [
+                "goal.a.improvement_pct"
+              ]
+            }
+          ],
+          "abc_gates": {
+            "A": {
+              "target": {
+                "kind": "time",
+                "time_seconds": 10200,
+                "label": "2:50:00"
+              },
+              "conditions": [
+                {
+                  "signal": "race_specific_performance",
+                  "criterion": "Complete a race-specific validation effort at the required level",
+                  "description": "Evidence gate",
+                  "fact_ids": [
+                    "goal.a.improvement_pct"
+                  ]
+                }
+              ]
+            },
+            "B": {
+              "target": {
+                "kind": "time",
+                "time_seconds": 10380,
+                "label": "2:53:00"
+              },
+              "conditions": [
+                {
+                  "signal": "race_specific_performance",
+                  "criterion": "Complete a race-specific validation effort at the required level",
+                  "description": "Evidence gate",
+                  "fact_ids": [
+                    "goal.a.matching_pb_seconds"
+                  ]
+                }
+              ]
+            },
+            "C": {
+              "target": {
+                "kind": "finish",
+                "time_seconds": null,
+                "label": "Safe completion"
+              },
+              "conditions": [
+                {
+                  "signal": "race_specific_performance",
+                  "criterion": "Complete a race-specific validation effort at the required level",
+                  "description": "Evidence gate",
+                  "fact_ids": [
+                    "load.current_form"
+                  ]
+                }
+              ]
+            }
+          },
+          "conflicts": [],
+          "multi_cycle_path": []
+        },
+        "warnings": [],
+        "weekly_docs": [
+          {
+            "schema": "weekly-plan/v1",
+            "week_name": "2026-11-02_11-08",
+            "sessions": [
+              {
+                "schema": "plan-session/v1",
+                "date": "2026-11-02",
+                "session_index": 0,
+                "summary": "有氧跑",
+                "notes_md": null,
+                "total_distance_m": 8000,
+                "total_duration_s": 2880,
+                "estimated_dose": 47.2,
+                "kind": "run",
+                "spec": null
+              },
+              {
+                "schema": "plan-session/v1",
+                "date": "2026-11-03",
+                "session_index": 0,
+                "summary": "休息",
+                "notes_md": null,
+                "total_distance_m": null,
+                "total_duration_s": null,
+                "estimated_dose": null,
+                "kind": "rest",
+                "spec": null
+              },
+              {
+                "schema": "plan-session/v1",
+                "date": "2026-11-04",
+                "session_index": 0,
+                "summary": "休息",
+                "notes_md": null,
+                "total_distance_m": null,
+                "total_duration_s": null,
+                "estimated_dose": null,
+                "kind": "rest",
+                "spec": null
+              },
+              {
+                "schema": "plan-session/v1",
+                "date": "2026-11-05",
+                "session_index": 0,
+                "summary": "休息",
+                "notes_md": null,
+                "total_distance_m": null,
+                "total_duration_s": null,
+                "estimated_dose": null,
+                "kind": "rest",
+                "spec": null
+              },
+              {
+                "schema": "plan-session/v1",
+                "date": "2026-11-06",
+                "session_index": 0,
+                "summary": "休息",
+                "notes_md": null,
+                "total_distance_m": null,
+                "total_duration_s": null,
+                "estimated_dose": null,
+                "kind": "rest",
+                "spec": null
+              },
+              {
+                "schema": "plan-session/v1",
+                "date": "2026-11-07",
+                "session_index": 0,
+                "summary": "休息",
+                "notes_md": null,
+                "total_distance_m": null,
+                "total_duration_s": null,
+                "estimated_dose": null,
+                "kind": "rest",
+                "spec": null
+              },
+              {
+                "schema": "plan-session/v1",
+                "date": "2026-11-08",
+                "session_index": 0,
+                "summary": "休息",
+                "notes_md": null,
+                "total_distance_m": null,
+                "total_duration_s": null,
+                "estimated_dose": null,
+                "kind": "rest",
+                "spec": null
+              }
+            ],
+            "nutrition": [
+              {
+                "schema": "plan-nutrition/v1",
+                "date": "2026-11-02",
+                "kcal_target": null,
+                "carbs_g": null,
+                "protein_g": null,
+                "fat_g": null,
+                "water_ml": null,
+                "meals": [],
+                "notes_md": null
+              },
+              {
+                "schema": "plan-nutrition/v1",
+                "date": "2026-11-03",
+                "kcal_target": null,
+                "carbs_g": null,
+                "protein_g": null,
+                "fat_g": null,
+                "water_ml": null,
+                "meals": [],
+                "notes_md": null
+              },
+              {
+                "schema": "plan-nutrition/v1",
+                "date": "2026-11-04",
+                "kcal_target": null,
+                "carbs_g": null,
+                "protein_g": null,
+                "fat_g": null,
+                "water_ml": null,
+                "meals": [],
+                "notes_md": null
+              },
+              {
+                "schema": "plan-nutrition/v1",
+                "date": "2026-11-05",
+                "kcal_target": null,
+                "carbs_g": null,
+                "protein_g": null,
+                "fat_g": null,
+                "water_ml": null,
+                "meals": [],
+                "notes_md": null
+              },
+              {
+                "schema": "plan-nutrition/v1",
+                "date": "2026-11-06",
+                "kcal_target": null,
+                "carbs_g": null,
+                "protein_g": null,
+                "fat_g": null,
+                "water_ml": null,
+                "meals": [],
+                "notes_md": null
+              },
+              {
+                "schema": "plan-nutrition/v1",
+                "date": "2026-11-07",
+                "kcal_target": null,
+                "carbs_g": null,
+                "protein_g": null,
+                "fat_g": null,
+                "water_ml": null,
+                "meals": [],
+                "notes_md": null
+              },
+              {
+                "schema": "plan-nutrition/v1",
+                "date": "2026-11-08",
+                "kcal_target": null,
+                "carbs_g": null,
+                "protein_g": null,
+                "fat_g": null,
+                "water_ml": null,
+                "meals": [],
+                "notes_md": null
+              }
+            ],
+            "notes_md": null,
+            "coach_notes": "建立有氧基础；第 1 周（progress）",
+            "week_index": 1,
+            "phase_name": "base",
+            "phase_goal": "建立有氧基础（赛季初有氧储备不足）",
+            "target_weekly_km_low": 65,
+            "target_weekly_km_high": 65,
+            "is_recovery_week": false,
+            "planned_dose": 210.5,
+            "load_ratio_projection": null,
+            "km_deviation_pct": 0,
+            "source": "llm"
+          }
+        ],
+        "effective_scope": "plan-eval-snapshot"
+      }
+    },
+    "weekly_plan_weeks": [
+      {
+        "week_start": "2026-11-02",
+        "master_plan_id": "9c4a7e1d-6f2b-4d83-b507-8e3a91c2d6b8",
+        "revision": 1
+      }
+    ],
+    "weekly_plans": [
+      {
+        "week_start": "2026-11-02",
+        "content": {
+          "schema": "weekly-plan/v1",
+          "week_name": "2026-11-02_11-08",
+          "sessions": [
+            {
+              "schema": "plan-session/v1",
+              "date": "2026-11-02",
+              "session_index": 0,
+              "summary": "有氧跑",
+              "notes_md": null,
+              "total_distance_m": 8000,
+              "total_duration_s": 2880,
+              "estimated_dose": 47.2,
+              "kind": "run",
+              "spec": null
+            },
+            {
+              "schema": "plan-session/v1",
+              "date": "2026-11-03",
+              "session_index": 0,
+              "summary": "休息",
+              "notes_md": null,
+              "total_distance_m": null,
+              "total_duration_s": null,
+              "estimated_dose": null,
+              "kind": "rest",
+              "spec": null
+            },
+            {
+              "schema": "plan-session/v1",
+              "date": "2026-11-04",
+              "session_index": 0,
+              "summary": "休息",
+              "notes_md": null,
+              "total_distance_m": null,
+              "total_duration_s": null,
+              "estimated_dose": null,
+              "kind": "rest",
+              "spec": null
+            },
+            {
+              "schema": "plan-session/v1",
+              "date": "2026-11-05",
+              "session_index": 0,
+              "summary": "休息",
+              "notes_md": null,
+              "total_distance_m": null,
+              "total_duration_s": null,
+              "estimated_dose": null,
+              "kind": "rest",
+              "spec": null
+            },
+            {
+              "schema": "plan-session/v1",
+              "date": "2026-11-06",
+              "session_index": 0,
+              "summary": "休息",
+              "notes_md": null,
+              "total_distance_m": null,
+              "total_duration_s": null,
+              "estimated_dose": null,
+              "kind": "rest",
+              "spec": null
+            },
+            {
+              "schema": "plan-session/v1",
+              "date": "2026-11-07",
+              "session_index": 0,
+              "summary": "休息",
+              "notes_md": null,
+              "total_distance_m": null,
+              "total_duration_s": null,
+              "estimated_dose": null,
+              "kind": "rest",
+              "spec": null
+            },
+            {
+              "schema": "plan-session/v1",
+              "date": "2026-11-08",
+              "session_index": 0,
+              "summary": "休息",
+              "notes_md": null,
+              "total_distance_m": null,
+              "total_duration_s": null,
+              "estimated_dose": null,
+              "kind": "rest",
+              "spec": null
+            }
+          ],
+          "nutrition": [
+            {
+              "schema": "plan-nutrition/v1",
+              "date": "2026-11-02",
+              "kcal_target": null,
+              "carbs_g": null,
+              "protein_g": null,
+              "fat_g": null,
+              "water_ml": null,
+              "meals": [],
+              "notes_md": null
+            },
+            {
+              "schema": "plan-nutrition/v1",
+              "date": "2026-11-03",
+              "kcal_target": null,
+              "carbs_g": null,
+              "protein_g": null,
+              "fat_g": null,
+              "water_ml": null,
+              "meals": [],
+              "notes_md": null
+            },
+            {
+              "schema": "plan-nutrition/v1",
+              "date": "2026-11-04",
+              "kcal_target": null,
+              "carbs_g": null,
+              "protein_g": null,
+              "fat_g": null,
+              "water_ml": null,
+              "meals": [],
+              "notes_md": null
+            },
+            {
+              "schema": "plan-nutrition/v1",
+              "date": "2026-11-05",
+              "kcal_target": null,
+              "carbs_g": null,
+              "protein_g": null,
+              "fat_g": null,
+              "water_ml": null,
+              "meals": [],
+              "notes_md": null
+            },
+            {
+              "schema": "plan-nutrition/v1",
+              "date": "2026-11-06",
+              "kcal_target": null,
+              "carbs_g": null,
+              "protein_g": null,
+              "fat_g": null,
+              "water_ml": null,
+              "meals": [],
+              "notes_md": null
+            },
+            {
+              "schema": "plan-nutrition/v1",
+              "date": "2026-11-07",
+              "kcal_target": null,
+              "carbs_g": null,
+              "protein_g": null,
+              "fat_g": null,
+              "water_ml": null,
+              "meals": [],
+              "notes_md": null
+            },
+            {
+              "schema": "plan-nutrition/v1",
+              "date": "2026-11-08",
+              "kcal_target": null,
+              "carbs_g": null,
+              "protein_g": null,
+              "fat_g": null,
+              "water_ml": null,
+              "meals": [],
+              "notes_md": null
+            }
+          ],
+          "notes_md": null,
+          "coach_notes": "建立有氧基础；第 1 周（progress）",
+          "week_index": 1,
+          "phase_name": "base",
+          "phase_goal": "建立有氧基础（赛季初有氧储备不足）",
+          "target_weekly_km_low": 65,
+          "target_weekly_km_high": 65,
+          "is_recovery_week": false,
+          "planned_dose": 210.5,
+          "load_ratio_projection": null,
+          "km_deviation_pct": 0,
+          "source": "llm"
+        }
+      }
+    ],
+    "sync_coverage": null
+  },
+  "provenance": {
+    "source": "test; rolling season derived from plan-eval artifact 2f8d5b30-7c46-4e19-9a7f-3b1d0c8e5a24 (sha256 baaaf0af8345de515e727cbade3c78d79c56336905b007090945645d17d9dea7)",
+    "exported_at": "2026-11-24T00:00:00.000Z"
+  }
+}
