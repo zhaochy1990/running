@@ -120,4 +120,6 @@ Two facts make unification cheap right now:
 
 Managed Go Pipeline Runs support transactional step dispatch, same-step continuation, and a linked Run on success. The current step and queued Job commit together. The Worker publishes after commit and uses persisted availability, attempt-sensitive transitions, and reconciliation to recover missing pointers and callbacks.
 
+A managed Run keeps the step order saved when it was created. Dispatch, continuation, rewind and retry resolve each saved step by name so reordering the registered definition affects new Runs only.
+
 `onboarding_initial_sync` and `onboarding_backfill` use this lifecycle for all first-sync execution. The first Run owns the watch binding revision, and the second Run points to it through `parent_run_id`. Both Run and Job state live in `pipeline_runs` and `jobs`. Provider checkpoints, coverage, and published analysis remain domain records keyed by the initial Run ID. Onboarding status and retry read the active Run for the current binding. The standalone manual sync pipelines retain their existing dispatch behavior.
