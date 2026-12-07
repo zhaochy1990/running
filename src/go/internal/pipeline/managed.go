@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"go.uber.org/zap"
@@ -100,8 +101,12 @@ func (o *Orchestrator) RetryManagedWithReservation(ctx context.Context, runID st
 			return false, ErrNoFailedStep
 		}
 		i := failedManagedStep(run)
-		if i < 0 || i >= len(def.Steps) {
+		if i < 0 {
 			return false, ErrNoFailedStep
+		}
+		def, err := managedDefinitionForRun(def, run)
+		if err != nil {
+			return false, err
 		}
 		step := &run.Steps[i]
 		input, err := managedRetryInput(ctx, tx, run, def.Steps[i], i)
@@ -154,6 +159,30 @@ func managedRetryInput(ctx context.Context, tx job.ManagedPipelineTx, run *job.P
 
 func managedStepInput(run *job.PipelineRun, def StepDef, upstream string) string {
 	return mergeStepInput(run.InputJSON, mergeStepInput(def.InputJSON, upstream))
+}
+
+func managedDefinitionForRun(def Def, run *job.PipelineRun) (Def, error) {
+	if slices.EqualFunc(def.Steps, run.Steps, func(registered StepDef, saved job.PipelineStep) bool {
+		return registered.Name == saved.Name && registered.JobType == saved.JobType
+	}) {
+		return def, nil
+	}
+	byName := make(map[string]StepDef, len(def.Steps))
+	for _, step := range def.Steps {
+		if _, exists := byName[step.Name]; exists {
+			return Def{}, fmt.Errorf("pipeline %q cannot restore step order with repeated step name %q", run.Name, step.Name)
+		}
+		byName[step.Name] = step
+	}
+	def.Steps = make([]StepDef, len(run.Steps))
+	for i, step := range run.Steps {
+		registered, ok := byName[step.Name]
+		if !ok {
+			return Def{}, fmt.Errorf("pipeline %q has no managed definition for step %q", run.Name, step.Name)
+		}
+		def.Steps[i] = registered
+	}
+	return def, nil
 }
 
 func failedManagedStep(run *job.PipelineRun) int {
@@ -226,8 +255,12 @@ func (o *Orchestrator) applyManagedResult(ctx context.Context, delivered *job.Jo
 			return false, tx.MarkJobApplied(ctx, j.ID, now)
 		}
 		def, ok := o.reg.Get(run.Name)
-		if !ok || !def.Managed || i >= len(def.Steps) {
-			return false, fmt.Errorf("pipeline %q has no managed definition for step %d", run.Name, i)
+		if !ok || !def.Managed {
+			return false, fmt.Errorf("pipeline %q has no managed definition", run.Name)
+		}
+		def, err = managedDefinitionForRun(def, run)
+		if err != nil {
+			return false, err
 		}
 		next, err = o.advanceManaged(ctx, tx, run, def, i, j, now)
 		if err != nil {

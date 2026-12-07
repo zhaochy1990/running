@@ -72,6 +72,77 @@ func managedMySQL(t *testing.T) *storage.Store {
 	return s
 }
 
+func TestManagedPipelineKeepsSavedOrderAcrossDefinitionReorder(t *testing.T) {
+	s := managedMySQL(t)
+	ctx := t.Context()
+	pub := &managedTestPublisher{}
+	enq := job.NewStoreEnqueuer(s.Jobs(), pub)
+	routes := StepDef{Name: "routes", JobType: "routes", ContinueOnFailure: true, InputJSON: `{"stage":"routes"}`,
+		Continue: func(j *job.Job) (string, bool) { return "", j.ResultJSON == `{"status":"in_progress"}` }}
+	calibration := StepDef{Name: "calibration", JobType: "calibration", Background: true, InputJSON: `{"request":true}`}
+	metrics := StepDef{Name: "metrics", JobType: "metrics",
+		Rewind: func(j *job.Job) (string, string, time.Duration) {
+			if j.ResultJSON == `{"status":"stale_inputs"}` {
+				return "calibration", "", 0
+			}
+			return "", "", 0
+		},
+	}
+	original := NewRegistry()
+	original.MustRegister(Def{Name: "backfill", Managed: true, Steps: []StepDef{routes, calibration, metrics}})
+	run, err := New(s.Pipelines(), enq, original).StartManaged(ctx, "backfill", uuid.NewString(), "", "", "{}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := NewRegistry()
+	updated.MustRegister(Def{Name: "backfill", Managed: true, Steps: []StepDef{calibration, metrics, routes}})
+	o := New(s.Pipelines(), enq, updated)
+	load := func() *job.PipelineRun {
+		t.Helper()
+		stored, err := s.Pipelines().Get(ctx, run.RunID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stored
+	}
+	expect := func(stepName, jobType, input string) {
+		t.Helper()
+		stored := load()
+		step := stored.Steps[stored.CurrentStep]
+		j, err := s.Jobs().Get(ctx, step.JobID)
+		if err != nil || step.Name != stepName || j.Type != jobType || j.InputJSON != input {
+			t.Fatalf("expected %s (%s) with input %s, got step %+v and job %+v: %v", stepName, jobType, input, step, j, err)
+		}
+	}
+
+	settleManagedForTest(t, s, o, run, job.StatusDone, `{"status":"in_progress"}`)
+	expect("routes", "routes", `{"stage":"routes"}`)
+	if step := load().Steps[0]; step.ChunkSeq != 1 {
+		t.Fatalf("route continuation = %+v", step)
+	}
+	settleManagedForTest(t, s, o, load(), job.StatusFailed, `{}`)
+	expect("calibration", "calibration", `{"request":true,"stage":"routes"}`)
+	if err := o.RetryManaged(ctx, run.RunID); err != nil {
+		t.Fatal(err)
+	}
+	retryRun := load()
+	retry, err := s.Jobs().Get(ctx, retryRun.Steps[0].JobID)
+	if err != nil || retry.StepName != "routes" || retry.Type != "routes" || retry.InputJSON != `{"stage":"routes"}` {
+		t.Fatalf("route retry = %+v, %v", retry, err)
+	}
+	retryRun.CurrentStep = 0
+	settleManagedForTest(t, s, o, retryRun, job.StatusDone, `{"stage":"routes"}`)
+	settleManagedForTest(t, s, o, load(), job.StatusDone, `{}`)
+	expect("metrics", "metrics", "")
+	settleManagedForTest(t, s, o, load(), job.StatusDone, `{"status":"stale_inputs"}`)
+	expect("calibration", "calibration", `{"request":true,"stage":"routes"}`)
+	settleManagedForTest(t, s, o, load(), job.StatusDone, `{}`)
+	settleManagedForTest(t, s, o, load(), job.StatusDone, `{}`)
+	if stored := load(); stored.Status != job.StatusDone || stored.Outcome != "completed" {
+		t.Fatalf("settled run = %+v", stored)
+	}
+}
+
 func TestManagedPipelineRecoversPublishAndHandoff(t *testing.T) {
 	s := managedMySQL(t)
 	ctx := t.Context()
