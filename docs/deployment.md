@@ -448,7 +448,9 @@ docker run -p 8080:8080 -v ./data:/app/data stride
 
 ## 首次同步后的历史重算
 
-当 Worker 的 `STRIDE_WORKER_RUNTIME_HISTORICAL_RECOMPUTE_ENABLED` 和 `STRIDE_WORKER_RUNTIME_HISTORICAL_METRICS_RECOMPUTE_ENABLED` 均开启时，`onboarding_backfill` 在历史数据与辅助步骤完成后运行历史校准和历史指标重算。两个步骤沿用同一上海日期与冻结校准结果，缺项完成允许接力。任一执行开关关闭时，流水线标记相应历史分析步骤为跳过。
+当 Worker 的 `STRIDE_WORKER_RUNTIME_HISTORICAL_RECOMPUTE_ENABLED` 和 `STRIDE_WORKER_RUNTIME_HISTORICAL_METRICS_RECOMPUTE_ENABLED` 均开启时，`onboarding_backfill` 在历史数据与比赛识别完成后运行历史校准和历史指标重算。两个步骤沿用同一上海日期与冻结校准结果，缺项完成允许接力。任一执行开关关闭时，流水线标记相应历史分析步骤为跳过。新建 Run 在重算步骤收尾后补齐列表的路线形状，形状生成失败时记录缺口，并允许单独重试。已有 Run 沿用创建时的步骤顺序。
+
+首次部署新的步骤顺序时，先停止旧版本 Worker 消费，再启动新版本 Worker。旧 Worker 按注册位置查找步骤定义，无法恢复使用新顺序创建的 Run。
 
 新数据导致历史重算输入作废时，Runner 可在同一 Run 内从历史校准重新推进。超过自动重跑预算或 Job 重试耗尽时，在 Admin Dashboard 查看 Run 的失败步骤和错误码，结合重算表的 `supersede_reason` 定位原因。确认绑定和数据稳定后，可用 `POST /api/users/me/onboarding/sync` 的 `{"retry":true}` 重试。单独运行历史重算的内部 Job API 仍可使用。
 

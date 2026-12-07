@@ -370,10 +370,14 @@ func TestOnboardingPipelineMySQL_InitialBackfillCompatibility(t *testing.T) {
 	if _, ok := h.service.UnfinishedRecentActivityWindow(ctx, sess.UserID, "coros"); ok {
 		t.Fatal("finished onboarding must not keep the recent-window override")
 	}
-	for _, step := range backfill.Steps[len(backfill.Steps)-2:] {
-		if step.Outcome != "skipped" || step.Reason == "" {
-			t.Fatalf("disabled historical step = %+v", step)
+	tail := backfill.Steps[len(backfill.Steps)-3:]
+	for i, name := range []string{calibrationStep, metricsStep} {
+		if step := tail[i]; step.Name != name || step.Outcome != "skipped" || step.Reason == "" {
+			t.Fatalf("disabled historical step %s = %+v", name, step)
 		}
+	}
+	if step := tail[2]; step.Name != routeShapesStep || step.Status != job.StatusDone {
+		t.Fatalf("final route shapes step = %+v", step)
 	}
 	h.service.Sweep(ctx)
 	runs, err := h.store.PipelineRunsByUser(ctx, sess.UserID)

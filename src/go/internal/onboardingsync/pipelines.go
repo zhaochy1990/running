@@ -45,11 +45,11 @@ func RegisterPipelines(reg *pipeline.Registry) {
 		{Name: analysisRefreshStep, JobType: catalog.JobTypeOnboardingRecentAnalysis, Background: true,
 			InputJSON: stageInputJSON(storage.OnboardingSyncStageRecentAnalysis), Continue: continueAnalysisWait, ContinuationDelay: analysisWaitDelay},
 		backfill(raceDetectionStep),
-		shapes,
 		{Name: calibrationStep, JobType: catalog.JobTypeHistoricalCalibrationRecompute, Background: true,
 			InputJSON: `{"run_id":"","chunk_seq":0,"request":true}`, Continue: continueHistoricalStage, ContinuationDelay: historicalContinuationDelay, Rewind: rewindHistoricalInputs},
 		{Name: metricsStep, JobType: catalog.JobTypeHistoricalMetricsRecompute, Background: true,
 			InputJSON: `{"run_id":"","chunk_seq":0,"request":true}`, Continue: continueHistoricalStage, ContinuationDelay: historicalContinuationDelay, Rewind: rewindHistoricalInputs},
+		shapes,
 	}})
 }
 
