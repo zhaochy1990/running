@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"go.uber.org/zap"
@@ -161,8 +162,16 @@ func managedStepInput(run *job.PipelineRun, def StepDef, upstream string) string
 }
 
 func managedDefinitionForRun(def Def, run *job.PipelineRun) (Def, error) {
+	if slices.EqualFunc(def.Steps, run.Steps, func(registered StepDef, saved job.PipelineStep) bool {
+		return registered.Name == saved.Name
+	}) {
+		return def, nil
+	}
 	byName := make(map[string]StepDef, len(def.Steps))
 	for _, step := range def.Steps {
+		if _, exists := byName[step.Name]; exists {
+			return Def{}, fmt.Errorf("pipeline %q cannot restore step order with repeated step name %q", run.Name, step.Name)
+		}
 		byName[step.Name] = step
 	}
 	def.Steps = make([]StepDef, len(run.Steps))

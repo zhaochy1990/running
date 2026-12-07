@@ -11,6 +11,26 @@ import (
 	"github.com/zhaochy1990/stride/internal/job"
 )
 
+func TestManagedDefinitionForRunPreservesRepeatedStepsInSavedOrder(t *testing.T) {
+	def := Def{Name: "sync", Steps: []StepDef{
+		{Name: "import", JobType: "recent_import"},
+		{Name: "import", JobType: "historical_import"},
+		{Name: "analysis", JobType: "analysis"},
+	}}
+	run := &job.PipelineRun{Name: def.Name, Steps: []job.PipelineStep{
+		{Name: "import"}, {Name: "import"}, {Name: "analysis"},
+	}}
+	resolved, err := managedDefinitionForRun(def, run)
+	if err != nil || resolved.Steps[0].JobType != "recent_import" || resolved.Steps[1].JobType != "historical_import" {
+		t.Fatalf("resolved repeated steps = %+v, %v", resolved.Steps, err)
+	}
+
+	run.Steps[1], run.Steps[2] = run.Steps[2], run.Steps[1]
+	if _, err := managedDefinitionForRun(def, run); err == nil {
+		t.Fatal("expected ambiguous reordered steps to be rejected")
+	}
+}
+
 // --- fakes ---------------------------------------------------------------
 
 type fakeEnqueuer struct {
