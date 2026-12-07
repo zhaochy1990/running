@@ -18,14 +18,16 @@ func TestManagedDefinitionForRunPreservesRepeatedStepsInSavedOrder(t *testing.T)
 		{Name: "analysis", JobType: "analysis"},
 	}}
 	run := &job.PipelineRun{Name: def.Name, Steps: []job.PipelineStep{
-		{Name: "import"}, {Name: "import"}, {Name: "analysis"},
+		{Name: "import", JobType: "recent_import"},
+		{Name: "import", JobType: "historical_import"},
+		{Name: "analysis", JobType: "analysis"},
 	}}
 	resolved, err := managedDefinitionForRun(def, run)
 	if err != nil || resolved.Steps[0].JobType != "recent_import" || resolved.Steps[1].JobType != "historical_import" {
 		t.Fatalf("resolved repeated steps = %+v, %v", resolved.Steps, err)
 	}
 
-	run.Steps[1], run.Steps[2] = run.Steps[2], run.Steps[1]
+	run.Steps[0], run.Steps[1] = run.Steps[1], run.Steps[0]
 	if _, err := managedDefinitionForRun(def, run); err == nil {
 		t.Fatal("expected ambiguous reordered steps to be rejected")
 	}

@@ -163,7 +163,7 @@ func managedStepInput(run *job.PipelineRun, def StepDef, upstream string) string
 
 func managedDefinitionForRun(def Def, run *job.PipelineRun) (Def, error) {
 	if slices.EqualFunc(def.Steps, run.Steps, func(registered StepDef, saved job.PipelineStep) bool {
-		return registered.Name == saved.Name
+		return registered.Name == saved.Name && registered.JobType == saved.JobType
 	}) {
 		return def, nil
 	}
