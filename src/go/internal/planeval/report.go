@@ -21,6 +21,7 @@ type ResultSummary struct {
 	Fail    int `json:"fail"`
 	Error   int `json:"error"`
 	Running int `json:"running"`
+	Pending int `json:"pending,omitempty"`
 }
 
 type ScenarioResultView struct {
@@ -57,6 +58,9 @@ func executionResult(e ExecutionView) string {
 	if e.Artifact != nil && !e.Artifact.SchemaValid {
 		return "fail"
 	}
+	if e.Evaluate.Status == storage.PlanEvalEvaluateNotEvaluated {
+		return "pending"
+	}
 	if !storage.PlanEvalEvaluateTerminal(e.Evaluate.Status) {
 		return "running"
 	}
@@ -83,6 +87,8 @@ func (s *ResultSummary) add(result string) {
 		s.Fail++
 	case "error":
 		s.Error++
+	case "pending":
+		s.Pending++
 	default:
 		s.Running++
 	}
@@ -92,6 +98,8 @@ func (s ResultSummary) result() string {
 	switch {
 	case s.Running > 0:
 		return "running"
+	case s.Pending > 0:
+		return "pending"
 	case s.Error > 0:
 		return "error"
 	case s.Fail > 0:
@@ -154,62 +162,164 @@ func (w *reportWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// TaskReport retains its slot until cleanup after HTTP copying. Read/encoding
-// errors occur before headers; temporary files contain private original bytes.
-func (s *Service) TaskReport(ctx context.Context, id string) (*os.File, func(), *Error) {
+func (s *Service) takeReportSlot(ctx context.Context) (release func(), err *Error) {
 	select {
 	case s.reportSlot <- struct{}{}:
 	case <-ctx.Done():
-		return nil, nil, s.internal(ctx.Err())
+		return nil, s.internal(ctx.Err())
 	}
-	release := sync.OnceFunc(func() { <-s.reportSlot })
-	keepSlot := false
-	defer func() {
-		if !keepSlot {
-			release()
-		}
-	}()
+	return sync.OnceFunc(func() { <-s.reportSlot }), nil
+}
+
+func spoolReport(ctx context.Context, write func(io.Writer) error) (*os.File, error) {
+	file, err := os.CreateTemp("", "plan-eval-report-*.json")
+	if err != nil {
+		return nil, err
+	}
+	if err = os.Remove(file.Name()); err != nil {
+		file.Close()
+		return nil, err
+	}
+	if err = write(&reportWriter{Writer: file, remaining: maxReportBytes}); err == nil {
+		_, err = file.Seek(0, io.SeekStart)
+	}
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	return file, nil
+}
+
+func (s *Service) reportFailure(err error) *Error {
+	if errors.Is(err, errReportTooLarge) {
+		return fail(413, "report_too_large", "报告超过 4 GiB，请拆分任务后重试。")
+	}
+	return s.internal(err)
+}
+
+// TaskReport retains its slot until cleanup after HTTP copying. Read/encoding
+// errors occur before headers; temporary files contain private original bytes.
+func (s *Service) TaskReport(ctx context.Context, id string) (*os.File, func(), *Error) {
+	release, slotErr := s.takeReportSlot(ctx)
+	if slotErr != nil {
+		return nil, nil, slotErr
+	}
+	abort := func(err *Error) (*os.File, func(), *Error) {
+		release()
+		return nil, nil, err
+	}
 	task, readErr := s.store.PlanEvalReportMetadata(ctx, id)
 	if readErr != nil {
-		return nil, nil, s.mapStorageError(readErr)
+		return abort(s.mapStorageError(readErr))
 	}
 	// Settlement commits the terminal task and all results atomically; afterwards
 	// neither worker leases nor cleanup can change these frozen records.
 	if task.Status != storage.PlanEvalTaskDone {
-		return nil, nil, &Error{Status: 409, Code: "task_not_final", Detail: "任务尚未终结，请等待全部执行项完成后导出。", Extra: map[string]any{"task_id": task.ID, "status": task.Status}}
+		return abort(&Error{Status: 409, Code: "task_not_final", Detail: "任务尚未终结，请等待全部执行项完成后导出。", Extra: map[string]any{"task_id": task.ID, "status": task.Status}})
 	}
 	if task.SizeBytes > maxReportMetadataBytes {
-		return nil, nil, fail(413, "report_too_large", "报告元数据超过 64 MiB 保守预算，请拆分任务后重试。")
+		return abort(fail(413, "report_too_large", "报告元数据超过 64 MiB 保守预算，请拆分任务后重试。"))
 	}
 	detail, err := s.taskDetail(ctx, task.ID, false)
 	if err != nil {
+		return abort(err)
+	}
+	file, e := spoolReport(ctx, func(w io.Writer) error {
+		return writeTaskReport(ctx, w, detail, s.store.PlanEvalExecutionInput, s.store.GetPlanEvalArtifact)
+	})
+	if e != nil {
+		return abort(s.reportFailure(e))
+	}
+	return file, sync.OnceFunc(func() { file.Close(); release() }), nil
+}
+
+const evaluationReportSchema = "plan-eval-evaluation-report/v1"
+
+type EvaluationReportView struct {
+	EvaluationRunView
+	Schema           string                     `json:"schema"`
+	AgentVersion     string                     `json:"agent_version"`
+	ExecutionInputs  map[string]ReportInputView `json:"execution_inputs"`
+	ArtifactContents map[string]string          `json:"artifact_contents"`
+}
+
+func (s *Service) EvaluationReport(ctx context.Context, taskID, runID string) (*os.File, func(), *Error) {
+	if runID == InitialEvaluationID {
+		task, terr := s.store.GetPlanEvalTask(ctx, taskID)
+		if terr != nil {
+			return nil, nil, s.mapStorageError(terr)
+		}
+		if task.GenerateOnly() {
+			return nil, nil, s.mapStorageError(storage.ErrPlanEvalNotFound)
+		}
+		return s.TaskReport(ctx, taskID)
+	}
+	release, slotErr := s.takeReportSlot(ctx)
+	if slotErr != nil {
+		return nil, nil, slotErr
+	}
+	abort := func(err *Error) (*os.File, func(), *Error) {
+		release()
 		return nil, nil, err
 	}
-	file, e := os.CreateTemp("", "plan-eval-report-*.json")
+	task, terr := s.store.GetPlanEvalTask(ctx, taskID)
+	if terr != nil {
+		return abort(s.mapStorageError(terr))
+	}
+	run, rerr := s.store.GetPlanEvalEvaluationRun(ctx, runID)
+	if rerr != nil {
+		return abort(s.mapStorageError(rerr))
+	}
+	if run.TaskID != task.ID {
+		return abort(s.mapStorageError(storage.ErrPlanEvalNotFound))
+	}
+	if run.Status != storage.PlanEvalEvaluationDone && run.Status != storage.PlanEvalEvaluationFailed {
+		return abort(&Error{Status: 409, Code: "evaluation_not_final", Detail: "本轮评估尚未终结，请等待评估完成后导出。", Extra: map[string]any{"run_id": run.ID, "status": run.Status}})
+	}
+	view, verr := s.storedRound(ctx, task, *run, true)
+	if verr != nil {
+		return abort(verr)
+	}
+	file, e := spoolReport(ctx, func(w io.Writer) error {
+		return writeEvaluationReport(ctx, w, view, task.AgentVersion, s.store.PlanEvalExecutionInput, s.store.GetPlanEvalArtifact)
+	})
 	if e != nil {
-		return nil, nil, s.internal(e)
+		return abort(s.reportFailure(e))
 	}
-	// Unlink while open: even a process crash cannot leave private report files.
-	if e = os.Remove(file.Name()); e != nil {
-		file.Close()
-		return nil, nil, s.internal(e)
-	}
-	cleanup := sync.OnceFunc(func() { file.Close(); release() })
-	if e = writeTaskReport(ctx, &reportWriter{Writer: file, remaining: maxReportBytes}, detail, s.store.PlanEvalExecutionInput, s.store.GetPlanEvalArtifact); e == nil {
-		_, e = file.Seek(0, io.SeekStart)
-	}
-	if e != nil {
-		cleanup()
-		if errors.Is(e, errReportTooLarge) {
-			return nil, nil, fail(413, "report_too_large", "报告超过 4 GiB，请拆分任务后重试。")
-		}
-		return nil, nil, s.internal(e)
-	}
-	keepSlot = true
-	return file, cleanup, nil
+	return file, sync.OnceFunc(func() { file.Close(); release() }), nil
 }
 
 func writeTaskReport(ctx context.Context, w io.Writer, detail *TaskDetailView,
+	readInput func(context.Context, string) (*storage.PlanEvalExecution, error),
+	readArtifact func(context.Context, string) (*storage.PlanEvalArtifact, error),
+) error {
+	header, err := json.Marshal(struct {
+		TaskDetailView
+		Schema string `json:"schema"`
+		TaskID string `json:"task_id"`
+	}{*detail, "plan-eval-report/v1", detail.ID})
+	if err != nil {
+		return err
+	}
+	return writeReport(ctx, w, header, detail.ID, detail.Executions, readInput, readArtifact)
+}
+
+func writeEvaluationReport(ctx context.Context, w io.Writer, view *EvaluationRunView, agentVersion string,
+	readInput func(context.Context, string) (*storage.PlanEvalExecution, error),
+	readArtifact func(context.Context, string) (*storage.PlanEvalArtifact, error),
+) error {
+	header, err := json.Marshal(struct {
+		EvaluationRunView
+		Schema       string `json:"schema"`
+		AgentVersion string `json:"agent_version"`
+	}{*view, evaluationReportSchema, agentVersion})
+	if err != nil {
+		return err
+	}
+	return writeReport(ctx, w, header, view.TaskID, view.Executions, readInput, readArtifact)
+}
+
+func writeReport(ctx context.Context, w io.Writer, header []byte, taskID string, executions []ExecutionView,
 	readInput func(context.Context, string) (*storage.PlanEvalExecution, error),
 	readArtifact func(context.Context, string) (*storage.PlanEvalArtifact, error),
 ) error {
@@ -230,86 +340,78 @@ func writeTaskReport(ctx context.Context, w io.Writer, detail *TaskDetailView,
 		}
 		return write(raw)
 	}
-	header, err := json.Marshal(struct {
-		TaskDetailView
-		Schema string `json:"schema"`
-		TaskID string `json:"task_id"`
-	}{*detail, "plan-eval-report/v1", detail.ID})
-	if err != nil {
+	if err := write(header[:len(header)-1]); err != nil {
 		return err
 	}
-	if err = write(header[:len(header)-1]); err != nil {
-		return err
-	}
-	if err = write([]byte(`,"execution_inputs":{`)); err != nil {
+	if err := write([]byte(`,"execution_inputs":{`)); err != nil {
 		return err
 	}
 	// Match encoding/json's map-key order regardless of database row order.
-	executions := append([]ExecutionView(nil), detail.Executions...)
-	sort.Slice(executions, func(i, j int) bool { return executions[i].ID < executions[j].ID })
-	for i, execution := range executions {
-		if err = ctx.Err(); err != nil {
+	sorted := append([]ExecutionView(nil), executions...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].ID < sorted[j].ID })
+	for i, execution := range sorted {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		input, err := readInput(ctx, execution.ID)
 		if err != nil {
 			return err
 		}
-		if input.TaskID != detail.ID || input.ID != execution.ID {
+		if input.TaskID != taskID || input.ID != execution.ID {
 			return storage.ErrPlanEvalNotFound
 		}
 		if i > 0 {
-			if err = write([]byte(",")); err != nil {
+			if err := write([]byte(",")); err != nil {
 				return err
 			}
 		}
-		if err = value(execution.ID); err != nil {
+		if err := value(execution.ID); err != nil {
 			return err
 		}
-		if err = write([]byte(":")); err != nil {
+		if err := write([]byte(":")); err != nil {
 			return err
 		}
-		if err = value(ReportInputView{
+		if err := value(ReportInputView{
 			AsOf: input.AsOf, RequestJSON: input.RequestJSON, SnapshotJSON: input.SnapshotJSON,
 			RequestSHA256: documentSHA256(input.RequestJSON), SnapshotSHA256: documentSHA256(input.SnapshotJSON),
 		}); err != nil {
 			return err
 		}
 	}
-	if err = write([]byte(`},"artifact_contents":{`)); err != nil {
+	if err := write([]byte(`},"artifact_contents":{`)); err != nil {
 		return err
 	}
 	artifactIDs := []string{}
-	for _, execution := range executions {
+	for _, execution := range sorted {
 		if execution.Artifact != nil {
 			artifactIDs = append(artifactIDs, execution.Artifact.ID)
 		}
 	}
 	sort.Strings(artifactIDs)
 	for i, id := range artifactIDs {
-		if err = ctx.Err(); err != nil {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		artifact, err := readArtifact(ctx, id)
 		if err != nil {
 			return err
 		}
-		if artifact.TaskID != detail.ID || artifact.ID != id {
+		if artifact.TaskID != taskID || artifact.ID != id {
 			return storage.ErrPlanEvalNotFound
 		}
 		if i > 0 {
-			if err = write([]byte(",")); err != nil {
+			if err := write([]byte(",")); err != nil {
 				return err
 			}
 		}
-		if err = value(id); err != nil {
+		if err := value(id); err != nil {
 			return err
 		}
-		if err = write([]byte(":")); err != nil {
+		if err := write([]byte(":")); err != nil {
 			return err
 		}
 		// Even invalid JSON is a string, preserving its original bytes and digest.
-		if err = value(artifact.Content); err != nil {
+		if err := value(artifact.Content); err != nil {
 			return err
 		}
 	}

@@ -78,7 +78,7 @@ func (s *Store) AutoMigratePlanEval(ctx context.Context) error {
 	models := []any{
 		&PlanEvalScenario{}, &PlanEvalRunnerSnapshot{}, &PlanEvalRule{}, &PlanEvalTask{},
 		&PlanEvalLaunchConfig{}, &PlanEvalFrozenRule{}, &PlanEvalExecution{}, &PlanEvalArtifact{},
-		&PlanEvalReceipt{}, &PlanEvalCheckResult{},
+		&PlanEvalReceipt{}, &PlanEvalCheckResult{}, &PlanEvalEvaluationRun{}, &PlanEvalEvaluationResult{},
 	}
 	if err := s.db.WithContext(ctx).AutoMigrate(models...); err != nil {
 		return fmt.Errorf("storage: automigrate plan-eval: %w", err)
@@ -539,13 +539,17 @@ func (s *Store) FinishPlanEvalCleanup(ctx context.Context, config *PlanEvalLaunc
 // ---- reads ----
 
 // ListPlanEvalTasks returns the newest tasks first plus the total count.
-func (s *Store) ListPlanEvalTasks(ctx context.Context, limit, offset int) ([]PlanEvalTask, int64, error) {
+func (s *Store) ListPlanEvalTasks(ctx context.Context, limit, offset int, hasArtifacts bool) ([]PlanEvalTask, int64, error) {
+	query := s.db.WithContext(ctx).Model(&PlanEvalTask{})
+	if hasArtifacts {
+		query = query.Where("EXISTS (SELECT 1 FROM plan_eval_artifacts a WHERE a.task_id = plan_eval_tasks.id)")
+	}
 	var total int64
-	if err := s.db.WithContext(ctx).Model(&PlanEvalTask{}).Count(&total).Error; err != nil {
+	if err := query.Count(&total).Error; err != nil {
 		return nil, 0, fmt.Errorf("storage: count plan_eval_tasks: %w", err)
 	}
 	var rows []PlanEvalTask
-	if err := s.db.WithContext(ctx).Order("created_at DESC, id DESC").Limit(limit).Offset(offset).Find(&rows).Error; err != nil {
+	if err := query.Order("created_at DESC, id DESC").Limit(limit).Offset(offset).Find(&rows).Error; err != nil {
 		return nil, 0, fmt.Errorf("storage: list plan_eval_tasks: %w", err)
 	}
 	return rows, total, nil
@@ -576,7 +580,7 @@ func (s *Store) PlanEvalTaskCounts(ctx context.Context, taskIDs []string) (map[s
 	err := s.db.WithContext(ctx).Raw(`
 		SELECT e.task_id,
 		       COUNT(*) AS total,
-		       SUM(e.generate_status IN ('done','failed') AND e.evaluate_status IN ('done','failed','skipped')) AS finished,
+		       SUM(e.generate_status IN ('done','failed') AND e.evaluate_status IN ('done','failed','skipped','not_evaluated')) AS finished,
 		       SUM(e.generate_status = 'failed') AS generate_failed,
 		       SUM(e.generate_status = 'done' AND (a.schema_valid = 0 OR EXISTS (
 		           SELECT 1 FROM plan_eval_check_results r
@@ -807,7 +811,7 @@ func (s *Store) SubmitPlanEvalGenerate(ctx context.Context, id string, lease Pla
 			return fmt.Errorf("storage: lock plan_eval_executions: %w", err)
 		}
 		var task PlanEvalTask
-		if err := tx.Select("agent_version").First(&task, "id = ?", execution.TaskID).Error; err != nil {
+		if err := tx.Select("agent_version", "mode").First(&task, "id = ?", execution.TaskID).Error; err != nil {
 			return err
 		}
 		if task.AgentVersion != lease.AgentVersion {
@@ -858,6 +862,9 @@ func (s *Store) SubmitPlanEvalGenerate(ctx context.Context, id string, lease Pla
 			generateStatus = PlanEvalGenerateDone
 			if row.SchemaValid {
 				evaluateStatus = PlanEvalEvaluatePending
+				if task.GenerateOnly() {
+					evaluateStatus = PlanEvalEvaluateNotEvaluated
+				}
 			}
 		} else if out.ErrorCode == "" {
 			return errors.New("storage: plan-eval outcome needs an artifact or an error code")
@@ -1045,7 +1052,7 @@ func planEvalRefreshTaskStatus(tx *gorm.DB, taskID string, now time.Time) error 
 		return fmt.Errorf("storage: lock plan_eval_tasks for settlement: %w", err)
 	}
 	var open int64
-	if err := tx.Model(&PlanEvalExecution{}).Where("task_id = ? AND NOT (generate_status IN ('done','failed') AND evaluate_status IN ('done','failed','skipped'))", taskID).Count(&open).Error; err != nil {
+	if err := tx.Model(&PlanEvalExecution{}).Where("task_id = ? AND NOT (generate_status IN ('done','failed') AND evaluate_status IN ('done','failed','skipped','not_evaluated'))", taskID).Count(&open).Error; err != nil {
 		return fmt.Errorf("storage: count open plan_eval_executions: %w", err)
 	}
 	if open > 0 {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -200,40 +201,19 @@ func (s *Service) Router(adminAuth gin.HandlerFunc, adminID func(*gin.Context) s
 	admin.GET("/tasks", s.handleListTasks)
 	admin.GET("/tasks/:id", s.handleTaskDetail)
 	admin.GET("/tasks/:id/report", func(c *gin.Context) {
-		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Minute)
-		defer cancel()
-		controller := http.NewResponseController(c.Writer)
-		if e := controller.SetWriteDeadline(time.Now().Add(5 * time.Minute)); e != nil && !errors.Is(e, http.ErrNotSupported) {
-			writeError(c, s.internal(e))
-			return
-		}
-		defer controller.SetWriteDeadline(time.Time{})
-		report, cleanup, err := s.TaskReport(ctx, c.Param("id"))
-		if err != nil {
-			writeError(c, err)
-			return
-		}
-		defer cleanup()
-		// Cancellation must also interrupt a blocked socket write, not just SQL.
-		cancelled := make(chan struct{})
-		stop := context.AfterFunc(ctx, func() {
-			defer close(cancelled)
-			controller.SetWriteDeadline(time.Now())
-			report.Close()
+		taskID := c.Param("id")
+		s.serveReport(c, "plan-eval-"+taskID+".json", func(ctx context.Context) (*os.File, func(), *Error) {
+			return s.TaskReport(ctx, taskID)
 		})
-		defer func() {
-			if !stop() {
-				<-cancelled
-			}
-		}()
-		info, e := report.Stat()
-		if e != nil {
-			writeError(c, s.internal(e))
-			return
-		}
-		c.Header("Cache-Control", "no-store")
-		c.Header("Content-Disposition", `attachment; filename="plan-eval-`+c.Param("id")+`.json"`)
-		c.DataFromReader(http.StatusOK, info.Size(), "application/json; charset=utf-8", report, nil)
+	})
+	admin.POST("/tasks/:id/evaluations", func(c *gin.Context) { s.handleCreateEvaluation(c, adminID(c)) })
+	admin.GET("/tasks/:id/evaluations", s.handleEvaluationHistory)
+	admin.GET("/tasks/:id/evaluations/:run_id", s.handleEvaluationRun)
+	admin.GET("/tasks/:id/evaluations/:run_id/report", func(c *gin.Context) {
+		taskID, runID := c.Param("id"), c.Param("run_id")
+		s.serveReport(c, "plan-eval-"+taskID+"-evaluation-"+runID+".json", func(ctx context.Context) (*os.File, func(), *Error) {
+			return s.EvaluationReport(ctx, taskID, runID)
+		})
 	})
 	admin.GET("/tasks/:id/executions/:execution_id/input", func(c *gin.Context) {
 		input, e := s.ExecutionInput(c.Request.Context(), c.Param("id"), c.Param("execution_id"))
@@ -328,12 +308,88 @@ func (s *Service) handleCreateTask(c *gin.Context, submitter string) {
 func (s *Service) handleListTasks(c *gin.Context) {
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
 	offset, _ := strconv.Atoi(c.DefaultQuery("offset", "0"))
-	tasks, total, err := s.ListTasks(c.Request.Context(), limit, offset)
+	hasArtifacts, err := strconv.ParseBool(c.DefaultQuery("has_artifacts", "false"))
+	if err != nil {
+		writeError(c, fail(400, "invalid_request", "has_artifacts 须为 true 或 false"))
+		return
+	}
+	tasks, total, listErr := s.ListTasks(c.Request.Context(), limit, offset, hasArtifacts)
+	if listErr != nil {
+		writeError(c, listErr)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"tasks": tasks, "total": total, "limit": limit, "offset": offset})
+}
+
+func (s *Service) handleCreateEvaluation(c *gin.Context, submitter string) {
+	var req CreateEvaluationRequest
+	if !decode(c, &req) {
+		return
+	}
+	view, replayed, err := s.CreateEvaluation(c.Request.Context(), submitter, c.GetHeader("Idempotency-Key"), c.Param("id"), req)
 	if err != nil {
 		writeError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"tasks": tasks, "total": total, "limit": limit, "offset": offset})
+	status := http.StatusCreated
+	if replayed {
+		status = http.StatusOK
+	}
+	c.JSON(status, view)
+}
+
+func (s *Service) handleEvaluationHistory(c *gin.Context) {
+	views, err := s.EvaluationHistory(c.Request.Context(), c.Param("id"))
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"task_id": c.Param("id"), "evaluations": views})
+}
+
+func (s *Service) handleEvaluationRun(c *gin.Context) {
+	view, err := s.EvaluationRun(c.Request.Context(), c.Param("id"), c.Param("run_id"))
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, view)
+}
+
+func (s *Service) serveReport(c *gin.Context, filename string, open func(context.Context) (*os.File, func(), *Error)) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Minute)
+	defer cancel()
+	controller := http.NewResponseController(c.Writer)
+	if e := controller.SetWriteDeadline(time.Now().Add(5 * time.Minute)); e != nil && !errors.Is(e, http.ErrNotSupported) {
+		writeError(c, s.internal(e))
+		return
+	}
+	defer controller.SetWriteDeadline(time.Time{})
+	report, cleanup, err := open(ctx)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	defer cleanup()
+	cancelled := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(cancelled)
+		controller.SetWriteDeadline(time.Now())
+		report.Close()
+	})
+	defer func() {
+		if !stop() {
+			<-cancelled
+		}
+	}()
+	info, e := report.Stat()
+	if e != nil {
+		writeError(c, s.internal(e))
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.Header("Content-Disposition", `attachment; filename="`+filename+`"`)
+	c.DataFromReader(http.StatusOK, info.Size(), "application/json; charset=utf-8", report, nil)
 }
 
 func (s *Service) handleTaskDetail(c *gin.Context) {

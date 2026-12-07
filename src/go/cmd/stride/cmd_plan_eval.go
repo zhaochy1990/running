@@ -101,6 +101,7 @@ func runPlanEval() error {
 	svc := planeval.NewService(store, broker, deployer, secrets, planeval.Config{
 		MinimumAgentVersion: eval.MinimumAgentVersion,
 		RequiredEnv:         requiredEnv,
+		EvaluatorVersion:    appVersion(),
 		LeaseTTL:            eval.LeaseTTL,
 		RuleTimeout:         eval.RuleTimeout,
 		RuleMemoryLimit:     planeval.DefaultRuleMemoryLimit,
