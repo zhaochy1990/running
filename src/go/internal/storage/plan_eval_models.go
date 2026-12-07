@@ -16,11 +16,12 @@ const (
 
 // Evaluate statuses of one snapshot execution.
 const (
-	PlanEvalEvaluatePending = "pending" // Artifact 有效，等待规则
-	PlanEvalEvaluateRunning = "running"
-	PlanEvalEvaluateDone    = "done"    // 规则全部跑完（通过与否见逐条结果）
-	PlanEvalEvaluateFailed  = "failed"  // 评分阶段自身故障
-	PlanEvalEvaluateSkipped = "skipped" // 生成失败或 Schema 无效，跳过业务规则
+	PlanEvalEvaluatePending      = "pending" // Artifact 有效，等待规则
+	PlanEvalEvaluateRunning      = "running"
+	PlanEvalEvaluateDone         = "done"    // 规则全部跑完（通过与否见逐条结果）
+	PlanEvalEvaluateFailed       = "failed"  // 评分阶段自身故障
+	PlanEvalEvaluateSkipped      = "skipped" // 生成失败或 Schema 无效，跳过业务规则
+	PlanEvalEvaluateNotEvaluated = "not_evaluated"
 )
 
 // Task statuses.
@@ -28,6 +29,10 @@ const (
 	PlanEvalTaskRunning = "running"
 	PlanEvalTaskDone    = "done"
 )
+
+const PlanEvalTaskGenerateOnly = "generate_only"
+
+func (t PlanEvalTask) GenerateOnly() bool { return t.Mode == PlanEvalTaskGenerateOnly }
 
 // PlanEvalGenerateTerminal reports whether Generate has reached a final state.
 func PlanEvalGenerateTerminal(status string) bool {
@@ -37,7 +42,7 @@ func PlanEvalGenerateTerminal(status string) bool {
 // PlanEvalEvaluateTerminal reports whether Evaluate has reached a final state.
 func PlanEvalEvaluateTerminal(status string) bool {
 	switch status {
-	case PlanEvalEvaluateDone, PlanEvalEvaluateFailed, PlanEvalEvaluateSkipped:
+	case PlanEvalEvaluateDone, PlanEvalEvaluateFailed, PlanEvalEvaluateSkipped, PlanEvalEvaluateNotEvaluated:
 		return true
 	}
 	return false
@@ -109,6 +114,7 @@ type PlanEvalTask struct {
 	ScenarioID   string `gorm:"column:scenario_id;type:char(36);not null"`
 	// Nullable for pre-batch tasks; new tasks never read mutable source scenarios.
 	ScenariosJSON string `gorm:"column:scenarios_json;type:longtext"`
+	Mode          string `gorm:"column:mode;size:32;not null;default:''"`
 	// Submitter is the admin JWT subject that created the task; idempotency
 	// keys are scoped to it.
 	Submitter         string `gorm:"column:submitter;size:64;not null;uniqueIndex:idx_plan_eval_tasks_idem,priority:1"`
@@ -220,6 +226,61 @@ type PlanEvalArtifact struct {
 }
 
 func (PlanEvalArtifact) TableName() string { return "plan_eval_artifacts" }
+
+const (
+	PlanEvalEvaluationQueued  = "queued"
+	PlanEvalEvaluationRunning = "running"
+	PlanEvalEvaluationDone    = "done"
+	PlanEvalEvaluationFailed  = "failed"
+)
+
+const PlanEvalEvaluatorVersionUnavailable = "evaluator_version_unavailable"
+
+type PlanEvalEvaluationRun struct {
+	ID                string     `gorm:"column:id;type:char(36);primaryKey"`
+	TaskID            string     `gorm:"column:task_id;type:char(36);not null;uniqueIndex:idx_plan_eval_evaluation_runs_round,priority:1"`
+	Round             int        `gorm:"column:round;not null;uniqueIndex:idx_plan_eval_evaluation_runs_round,priority:2"`
+	Submitter         string     `gorm:"column:submitter;size:64;not null;uniqueIndex:idx_plan_eval_evaluation_runs_idem,priority:1"`
+	IdempotencyKey    string     `gorm:"column:idempotency_key;size:128;not null;uniqueIndex:idx_plan_eval_evaluation_runs_idem,priority:2"`
+	ParamsFingerprint string     `gorm:"column:params_fingerprint;size:128;not null"`
+	Status            string     `gorm:"column:status;size:16;not null"`
+	ArtifactsJSON     string     `gorm:"column:artifacts_json;type:longtext;not null"`
+	RulesJSON         string     `gorm:"column:rules_json;type:longtext;not null"`
+	EvaluatorVersion  string     `gorm:"column:evaluator_version;size:64;not null;default:''"`
+	LeaseUntil        *time.Time `gorm:"column:lease_until"`
+	ErrorCode         string     `gorm:"column:error_code;size:64"`
+	ErrorMessage      string     `gorm:"column:error_message;type:text"`
+	CreatedAt         time.Time  `gorm:"column:created_at"`
+	UpdatedAt         time.Time  `gorm:"column:updated_at"`
+	CompletedAt       *time.Time `gorm:"column:completed_at"`
+}
+
+func (PlanEvalEvaluationRun) TableName() string { return "plan_eval_evaluation_runs" }
+
+type PlanEvalEvaluationArtifact struct {
+	ArtifactID   string   `json:"artifact_id"`
+	ExecutionID  string   `json:"execution_id"`
+	ScenarioID   string   `json:"scenario_id"`
+	ArtifactType string   `json:"artifact_type"`
+	Sha256       string   `json:"sha256"`
+	SchemaValid  bool     `json:"schema_valid"`
+	CheckIDs     []string `json:"check_ids"`
+}
+
+type PlanEvalEvaluationResult struct {
+	ID          string    `gorm:"column:id;type:char(36);primaryKey"`
+	RunID       string    `gorm:"column:run_id;type:char(36);not null;uniqueIndex:idx_plan_eval_evaluation_results_dedupe,priority:1"`
+	ArtifactID  string    `gorm:"column:artifact_id;type:char(36);not null;uniqueIndex:idx_plan_eval_evaluation_results_dedupe,priority:2"`
+	CheckID     string    `gorm:"column:check_id;type:char(64);not null;uniqueIndex:idx_plan_eval_evaluation_results_dedupe,priority:3"`
+	RuleVersion int       `gorm:"column:rule_version;not null;default:0"`
+	Status      string    `gorm:"column:status;size:16;not null"`
+	Reason      string    `gorm:"column:reason;type:text"`
+	DetailJSON  *string   `gorm:"column:detail_json;type:json"`
+	ErrorJSON   *string   `gorm:"column:error_json;type:json"`
+	CreatedAt   time.Time `gorm:"column:created_at"`
+}
+
+func (PlanEvalEvaluationResult) TableName() string { return "plan_eval_evaluation_results" }
 
 // PlanEvalReceipt is the persisted confirmation returned to the worker once a
 // generate terminal state is durable; a replayed submit returns the same one.

@@ -133,3 +133,10 @@ Schema 无效原文也保留。Generate 失败无 Artifact；Evaluate skipped �
 终态报告不含每次导出时钟，前后文件 SHA-256 必须一致；详情、Artifact 与规则应仍可回读。
 记录实际版本、镜像 digest、任务/执行项/Artifact IDs、两次报告哈希和来源证明作为本机验收证据。
 生产 pin 是用户审批门，不在这一步合并。
+
+## 仅生成与独立评估（devops#1175）
+
+- 「仅生成产物」的任务在全部执行项生成终结后结束（`status=done`），有效产物等待评估：终态为 `pass + fail + error + pending = 执行项数`、`running = 0`。上面「终态 `pass + fail + error = 8`」只适用于生成并评估的任务。仅生成任务的详情和报告带 `mode: "generate_only"`；默认任务的输出没有这个字段。
+- 对已有产物发起独立评估后，再导出同一任务：`GET /api/admin/plan-eval/tasks/{id}/report` 的文件 SHA-256 必须与复评前相同，`GET /api/admin/plan-eval/artifacts/{id}` 的原文字节和 `X-Plan-Eval-Sha256` 不变。
+- 每一轮独立评估有自己的报告：`GET /api/admin/plan-eval/tasks/{id}/evaluations/{run_id}/report`（`schema=plan-eval-evaluation-report/v1`），含规则版本与源码、测评服务版本、来源执行项的冻结输入与 SHA-256、产物原文。任务自带评估的那一轮（`run_id=initial`）导出的就是任务报告本身。
+- 复核顺序：导出任务报告并记下哈希 → 用已有产物发起独立评估 → 等该轮 `status=done` → 再导出任务报告和该轮报告 → 比对哈希与原文。接口细节见 [设计草案](superpowers/specs/2026-11-23-offline-plan-eval.md) 的「#1175 生成与评估分离」。

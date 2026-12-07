@@ -233,15 +233,53 @@ func (s *Service) executionInput(ctx context.Context, executionID string) (*scen
 // checkResultRow adapts a check verdict to its stored shape.
 func checkResultRow(result CheckResult, artifactID string) *storage.PlanEvalCheckResult {
 	row := &storage.PlanEvalCheckResult{ID: uuid.NewString(), ArtifactID: artifactID, CheckID: result.CheckID, RuleVersion: result.Version, Status: result.Status, Reason: result.Reason}
+	row.DetailJSON, row.ErrorJSON = verdictDocuments(result)
+	return row
+}
+
+func evaluationResultRow(result CheckResult, runID, artifactID string) *storage.PlanEvalEvaluationResult {
+	row := &storage.PlanEvalEvaluationResult{RunID: runID, ArtifactID: artifactID, CheckID: result.CheckID, RuleVersion: result.Version, Status: result.Status, Reason: result.Reason}
+	row.DetailJSON, row.ErrorJSON = verdictDocuments(result)
+	return row
+}
+
+func verdictDocuments(result CheckResult) (detail, failure *string) {
 	if len(result.Detail) > 0 {
-		detail := string(result.Detail)
-		row.DetailJSON = &detail
+		encoded := string(result.Detail)
+		detail = &encoded
 	}
 	if result.Error != nil {
 		encoded := string(mustJSON(result.Error))
-		row.ErrorJSON = &encoded
+		failure = &encoded
 	}
-	return row
+	return detail, failure
+}
+
+func checkResultFields(checkID string, version int, status, reason string, detail, failure *string) CheckResultView {
+	view := CheckResultView{CheckID: checkID, Version: version, Status: status, Reason: reason}
+	if detail != nil {
+		view.Detail = json.RawMessage(*detail)
+	}
+	if failure != nil {
+		_ = json.Unmarshal([]byte(*failure), &view.Error)
+	}
+	return view
+}
+
+func (s *Service) runRules(ctx context.Context, input CheckInput, artifactType string, rules []storage.PlanEvalFrozenRule, save func(context.Context, CheckResult) error, scope zap.Field) {
+	for _, rule := range rules {
+		if !ruleAppliesTo(rule.ArtifactType, artifactType) {
+			continue
+		}
+		verdict := s.staticRule(rule.CheckID, rule.Version, rule.Source).Run(ctx, input)
+		if ctx.Err() != nil {
+			return
+		}
+		if err := save(ctx, verdict); err != nil {
+			s.log.Error("plan-eval: save check result", scope, zap.Error(err))
+			return
+		}
+	}
 }
 
 // EvaluatePending judges every artifact that is waiting (or whose previous
@@ -259,9 +297,20 @@ func (s *Service) EvaluatePending(ctx context.Context) {
 			return
 		}
 		if len(work) == 0 {
-			return
+			break
 		}
 		s.evaluate(ctx, work[0])
+	}
+	for range 16 {
+		work, err := s.store.ClaimPlanEvalEvaluationRuns(ctx, time.Now().UTC(), s.cfg.LeaseTTL, s.cfg.EvaluatorVersion, 1)
+		if err != nil {
+			s.log.Error("plan-eval: claim evaluation rounds", zap.Error(err))
+			return
+		}
+		if len(work) == 0 {
+			return
+		}
+		s.evaluateRound(ctx, work[0])
 	}
 }
 
@@ -273,24 +322,10 @@ func (s *Service) evaluate(ctx context.Context, work storage.PlanEvalEvaluationW
 		Scenario: ScenarioInput{ScenarioID: work.ScenarioID, Request: json.RawMessage(work.RequestJSON)},
 		AsOf:     work.AsOf,
 	}
-
-	for _, rule := range work.Rules {
-		if !ruleAppliesTo(rule.ArtifactType, work.ArtifactType) {
-			continue
-		}
-		check := s.staticRule(rule.CheckID, rule.Version, rule.Source)
-		// One failing check never stops the rest.
-		verdict := check.Run(ctx, input)
-		if ctx.Err() != nil {
-			// Capacity/caller/lease expiry is retryable, not a permanent rule verdict.
-			return
-		}
-		result := *checkResultRow(verdict, work.ArtifactID)
-		if err := s.store.SavePlanEvalCheckResults(ctx, work.ExecutionID, work.LeaseUntil, []storage.PlanEvalCheckResult{result}, storage.PlanEvalEvaluateRunning, time.Now().UTC()); err != nil {
-			s.log.Error("plan-eval: save check result", zap.String("execution", work.ExecutionID), zap.Error(err))
-			return
-		}
-	}
+	executionID, artifactID, leaseUntil := work.ExecutionID, work.ArtifactID, work.LeaseUntil
+	s.runRules(ctx, input, work.ArtifactType, work.Rules, func(ctx context.Context, verdict CheckResult) error {
+		return s.store.SavePlanEvalCheckResults(ctx, executionID, leaseUntil, []storage.PlanEvalCheckResult{*checkResultRow(verdict, artifactID)}, storage.PlanEvalEvaluateRunning, time.Now().UTC())
+	}, zap.String("execution", executionID))
 	status := storage.PlanEvalEvaluateDone
 	if err := s.store.SavePlanEvalCheckResults(ctx, work.ExecutionID, work.LeaseUntil, nil, status, time.Now().UTC()); err != nil {
 		s.log.Error("plan-eval: save check results", zap.String("execution", work.ExecutionID), zap.Error(err))

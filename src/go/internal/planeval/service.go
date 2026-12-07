@@ -26,6 +26,7 @@ type Config struct {
 	MinimumAgentVersion string
 	// MaxReplicas bounds the worker replicas one task may ask for.
 	MaxReplicas        int
+	EvaluatorVersion   string
 	LeaseTTL           time.Duration
 	RuleTimeout        time.Duration
 	RuleMemoryLimit    int64
@@ -201,6 +202,7 @@ type CheckResultView struct {
 
 type TaskDetailView struct {
 	TaskView
+	Mode               string                       `json:"mode,omitempty"`
 	WorkerStartupError string                       `json:"worker_startup_error,omitempty"`
 	Result             string                       `json:"result"`
 	Summary            ResultSummary                `json:"summary"`
@@ -260,11 +262,17 @@ type EnvVar struct {
 	Value string `json:"value"`
 }
 
+const (
+	ModeGenerateAndEvaluate = "generate_and_evaluate"
+	ModeGenerateOnly        = storage.PlanEvalTaskGenerateOnly
+)
+
 type CreateTaskRequest struct {
 	ScenarioIDs  []string `json:"scenario_ids"`
 	AgentVersion string   `json:"agent_version"`
 	Replicas     int      `json:"replicas"`
 	Env          []EnvVar `json:"env"`
+	Mode         string   `json:"mode"`
 }
 
 var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -305,6 +313,7 @@ type taskParams struct {
 	ScenarioIDs  []string          `json:"scenario_ids"`
 	Replicas     int               `json:"replicas"`
 	Env          map[string]string `json:"env"` // name → sha256(value)
+	Mode         string            `json:"mode,omitempty"`
 }
 
 // taskFingerprints distinguishes omitted replicas on current requests and v2
@@ -317,7 +326,7 @@ func taskFingerprints(params taskParams) (string, []string) {
 	}
 	previousBatch := sha256.Sum256(mustJSON(legacy))
 	compatible := []string{hex.EncodeToString(previousBatch[:])}
-	if len(params.ScenarioIDs) == 1 {
+	if len(params.ScenarioIDs) == 1 && params.Mode == "" {
 		single := struct {
 			AgentVersion string            `json:"agent_version"`
 			ScenarioID   string            `json:"scenario_id"`
@@ -382,14 +391,24 @@ func (s *Service) createTask(ctx context.Context, submitter, idempotencyKey stri
 	if e := uniqueIDs("scenario_ids", scenarioIDs); e != nil {
 		return nil, false, e
 	}
+	switch req.Mode {
+	case "", ModeGenerateAndEvaluate:
+	case ModeGenerateOnly:
+	default:
+		return nil, false, fail(422, "invalid_request", "mode: 仅支持 generate_and_evaluate 或 generate_only")
+	}
 	scenarioIDs = append([]string(nil), scenarioIDs...)
 	sort.Strings(scenarioIDs)
+	mode := ""
+	if req.Mode == ModeGenerateOnly {
+		mode = req.Mode
+	}
 	envDigests := digestEnv(env)
-	params := taskParams{AgentVersion: req.AgentVersion, ScenarioIDs: scenarioIDs, Replicas: replicas, Env: envDigests}
+	params := taskParams{AgentVersion: req.AgentVersion, ScenarioIDs: scenarioIDs, Replicas: replicas, Env: envDigests, Mode: mode}
 	fingerprint, compatible := taskFingerprints(params)
 	create := &storage.PlanEvalTaskCreate{
 		Task: &storage.PlanEvalTask{
-			AgentVersion: req.AgentVersion, ScenarioID: scenarioIDs[0],
+			AgentVersion: req.AgentVersion, ScenarioID: scenarioIDs[0], Mode: mode,
 			Submitter: submitter, IdempotencyKey: idempotencyKey, ParamsFingerprint: fingerprint,
 		},
 		CompatibleParamsFingerprints: compatible,
@@ -540,6 +559,8 @@ func (s *Service) mapStorageError(err error) *Error {
 			return fail(409, "launch_config_conflict", fmt.Sprintf("该 Agent 版本的有效副本数为 %d，与请求的 %d 冲突。副本数留空则沿用；要调整请使用独立扩缩容入口。", e.ExistingReplicas, e.RequestedReplicas))
 		}
 		return &Error{Status: 409, Code: "launch_config_conflict", Detail: "该 Agent 版本已有一份启动配置。环境变量留空则沿用；要更换请先清理该版本的 Deployment。"}
+	case *storage.PlanEvalEvaluationConflictError:
+		return &Error{Status: 409, Code: "idempotency_conflict", Detail: "同一幂等键已用于选择不同的评估。", Extra: map[string]any{"run_id": e.ExistingRunID}}
 	case *storage.PlanEvalScenarioInUseError:
 		return fail(409, "scenario_in_use", fmt.Sprintf("该场景已被 %d 个任务引用，不能删除。", e.TaskCount))
 	case nil:
@@ -715,14 +736,39 @@ func (s *Service) launch(ctx context.Context, task *storage.PlanEvalTask) error 
 
 // ---- reads ----
 
-func (s *Service) ListTasks(ctx context.Context, limit, offset int) ([]TaskView, int64, *Error) {
+type GenerationProgress struct {
+	Status    string `json:"status"`
+	Total     int    `json:"total"`
+	Artifacts int    `json:"artifacts"`
+	Failed    int    `json:"failed"`
+}
+
+type EvaluationProgress struct {
+	Status              string        `json:"status"`
+	Round               int           `json:"round"`
+	Kind                string        `json:"kind,omitempty"`
+	Selected            int           `json:"selected"`
+	Evaluated           int           `json:"evaluated"`
+	WaitingForArtifacts int           `json:"waiting_for_artifacts,omitempty"`
+	Summary             ResultSummary `json:"summary"`
+	Result              string        `json:"result"`
+}
+
+type TaskListItem struct {
+	TaskView
+	Mode       string             `json:"mode"`
+	Generation GenerationProgress `json:"generation"`
+	Evaluation EvaluationProgress `json:"evaluation"`
+}
+
+func (s *Service) ListTasks(ctx context.Context, limit, offset int, hasArtifacts bool) ([]TaskListItem, int64, *Error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
 	if offset < 0 {
 		offset = 0
 	}
-	tasks, total, err := s.store.ListPlanEvalTasks(ctx, limit, offset)
+	tasks, total, err := s.store.ListPlanEvalTasks(ctx, limit, offset, hasArtifacts)
 	if err != nil {
 		return nil, 0, s.internal(err)
 	}
@@ -730,7 +776,113 @@ func (s *Service) ListTasks(ctx context.Context, limit, offset int) ([]TaskView,
 	if verr != nil {
 		return nil, 0, verr
 	}
-	return views, total, nil
+	ids := make([]string, len(tasks))
+	for i := range tasks {
+		ids[i] = tasks[i].ID
+	}
+	rows, err := s.store.ListPlanEvalStageRows(ctx, ids)
+	if err != nil {
+		return nil, 0, s.internal(err)
+	}
+	runs, err := s.store.LatestPlanEvalEvaluationRuns(ctx, ids)
+	if err != nil {
+		return nil, 0, s.internal(err)
+	}
+	latest := make(map[string]*storage.PlanEvalEvaluationRun, len(runs))
+	for i := range runs {
+		latest[runs[i].TaskID] = &runs[i]
+	}
+	latestIDs := make([]string, 0, len(latest))
+	for _, run := range latest {
+		latestIDs = append(latestIDs, run.ID)
+	}
+	results, err := s.store.ListPlanEvalEvaluationResults(ctx, latestIDs)
+	if err != nil {
+		return nil, 0, s.internal(err)
+	}
+	grouped := evaluationResultsByRound(results)
+	executionsByTask, artifactByID, checksByArtifact := groupStageRows(rows)
+	items := make([]TaskListItem, len(tasks))
+	for i := range tasks {
+		task := tasks[i]
+		progress, perr := latestEvaluation(task, executionsByTask[task.ID], artifactByID, checksByArtifact, latest[task.ID], grouped)
+		if perr != nil {
+			return nil, 0, s.internal(perr)
+		}
+		mode := ModeGenerateAndEvaluate
+		if task.GenerateOnly() {
+			mode = ModeGenerateOnly
+		}
+		items[i] = TaskListItem{TaskView: views[i], Mode: mode, Generation: generationProgress(executionsByTask[task.ID]), Evaluation: *progress}
+	}
+	return items, total, nil
+}
+
+func groupStageRows(rows *storage.PlanEvalStageRows) (map[string][]storage.PlanEvalExecution, map[string]*storage.PlanEvalArtifact, map[string][]storage.PlanEvalCheckResult) {
+	executionsByTask := make(map[string][]storage.PlanEvalExecution)
+	artifactByID := make(map[string]*storage.PlanEvalArtifact, len(rows.Artifacts))
+	checksByArtifact := make(map[string][]storage.PlanEvalCheckResult, len(rows.Checks))
+	for i := range rows.Executions {
+		executionsByTask[rows.Executions[i].TaskID] = append(executionsByTask[rows.Executions[i].TaskID], rows.Executions[i])
+	}
+	for i := range rows.Artifacts {
+		artifactByID[rows.Artifacts[i].ID] = &rows.Artifacts[i]
+	}
+	for i := range rows.Checks {
+		checksByArtifact[rows.Checks[i].ArtifactID] = append(checksByArtifact[rows.Checks[i].ArtifactID], rows.Checks[i])
+	}
+	return executionsByTask, artifactByID, checksByArtifact
+}
+
+func generationProgress(executions []storage.PlanEvalExecution) GenerationProgress {
+	progress := GenerationProgress{Status: storage.PlanEvalTaskDone, Total: len(executions)}
+	for _, execution := range executions {
+		switch {
+		case !storage.PlanEvalGenerateTerminal(execution.GenerateStatus):
+			progress.Status = storage.PlanEvalTaskRunning
+		case execution.GenerateStatus == storage.PlanEvalGenerateFailed:
+			progress.Failed++
+		}
+		if execution.ArtifactID != "" {
+			progress.Artifacts++
+		}
+	}
+	return progress
+}
+
+func latestEvaluation(task storage.PlanEvalTask, executions []storage.PlanEvalExecution, artifactByID map[string]*storage.PlanEvalArtifact,
+	checksByArtifact map[string][]storage.PlanEvalCheckResult, run *storage.PlanEvalEvaluationRun, results map[string]map[string][]storage.PlanEvalEvaluationResult,
+) (*EvaluationProgress, error) {
+	if run != nil {
+		artifacts, err := run.Selection()
+		if err != nil {
+			return nil, err
+		}
+		_, evaluated, _, summary := tallyRound(runExecutions(*run, artifacts, results[run.ID], nil, nil))
+		return &EvaluationProgress{Status: run.Status, Round: run.Round, Kind: EvaluationStandalone, Selected: len(artifacts), Evaluated: evaluated, Summary: summary, Result: summary.result()}, nil
+	}
+	if task.GenerateOnly() {
+		return &EvaluationProgress{Status: storage.PlanEvalEvaluatePending, Result: "pending"}, nil
+	}
+	views := make([]ExecutionView, 0, len(executions))
+	for _, execution := range executions {
+		artifact, checks := artifactByID[execution.ArtifactID], []CheckResultView(nil)
+		if artifact != nil {
+			for _, check := range checksByArtifact[artifact.ID] {
+				checks = append(checks, CheckResultView{Status: check.Status})
+			}
+		}
+		views = append(views, assembleExecution(execution, artifact, checks))
+	}
+	selected, evaluated, waiting, summary := tallyRound(views)
+	progress := &EvaluationProgress{
+		Status: evaluationStatus(task.Status, hasArtifacts(views)), Round: 1, Kind: EvaluationInitial,
+		Selected: selected, Evaluated: evaluated, Summary: summary, Result: summary.result(),
+	}
+	if waiting > 0 {
+		progress.WaitingForArtifacts = waiting
+	}
+	return progress, nil
 }
 
 // taskViews attaches each task's progress and its launch configuration's
@@ -832,7 +984,7 @@ func (s *Service) taskDetail(ctx context.Context, id string, liveLaunchFallback 
 	if err != nil {
 		return nil, s.internal(err)
 	}
-	detail := &TaskDetailView{TaskView: summary[0], Scenario: scenarios[0], FrozenRules: rules, Executions: make([]ExecutionView, 0, len(executions))}
+	detail := &TaskDetailView{TaskView: summary[0], Mode: task.Mode, Scenario: scenarios[0], FrozenRules: rules, Executions: make([]ExecutionView, 0, len(executions))}
 	if liveLaunchFallback && task.CompletedAt == nil {
 		if inspector, ok := s.deployer.(interface {
 			StartupError(context.Context, string) (string, error)
@@ -846,35 +998,45 @@ func (s *Service) taskDetail(ctx context.Context, id string, liveLaunchFallback 
 		}
 	}
 	for _, execution := range executions {
-		view := ExecutionView{
-			ID: execution.ID, ScenarioID: execution.ScenarioID, SnapshotID: execution.SnapshotID,
-			AsOf: execution.AsOf, SnapshotName: execution.SnapshotName,
-			Generate: StageView{Status: execution.GenerateStatus, Attempts: execution.Attempts},
-			Evaluate: StageView{Status: execution.EvaluateStatus},
-			Checks:   []CheckResultView{},
-		}
-		if execution.GenerateErrorCode != "" || execution.GenerateErrorMessage != "" {
-			view.Generate.Error = &StageError{Code: execution.GenerateErrorCode, Message: execution.GenerateErrorMessage}
-		}
-		if artifact := artifactByExecution[execution.ID]; artifact != nil {
-			view.Artifact = &ArtifactView{ID: artifact.ID, ArtifactType: artifact.ArtifactType, Sha256: artifact.Sha256, SizeBytes: artifact.SizeBytes, SchemaValid: artifact.SchemaValid}
-			view.Checks = checksByArtifact[artifact.ID]
-			if view.Checks == nil {
-				view.Checks = []CheckResultView{}
+		artifact, checks := artifactByExecution[execution.ID], []CheckResultView(nil)
+		if artifact != nil {
+			checks = checksByArtifact[artifact.ID]
+			if checks == nil {
+				checks = []CheckResultView{}
 			}
 		}
-		if view.Evaluate.Status == storage.PlanEvalEvaluateSkipped {
-			if view.Generate.Error != nil {
-				view.Evaluate.Error = view.Generate.Error
-			} else {
-				view.Evaluate.Error = &StageError{Code: "schema_invalid", Message: "Artifact 未通过 Schema，跳过业务规则。"}
-			}
-		}
-		view.Result = executionResult(view)
-		detail.Executions = append(detail.Executions, view)
+		detail.Executions = append(detail.Executions, assembleExecution(execution, artifact, checks))
 	}
 	detail.summarize(scenarios)
 	return detail, nil
+}
+
+func assembleExecution(execution storage.PlanEvalExecution, artifact *storage.PlanEvalArtifact, checks []CheckResultView) ExecutionView {
+	view := ExecutionView{
+		ID: execution.ID, ScenarioID: execution.ScenarioID, SnapshotID: execution.SnapshotID,
+		AsOf: execution.AsOf, SnapshotName: execution.SnapshotName,
+		Generate: StageView{Status: execution.GenerateStatus, Attempts: execution.Attempts},
+		Evaluate: StageView{Status: execution.EvaluateStatus},
+		Checks:   checks,
+	}
+	if view.Checks == nil {
+		view.Checks = []CheckResultView{}
+	}
+	if execution.GenerateErrorCode != "" || execution.GenerateErrorMessage != "" {
+		view.Generate.Error = &StageError{Code: execution.GenerateErrorCode, Message: execution.GenerateErrorMessage}
+	}
+	if artifact != nil {
+		view.Artifact = &ArtifactView{ID: artifact.ID, ArtifactType: artifact.ArtifactType, Sha256: artifact.Sha256, SizeBytes: artifact.SizeBytes, SchemaValid: artifact.SchemaValid}
+	}
+	if view.Evaluate.Status == storage.PlanEvalEvaluateSkipped {
+		if view.Generate.Error != nil {
+			view.Evaluate.Error = view.Generate.Error
+		} else {
+			view.Evaluate.Error = &StageError{Code: "schema_invalid", Message: "Artifact 未通过 Schema，跳过业务规则。"}
+		}
+	}
+	view.Result = executionResult(view)
+	return view
 }
 
 // ExecutionInput reads one execution's immutable input for the admin report.
@@ -893,14 +1055,7 @@ func (s *Service) ExecutionInput(ctx context.Context, taskID, executionID string
 }
 
 func checkResultView(result storage.PlanEvalCheckResult) CheckResultView {
-	view := CheckResultView{CheckID: result.CheckID, Version: result.RuleVersion, Status: result.Status, Reason: result.Reason}
-	if result.DetailJSON != nil {
-		view.Detail = json.RawMessage(*result.DetailJSON)
-	}
-	if result.ErrorJSON != nil {
-		_ = json.Unmarshal([]byte(*result.ErrorJSON), &view.Error)
-	}
-	return view
+	return checkResultFields(result.CheckID, result.RuleVersion, result.Status, result.Reason, result.DetailJSON, result.ErrorJSON)
 }
 
 // Artifact returns one artifact's raw content and metadata.
