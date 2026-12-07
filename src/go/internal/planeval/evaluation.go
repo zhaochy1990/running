@@ -21,6 +21,8 @@ const InitialEvaluationID = "initial"
 const (
 	EvaluationInitial    = "initial"
 	EvaluationStandalone = "standalone"
+
+	EvaluationWaiting = "waiting"
 )
 
 type ScenarioChecks struct {
@@ -98,8 +100,11 @@ func (s *Service) CreateEvaluation(ctx context.Context, submitter, idempotencyKe
 		if existing.ParamsFingerprint != fingerprint {
 			return nil, false, s.mapStorageError(&storage.PlanEvalEvaluationConflictError{ExistingRunID: existing.ID})
 		}
-		view, e := s.EvaluationRun(ctx, task.ID, existing.ID)
-		return view, true, e
+		detail, e := s.EvaluationRun(ctx, task.ID, existing.ID)
+		if e != nil {
+			return nil, false, e
+		}
+		return &detail.EvaluationRunView, true, nil
 	}
 	if !errors.Is(lookupErr, storage.ErrPlanEvalNotFound) {
 		return nil, false, s.internal(lookupErr)
@@ -114,14 +119,14 @@ func (s *Service) CreateEvaluation(ctx context.Context, submitter, idempotencyKe
 	if derr != nil {
 		return nil, false, s.mapStorageError(derr)
 	}
-	view, e = s.EvaluationRun(ctx, task.ID, run.ID)
+	detail, e := s.EvaluationRun(ctx, task.ID, run.ID)
 	if e != nil {
 		return nil, replayed, e
 	}
 	if !replayed {
 		go s.EvaluatePending(context.Background())
 	}
-	return view, replayed, nil
+	return &detail.EvaluationRunView, replayed, nil
 }
 
 func (s *Service) resolveEvaluation(ctx context.Context, task *storage.PlanEvalTask, selection evaluationSelection, run storage.PlanEvalEvaluationRun) (*storage.PlanEvalEvaluationRunCreate, *Error) {
@@ -225,46 +230,88 @@ func (s *Service) resolveEvaluation(ctx context.Context, task *storage.PlanEvalT
 }
 
 type EvaluationRuleView struct {
-	ScenarioID   string `json:"scenario_id"`
-	CheckID      string `json:"check_id"`
+	ID           string `json:"id"`
 	Version      int    `json:"version"`
-	ArtifactType string `json:"artifact_type"`
+	ArtifactType string `json:"artifact_type,omitempty"`
 	Source       string `json:"source,omitempty"`
 }
 
-type EvaluationRunView struct {
-	RunID               string               `json:"run_id"`
-	TaskID              string               `json:"task_id"`
-	Kind                string               `json:"kind"`
-	Round               int                  `json:"round"`
-	Status              string               `json:"status"`
-	Selected            int                  `json:"selected"`
-	Evaluated           int                  `json:"evaluated"`
-	WaitingForArtifacts int                  `json:"waiting_for_artifacts,omitempty"`
-	Summary             ResultSummary        `json:"summary"`
-	Result              string               `json:"result"`
-	Rules               []EvaluationRuleView `json:"rules"`
-	EvaluatorVersion    string               `json:"evaluator_version,omitempty"`
-	Error               *StageError          `json:"error,omitempty"`
-	Executions          []ExecutionView      `json:"executions"`
-	CreatedAt           time.Time            `json:"created_at"`
-	UpdatedAt           time.Time            `json:"updated_at"`
-	CompletedAt         *time.Time           `json:"completed_at"`
+type EvaluationScenarioChecksView struct {
+	ScenarioID string               `json:"scenario_id"`
+	Checks     []EvaluationRuleView `json:"checks"`
 }
 
-func rulesView(rules []storage.PlanEvalFrozenRule, legacyScenario string, withSource bool) []EvaluationRuleView {
-	views := make([]EvaluationRuleView, 0, len(rules))
+type EvaluationResultView struct {
+	ArtifactID  string            `json:"artifact_id"`
+	ExecutionID string            `json:"execution_id"`
+	Result      string            `json:"result"`
+	Checks      []CheckResultView `json:"checks"`
+}
+
+type EvaluationRunView struct {
+	RunID               string                         `json:"run_id"`
+	TaskID              string                         `json:"task_id"`
+	Kind                string                         `json:"kind"`
+	Number              int                            `json:"number"`
+	Status              string                         `json:"status"`
+	ArtifactIDs         []string                       `json:"artifact_ids"`
+	Selected            int                            `json:"selected"`
+	Evaluated           int                            `json:"evaluated"`
+	Summary             ResultSummary                  `json:"summary"`
+	Result              string                         `json:"result"`
+	ScenarioChecks      []EvaluationScenarioChecksView `json:"scenario_checks"`
+	ServiceVersion      string                         `json:"service_version"`
+	WaitingForArtifacts int                            `json:"waiting_for_artifacts,omitempty"`
+	Error               *StageError                    `json:"error,omitempty"`
+	CreatedAt           time.Time                      `json:"created_at"`
+	UpdatedAt           time.Time                      `json:"updated_at"`
+	CompletedAt         *time.Time                     `json:"completed_at"`
+}
+
+type EvaluationRunDetailView struct {
+	EvaluationRunView
+	Results []EvaluationResultView `json:"results"`
+}
+
+func statusForWorkbench(status string) string {
+	switch status {
+	case storage.PlanEvalEvaluationQueued, EvaluationWaiting:
+		return storage.PlanEvalEvaluationRunning
+	}
+	return status
+}
+
+func scenarioChecksView(rules []storage.PlanEvalFrozenRule, legacyScenario string, withSource bool) []EvaluationScenarioChecksView {
+	groups := make([]EvaluationScenarioChecksView, 0)
+	index := make(map[string]int, len(rules))
 	for _, rule := range rules {
-		scenario, source := rule.ScenarioID, rule.Source
+		scenario := rule.ScenarioID
 		if scenario == "" {
 			scenario = legacyScenario
 		}
-		if !withSource {
-			source = ""
+		i, found := index[scenario]
+		if !found {
+			i = len(groups)
+			index[scenario] = i
+			groups = append(groups, EvaluationScenarioChecksView{ScenarioID: scenario, Checks: []EvaluationRuleView{}})
 		}
-		views = append(views, EvaluationRuleView{ScenarioID: scenario, CheckID: rule.CheckID, Version: rule.Version, ArtifactType: rule.ArtifactType, Source: source})
+		view := EvaluationRuleView{ID: rule.CheckID, Version: rule.Version}
+		if withSource {
+			view.ArtifactType, view.Source = rule.ArtifactType, rule.Source
+		}
+		groups[i].Checks = append(groups[i].Checks, view)
 	}
-	return views
+	return groups
+}
+
+func evaluationResults(executions []ExecutionView) []EvaluationResultView {
+	results := make([]EvaluationResultView, 0, len(executions))
+	for _, execution := range executions {
+		if execution.Artifact != nil {
+			results = append(results, EvaluationResultView{ArtifactID: execution.Artifact.ID, ExecutionID: execution.ID, Result: execution.Result, Checks: execution.Checks})
+		}
+	}
+	return results
 }
 
 func runError(run storage.PlanEvalEvaluationRun) *StageError {
@@ -347,23 +394,27 @@ func runExecutions(run storage.PlanEvalEvaluationRun, artifacts []storage.PlanEv
 
 func (s *Service) roundView(task *storage.PlanEvalTask, run storage.PlanEvalEvaluationRun, results map[string][]storage.PlanEvalEvaluationResult,
 	executions map[string]*storage.PlanEvalExecution, metas map[string]*storage.PlanEvalArtifact, withSource bool,
-) (*EvaluationRunView, *Error) {
+) (*EvaluationRunView, []ExecutionView, *Error) {
 	artifacts, err := run.Selection()
 	if err != nil {
-		return nil, s.internal(err)
+		return nil, nil, s.internal(err)
 	}
 	rules, err := run.RuleSet()
 	if err != nil {
-		return nil, s.internal(err)
+		return nil, nil, s.internal(err)
 	}
 	views := runExecutions(run, artifacts, results, executions, metas)
 	_, evaluated, _, summary := tallyRound(views)
+	ids := make([]string, 0, len(artifacts))
+	for _, artifact := range artifacts {
+		ids = append(ids, artifact.ArtifactID)
+	}
 	return &EvaluationRunView{
-		RunID: run.ID, TaskID: task.ID, Kind: EvaluationStandalone, Round: run.Round, Status: run.Status,
-		Selected: len(artifacts), Evaluated: evaluated, Summary: summary, Result: summary.result(),
-		Rules: rulesView(rules, task.ScenarioID, withSource), EvaluatorVersion: run.EvaluatorVersion, Error: runError(run),
-		Executions: views, CreatedAt: run.CreatedAt, UpdatedAt: run.UpdatedAt, CompletedAt: run.CompletedAt,
-	}, nil
+		RunID: run.ID, TaskID: task.ID, Kind: EvaluationStandalone, Number: run.Round, Status: statusForWorkbench(run.Status),
+		ArtifactIDs: ids, Selected: len(artifacts), Evaluated: evaluated, Summary: summary, Result: summary.result(),
+		ScenarioChecks: scenarioChecksView(rules, task.ScenarioID, withSource), ServiceVersion: run.EvaluatorVersion, Error: runError(run),
+		CreatedAt: run.CreatedAt, UpdatedAt: run.UpdatedAt, CompletedAt: run.CompletedAt,
+	}, views, nil
 }
 
 func (s *Service) roundContext(ctx context.Context, taskID string) (map[string]*storage.PlanEvalExecution, map[string]*storage.PlanEvalArtifact, *Error) {
@@ -386,17 +437,6 @@ func (s *Service) roundContext(ctx context.Context, taskID string) (map[string]*
 	return executionByID, metaByID, nil
 }
 
-func evaluationStatus(taskStatus string, artifacts bool) string {
-	switch {
-	case taskStatus != storage.PlanEvalTaskDone:
-		return storage.PlanEvalEvaluationRunning
-	case artifacts:
-		return storage.PlanEvalEvaluationDone
-	default:
-		return storage.PlanEvalEvaluateSkipped
-	}
-}
-
 func hasArtifacts(executions []ExecutionView) bool {
 	for _, e := range executions {
 		if e.Artifact != nil {
@@ -406,23 +446,27 @@ func hasArtifacts(executions []ExecutionView) bool {
 	return false
 }
 
-func (s *Service) initialEvaluation(ctx context.Context, task *storage.PlanEvalTask) (*EvaluationRunView, *Error) {
+func (s *Service) initialEvaluation(ctx context.Context, task *storage.PlanEvalTask) (*EvaluationRunDetailView, *Error) {
 	detail, err := s.taskDetail(ctx, task.ID, false)
 	if err != nil {
 		return nil, err
 	}
-	selected, evaluated, waiting, summary := tallyRound(detail.Executions)
-	return &EvaluationRunView{
-		RunID: InitialEvaluationID, TaskID: task.ID, Kind: EvaluationInitial, Round: 1,
-		Status:              evaluationStatus(task.Status, hasArtifacts(detail.Executions)),
-		Selected:            selected,
-		Evaluated:           evaluated,
-		WaitingForArtifacts: waiting,
-		Summary:             summary,
-		Result:              detail.Result,
-		Rules:               rulesView(detail.FrozenRules, task.ScenarioID, false),
-		Executions:          detail.Executions, CreatedAt: task.CreatedAt, UpdatedAt: task.UpdatedAt, CompletedAt: task.CompletedAt,
-	}, nil
+	_, progress, perr := taskStages(task.Status, task.GenerateOnly(), detail.Executions, nil, nil)
+	if perr != nil {
+		return nil, s.internal(perr)
+	}
+	results := evaluationResults(detail.Executions)
+	ids := make([]string, 0, len(results))
+	for _, result := range results {
+		ids = append(ids, result.ArtifactID)
+	}
+	first := EvaluationRunView{
+		RunID: InitialEvaluationID, TaskID: task.ID, Kind: EvaluationInitial, Number: 1, Status: statusForWorkbench(progress.Status),
+		ArtifactIDs: ids, Selected: progress.Selected, Evaluated: progress.Evaluated, WaitingForArtifacts: progress.WaitingForArtifacts,
+		Summary: progress.Summary, Result: detail.Result, ScenarioChecks: scenarioChecksView(detail.FrozenRules, task.ScenarioID, false),
+		CreatedAt: task.CreatedAt, UpdatedAt: task.UpdatedAt, CompletedAt: task.CompletedAt,
+	}
+	return &EvaluationRunDetailView{EvaluationRunView: first, Results: results}, nil
 }
 
 func (s *Service) EvaluationHistory(ctx context.Context, taskID string) ([]EvaluationRunView, *Error) {
@@ -430,18 +474,11 @@ func (s *Service) EvaluationHistory(ctx context.Context, taskID string) ([]Evalu
 	if err != nil {
 		return nil, s.mapStorageError(err)
 	}
-	views := []EvaluationRunView{}
-	if !task.GenerateOnly() {
-		first, e := s.initialEvaluation(ctx, task)
-		if e != nil {
-			return nil, e
-		}
-		views = append(views, *first)
-	}
 	runs, err := s.store.ListPlanEvalEvaluationRuns(ctx, task.ID)
 	if err != nil {
 		return nil, s.internal(err)
 	}
+	views := []EvaluationRunView{}
 	if len(runs) == 0 {
 		return views, nil
 	}
@@ -459,7 +496,7 @@ func (s *Service) EvaluationHistory(ctx context.Context, taskID string) ([]Evalu
 		return nil, e
 	}
 	for _, run := range runs {
-		view, e := s.roundView(task, run, grouped[run.ID], executions, metas, false)
+		view, _, e := s.roundView(task, run, grouped[run.ID], executions, metas, false)
 		if e != nil {
 			return nil, e
 		}
@@ -468,19 +505,19 @@ func (s *Service) EvaluationHistory(ctx context.Context, taskID string) ([]Evalu
 	return views, nil
 }
 
-func (s *Service) storedRound(ctx context.Context, task *storage.PlanEvalTask, run storage.PlanEvalEvaluationRun, withSource bool) (*EvaluationRunView, *Error) {
+func (s *Service) storedRound(ctx context.Context, task *storage.PlanEvalTask, run storage.PlanEvalEvaluationRun, withSource bool) (*EvaluationRunView, []ExecutionView, *Error) {
 	results, err := s.store.ListPlanEvalEvaluationResults(ctx, []string{run.ID})
 	if err != nil {
-		return nil, s.internal(err)
+		return nil, nil, s.internal(err)
 	}
 	executions, metas, e := s.roundContext(ctx, task.ID)
 	if e != nil {
-		return nil, e
+		return nil, nil, e
 	}
 	return s.roundView(task, run, evaluationResultsByRound(results)[run.ID], executions, metas, withSource)
 }
 
-func (s *Service) EvaluationRun(ctx context.Context, taskID, runID string) (*EvaluationRunView, *Error) {
+func (s *Service) EvaluationRun(ctx context.Context, taskID, runID string) (*EvaluationRunDetailView, *Error) {
 	task, err := s.store.GetPlanEvalTask(ctx, taskID)
 	if err != nil {
 		return nil, s.mapStorageError(err)
@@ -498,7 +535,11 @@ func (s *Service) EvaluationRun(ctx context.Context, taskID, runID string) (*Eva
 	if run.TaskID != task.ID {
 		return nil, s.mapStorageError(storage.ErrPlanEvalNotFound)
 	}
-	return s.storedRound(ctx, task, *run, false)
+	view, executions, e := s.storedRound(ctx, task, *run, false)
+	if e != nil {
+		return nil, e
+	}
+	return &EvaluationRunDetailView{EvaluationRunView: *view, Results: evaluationResults(executions)}, nil
 }
 
 func (s *Service) evaluateRound(ctx context.Context, work storage.PlanEvalEvaluationRoundWork) {
