@@ -239,6 +239,7 @@ type EvaluationReportView struct {
 	EvaluationRunView
 	Schema           string                     `json:"schema"`
 	AgentVersion     string                     `json:"agent_version"`
+	Executions       []ExecutionView            `json:"executions"`
 	ExecutionInputs  map[string]ReportInputView `json:"execution_inputs"`
 	ArtifactContents map[string]string          `json:"artifact_contents"`
 }
@@ -276,12 +277,12 @@ func (s *Service) EvaluationReport(ctx context.Context, taskID, runID string) (*
 	if run.Status != storage.PlanEvalEvaluationDone && run.Status != storage.PlanEvalEvaluationFailed {
 		return abort(&Error{Status: 409, Code: "evaluation_not_final", Detail: "本轮评估尚未终结，请等待评估完成后导出。", Extra: map[string]any{"run_id": run.ID, "status": run.Status}})
 	}
-	view, verr := s.storedRound(ctx, task, *run, true)
+	view, executions, verr := s.storedRound(ctx, task, *run, true)
 	if verr != nil {
 		return abort(verr)
 	}
 	file, e := spoolReport(ctx, func(w io.Writer) error {
-		return writeEvaluationReport(ctx, w, view, task.AgentVersion, s.store.PlanEvalExecutionInput, s.store.GetPlanEvalArtifact)
+		return writeEvaluationReport(ctx, w, view, executions, task.AgentVersion, s.store.PlanEvalExecutionInput, s.store.GetPlanEvalArtifact)
 	})
 	if e != nil {
 		return abort(s.reportFailure(e))
@@ -304,19 +305,20 @@ func writeTaskReport(ctx context.Context, w io.Writer, detail *TaskDetailView,
 	return writeReport(ctx, w, header, detail.ID, detail.Executions, readInput, readArtifact)
 }
 
-func writeEvaluationReport(ctx context.Context, w io.Writer, view *EvaluationRunView, agentVersion string,
+func writeEvaluationReport(ctx context.Context, w io.Writer, view *EvaluationRunView, executions []ExecutionView, agentVersion string,
 	readInput func(context.Context, string) (*storage.PlanEvalExecution, error),
 	readArtifact func(context.Context, string) (*storage.PlanEvalArtifact, error),
 ) error {
 	header, err := json.Marshal(struct {
 		EvaluationRunView
-		Schema       string `json:"schema"`
-		AgentVersion string `json:"agent_version"`
-	}{*view, evaluationReportSchema, agentVersion})
+		Schema       string          `json:"schema"`
+		AgentVersion string          `json:"agent_version"`
+		Executions   []ExecutionView `json:"executions"`
+	}{*view, evaluationReportSchema, agentVersion, executions})
 	if err != nil {
 		return err
 	}
-	return writeReport(ctx, w, header, view.TaskID, view.Executions, readInput, readArtifact)
+	return writeReport(ctx, w, header, view.TaskID, executions, readInput, readArtifact)
 }
 
 func writeReport(ctx context.Context, w io.Writer, header []byte, taskID string, executions []ExecutionView,

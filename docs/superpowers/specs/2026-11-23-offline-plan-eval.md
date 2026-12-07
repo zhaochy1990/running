@@ -440,36 +440,44 @@ SnapshotExecution 以 `(task_id, scenario_id, snapshot_id)` 去重。每个执�
 
 | 接口 | 契约 |
 | --- | --- |
-| `POST /tasks/{id}/evaluations` | 请求头 `Idempotency-Key`，体为 `{"artifact_ids":[…],"scenario_checks":[{"scenario_id":"…","checks":[{"id":"…","version":2}]}]}`。产物必须属于该任务，每个被选产物的来源场景都要给出至少一条规则，规则版本须存在且适用于该场景的产物类型，否则 422 且不写入任何行。按规范化（排序）后的产物与规则选择计算指纹：同键同选择返回原轮次（200），选择不同返回 409 `idempotency_conflict`。201 返回轮次视图，初始 `status=queued`，随后由 Evaluator 异步执行。 |
-| `GET /tasks/{id}/evaluations` | 评估历史，按轮次升序。生成并评估任务的第一项是首次评估（`run_id=initial`、`kind=initial`、`round=1`），其后是各独立轮次（`kind=standalone`）。仅生成任务没有 `initial`，第一次独立评估即 `round=1`。 |
-| `GET /tasks/{id}/evaluations/{run_id}` | 单轮详情，`run_id` 为 `initial` 或轮次 ID。 |
+| `POST /tasks/{id}/evaluations` | 请求头 `Idempotency-Key`，体为 `{"artifact_ids":[…],"scenario_checks":[{"scenario_id":"…","checks":[{"id":"…","version":2}]}]}`。产物必须属于该任务，每个被选产物的来源场景都要给出至少一条规则，规则版本须存在且适用于该场景的产物类型，否则 422 且不写入任何行。按规范化（排序）后的产物与规则选择计算指纹：同键同选择返回原轮次（200），选择不同返回 409 `idempotency_conflict`。201 返回评估记录；刚创建、还没被 Evaluator 领取的轮次按 `status=running` 报出（工作台只对 `running` 轮询），随后由 Evaluator 异步执行。 |
+| `GET /tasks/{id}/evaluations` | 评估历史，按轮次升序，只含独立评估的轮次（`kind=standalone`）。首次评估不在这里：工作台从任务详情读取它，接口上单独读取见下一行的 `initial`。仅生成任务的第一次独立评估即 `number=1`。 |
+| `GET /tasks/{id}/evaluations/{run_id}` | 单轮详情：评估记录加 `results`。`run_id` 为 `initial`（任务的首次评估）或轮次 ID。 |
 | `GET /tasks/{id}/evaluations/{run_id}/report` | 单轮终态报告。`initial` 即既有任务报告（`plan-eval-report/v1`，与 `GET /tasks/{id}/report` 字节相同）；独立轮次为 `plan-eval-evaluation-report/v1`。未终结返回 409 `evaluation_not_final`。 |
 | `GET /tasks?has_artifacts=true` | 只列出保存了至少一份产物的任务，供选择评估来源；`limit` / `offset` 与 `total` 都按筛选后的结果计。 |
 
-轮次视图包含 `run_id`、`task_id`、`kind`、`round`、`status`（`queued` / `running` / `done` / `failed`；首次评估在任务终结但没有任何产物时为 `skipped`）、`selected`（选中数，首次评估为任务全部执行项）、`evaluated`（已有结论 `pass` / `fail` / `error` 的数量）、`waiting_for_artifacts`（仅首次评估：仍在生成的执行项，保留在分母里）、`summary`、`result`、`rules`（`scenario_id` / `check_id` / `version` / `artifact_type`）、`evaluator_version`（领取之后才有值，排队中省略）、`error` 和 `executions`。`executions[]` 与任务详情同形：每项是来源执行项在本轮的 `evaluate` 状态、`checks[]`（含 `schema` 一行）和 `result`。首次评估的 `result` / 计数与任务详情、任务报告一致。
+评估记录的字段名与工作台读取的一致（stride-devops `docs/plan-eval-catalog.md`「生成与评估分离」一节、`admin-dashboard/src/api/planEval.ts` 的 `PlanEvalEvaluationRun`），同一信息只有一个字段名：
 
-`GET /tasks` 保留全部旧字段，每行另给出：
+- `run_id`、`number`（轮次序号，工作台标题显示为「评估 #N」）、`status`（`running` / `done` / `failed`；首次评估在任务终结但没有任何产物时为 `skipped`）；
+- `artifact_ids`、`selected`（选中数，首次评估为任务全部执行项）、`evaluated`（已有结论 `pass` / `fail` / `error` 的数量）、`summary`；
+- `scenario_checks`（`[{scenario_id, checks:[{id, version}]}]`，与发起请求同一形状）、`service_version`（测评服务版本：轮次被领取之后才有值，排队中为空串；首次评估随任务运行、没有单独记录，恒为空串）、`created_at`、`completed_at`；
+- `error`（`{code, message}`，仅失败的轮次带）；
+- 另有 `task_id`、`kind`（`initial` / `standalone`）、`result`、`updated_at`，以及仅首次评估带的 `waiting_for_artifacts`（仍在生成的执行项，保留在分母里）。
+
+`number`、`scenario_checks`、`service_version` 是首版 `round` / `rules` / `evaluator_version` 的改名，不加别名；评估接口不再返回 `executions`。单轮详情在记录之外多一个 `results[]`，每个产物一项：`artifact_id`、`execution_id`（来源执行项）、`result`（`pass` / `fail` / `error` / `running`）和 `checks[]`（含 `schema` 一行）。首次评估的 `result` / 计数与任务详情、任务报告一致。
+
+`GET /tasks` 与 `GET /tasks/{id}` 保留全部旧字段，另给出同一套阶段摘要（两处由同一个函数算出，同一任务的数值一致）：
 
 - `mode`（`generate_and_evaluate` 或 `generate_only`，列表行始终带；任务详情与报告只在仅生成时带）；
-- `generation`：`status`（`running` / `done`）、`total`、`artifacts`、`failed`；
-- `evaluation`：最新一轮的 `status`、`round`、`kind`、`selected`、`evaluated`、`waiting_for_artifacts`、`summary`、`result`。尚无任何评估时（仅生成任务）为 `status=pending`、`round=0`。
+- `generation`：`status`（`queued` / `running` / `done`）、`total`、`artifacts`、`failed`。有执行项被 Worker 持有租约时为 `running`；没有任何执行项被持有、但仍有待生成的执行项时为 `queued`（已有产物也算）；
+- `evaluation`：最新一轮的 `status`、`round`、`kind`、`selected`、`evaluated`、`waiting_for_artifacts`、`summary`、`result`，以及最新一轮失败时的 `error`（`{code, message}`，与该轮记录相同）。`status` 的取值：任务仍在生成、还有产物没出来时为 `waiting`（保留已评进度）；产物齐了、在等或正在检查时为 `running`；仅生成任务尚无评估时为 `pending`（`round=0`）；没有产物可评估时为 `skipped`；最新一轮还在排队时按 `running` 报出。
 
-列表、历史与报告的 `evaluated` 和各结论计数由同一个函数对逐执行项的 `result` 汇总得出。
+列表、详情、历史与报告的 `evaluated` 和各结论计数由同一个函数对逐执行项的 `result` 汇总得出。任务报告不带 `generation` / `evaluation`。
 
 ### 执行与接管
 
 - 独立评估由同一个 `EvaluatePending` 处理：先清任务自带评估的待评产物，再领取独立轮次。领取是带租约的 compare-and-set，租约过期即可被接管；每条结论按 `(run_id, artifact_id, check_id)` 只落一次（`plan_eval_evaluation_results` 唯一索引），接管只补跑尚无结论的检查，旧持有者的迟到写入按 `stale_lease` 拒绝。一条检查不通过不影响其余检查；规则运行因容量、请求取消或租约到期而中断时不落结论，留给接管补跑。其他版本仍在持有（租约未过期）的轮次不进入候选，不会阻塞后面的轮次。规则运行继续共用单槽运行器与超时、内存限制。
 - Schema 结论复用产物入库存档的那一条（`plan_eval_check_results` 的 `schema` 行），创建轮次时原样复制：它由入库时的契约判定，用之后的契约重判可能与任务的首次评估不一致（存档行缺失时按不通过处理）。Schema 不通过的产物在独立轮次里仍是 `skipped` / `fail`，不进入业务规则。
-- 轮次固定启动它的测评服务版本（镜像的 `APP_VERSION`，记入 `evaluator_version`）：只有同版本副本可以接管；该版本的租约失效后，其他版本把本轮置为 `failed`（`error.code=evaluator_version_unavailable`），不混用版本续跑，需要重新发起。不知道自身版本的进程不触碰已固定的轮次。
+- 轮次固定启动它的测评服务版本（镜像的 `APP_VERSION`，对外是记录的 `service_version`，库列表仍叫 `evaluator_version`）：只有同版本副本可以接管；该版本的租约失效后，其他版本把本轮置为 `failed`（`error.code=evaluator_version_unavailable`），不混用版本续跑，需要重新发起。不知道自身版本的进程不触碰已固定的轮次。
 - 轮次编号在任务行锁下分配：生成并评估任务的第一次独立评估为第 2 轮，仅生成任务为第 1 轮。
 
 ### 报告与兼容
 
-独立轮次报告 = 轮次视图（`rules[]` 带 `source`）+ `agent_version`（来源任务的生成版本）+ `execution_inputs`（来源执行项冻结的 `request_json` / `snapshot_json` / `as_of` 与 SHA-256）+ `artifact_contents`（原文字节字符串），沿用任务报告的流式写出、4 GiB 上限和单实例单下载槽。内容全部来自冻结数据，重复下载字节一致；`failed` 的轮次也算终态，可导出已得结论与错误。
+独立轮次报告 = 评估记录（`scenario_checks[]` 的每条规则另带 `artifact_type` 与冻结的 `source`）+ `agent_version`（来源任务的生成版本）+ `executions[]`（逐产物的来源明细：来源执行项、快照与时点、生成和评估阶段、产物摘要；比接口的 `results[]` 详细，其 `id` 即 `results[].execution_id`，只在报告里给出）+ `execution_inputs`（来源执行项冻结的 `request_json` / `snapshot_json` / `as_of` 与 SHA-256）+ `artifact_contents`（原文字节字符串），沿用任务报告的流式写出、4 GiB 上限和单实例单下载槽。内容全部来自冻结数据，重复下载字节一致；`failed` 的轮次也算终态，可导出已得结论与错误。
 
-不变的部分：`GET /tasks/{id}`、`GET /tasks/{id}/report`（`plan-eval-report/v1`）、`GET /artifacts/{id}` 对已有任务和产物的字段、原文字节与哈希。独立评估不写执行项的 `evaluate` 状态，也不写 `plan_eval_check_results`，所以复评前后任务详情、首次评估的结论和任务报告逐字节相同。Artifact 外层的新增字段（如 #1169 的带版本滚动输入）不影响 Schema 判定和规则输入，原文随报告原样导出。
+不变的部分：`GET /tasks/{id}` 的旧字段、`GET /tasks/{id}/report`（`plan-eval-report/v1`）、`GET /artifacts/{id}` 对已有任务和产物的字段、原文字节与哈希。`GET /tasks/{id}` 只多了跟随最新一轮的 `generation` / `evaluation`，任务报告不带这两个字段。独立评估不写执行项的 `evaluate` 状态，也不写 `plan_eval_check_results`，所以复评前后任务详情（除这两个阶段摘要外）、首次评估的结论和任务报告逐字节相同。Artifact 外层的新增字段（如 #1169 的带版本滚动输入）不影响 Schema 判定和规则输入，原文随报告原样导出。
 
 ### 上线说明（devops#1175）
 
 - 测评库新增 `plan_eval_evaluation_runs`、`plan_eval_evaluation_results` 两张表，`plan_eval_tasks` 新增 `mode` 列（非空、默认空串）；均由测评 API 启动时的 `AutoMigratePlanEval` 创建，时间列为 DATETIME。不迁移数据，不访问生产运动数据。
-- 无新增配置项；`evaluator_version` 取自镜像的 `APP_VERSION`。
+- 无新增配置项；`service_version`（库列表 `evaluator_version`）取自镜像的 `APP_VERSION`。

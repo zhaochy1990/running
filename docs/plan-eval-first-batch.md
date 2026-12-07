@@ -139,4 +139,6 @@ Schema 无效原文也保留。Generate 失败无 Artifact；Evaluate skipped �
 - 「仅生成产物」的任务在全部执行项生成终结后结束（`status=done`），有效产物等待评估：终态为 `pass + fail + error + pending = 执行项数`、`running = 0`。上面「终态 `pass + fail + error = 8`」只适用于生成并评估的任务。仅生成任务的详情和报告带 `mode: "generate_only"`；默认任务的输出没有这个字段。
 - 对已有产物发起独立评估后，再导出同一任务：`GET /api/admin/plan-eval/tasks/{id}/report` 的文件 SHA-256 必须与复评前相同，`GET /api/admin/plan-eval/artifacts/{id}` 的原文字节和 `X-Plan-Eval-Sha256` 不变。
 - 每一轮独立评估有自己的报告：`GET /api/admin/plan-eval/tasks/{id}/evaluations/{run_id}/report`（`schema=plan-eval-evaluation-report/v1`），含规则版本与源码、测评服务版本、来源执行项的冻结输入与 SHA-256、产物原文。任务自带评估的那一轮（`run_id=initial`）导出的就是任务报告本身。
+- 评估记录的字段名以工作台为准：`number`（轮次序号，不再是 `round`）、`artifact_ids`、`scenario_checks`（不再是 `rules`）、`service_version`（不再是 `evaluator_version`）。单轮详情 `GET /api/admin/plan-eval/tasks/{id}/evaluations/{run_id}` 另带 `results[]`（每份产物一项：`artifact_id`、`execution_id`、`result`、`checks`）。评估历史只列独立评估的轮次；首轮取自任务详情，接口上是 `GET …/evaluations/initial`。排队中的轮次按 `status=running` 报出。
+- 任务详情 `GET /api/admin/plan-eval/tasks/{id}` 与任务列表带同一套 `generation` / `evaluation`，同一任务两处数值一致；`generation.status` 有 `queued`，`evaluation.status` 有 `waiting`，最新一轮失败时带 `evaluation.error`。任务报告不带这两个字段，所以上一条的哈希比对不受影响。
 - 复核顺序：导出任务报告并记下哈希 → 用已有产物发起独立评估 → 等该轮 `status=done` → 再导出任务报告和该轮报告 → 比对哈希与原文。接口细节见 [设计草案](superpowers/specs/2026-11-23-offline-plan-eval.md) 的「#1175 生成与评估分离」。

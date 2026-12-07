@@ -210,6 +210,8 @@ type TaskDetailView struct {
 	Scenarios          []ScenarioResultView         `json:"scenarios"`
 	FrozenRules        []storage.PlanEvalFrozenRule `json:"frozen_rules"`
 	Executions         []ExecutionView              `json:"executions"`
+	Generation         *GenerationProgress          `json:"generation,omitempty"`
+	Evaluation         *EvaluationProgress          `json:"evaluation,omitempty"`
 }
 
 // ---- agent versions ----
@@ -752,6 +754,7 @@ type EvaluationProgress struct {
 	WaitingForArtifacts int           `json:"waiting_for_artifacts,omitempty"`
 	Summary             ResultSummary `json:"summary"`
 	Result              string        `json:"result"`
+	Error               *StageError   `json:"error,omitempty"`
 }
 
 type TaskListItem struct {
@@ -784,36 +787,23 @@ func (s *Service) ListTasks(ctx context.Context, limit, offset int, hasArtifacts
 	if err != nil {
 		return nil, 0, s.internal(err)
 	}
-	runs, err := s.store.LatestPlanEvalEvaluationRuns(ctx, ids)
+	latest, grouped, err := s.latestRounds(ctx, ids)
 	if err != nil {
 		return nil, 0, s.internal(err)
 	}
-	latest := make(map[string]*storage.PlanEvalEvaluationRun, len(runs))
-	for i := range runs {
-		latest[runs[i].TaskID] = &runs[i]
-	}
-	latestIDs := make([]string, 0, len(latest))
-	for _, run := range latest {
-		latestIDs = append(latestIDs, run.ID)
-	}
-	results, err := s.store.ListPlanEvalEvaluationResults(ctx, latestIDs)
-	if err != nil {
-		return nil, 0, s.internal(err)
-	}
-	grouped := evaluationResultsByRound(results)
 	executionsByTask, artifactByID, checksByArtifact := groupStageRows(rows)
 	items := make([]TaskListItem, len(tasks))
 	for i := range tasks {
 		task := tasks[i]
-		progress, perr := latestEvaluation(task, executionsByTask[task.ID], artifactByID, checksByArtifact, latest[task.ID], grouped)
-		if perr != nil {
-			return nil, 0, s.internal(perr)
+		generation, evaluation, serr := taskStages(task.Status, task.GenerateOnly(), stageViews(executionsByTask[task.ID], artifactByID, checksByArtifact), latest[task.ID], grouped)
+		if serr != nil {
+			return nil, 0, s.internal(serr)
 		}
 		mode := ModeGenerateAndEvaluate
 		if task.GenerateOnly() {
 			mode = ModeGenerateOnly
 		}
-		items[i] = TaskListItem{TaskView: views[i], Mode: mode, Generation: generationProgress(executionsByTask[task.ID]), Evaluation: *progress}
+		items[i] = TaskListItem{TaskView: views[i], Mode: mode, Generation: generation, Evaluation: evaluation}
 	}
 	return items, total, nil
 }
@@ -834,36 +824,25 @@ func groupStageRows(rows *storage.PlanEvalStageRows) (map[string][]storage.PlanE
 	return executionsByTask, artifactByID, checksByArtifact
 }
 
-func generationProgress(executions []storage.PlanEvalExecution) GenerationProgress {
-	progress := GenerationProgress{Status: storage.PlanEvalTaskDone, Total: len(executions)}
-	for _, execution := range executions {
-		switch {
-		case !storage.PlanEvalGenerateTerminal(execution.GenerateStatus):
-			progress.Status = storage.PlanEvalTaskRunning
-		case execution.GenerateStatus == storage.PlanEvalGenerateFailed:
-			progress.Failed++
-		}
-		if execution.ArtifactID != "" {
-			progress.Artifacts++
-		}
+func (s *Service) latestRounds(ctx context.Context, taskIDs []string) (map[string]*storage.PlanEvalEvaluationRun, map[string]map[string][]storage.PlanEvalEvaluationResult, error) {
+	runs, err := s.store.LatestPlanEvalEvaluationRuns(ctx, taskIDs)
+	if err != nil {
+		return nil, nil, err
 	}
-	return progress
+	latest := make(map[string]*storage.PlanEvalEvaluationRun, len(runs))
+	ids := make([]string, 0, len(runs))
+	for i := range runs {
+		latest[runs[i].TaskID] = &runs[i]
+		ids = append(ids, runs[i].ID)
+	}
+	results, err := s.store.ListPlanEvalEvaluationResults(ctx, ids)
+	if err != nil {
+		return nil, nil, err
+	}
+	return latest, evaluationResultsByRound(results), nil
 }
 
-func latestEvaluation(task storage.PlanEvalTask, executions []storage.PlanEvalExecution, artifactByID map[string]*storage.PlanEvalArtifact,
-	checksByArtifact map[string][]storage.PlanEvalCheckResult, run *storage.PlanEvalEvaluationRun, results map[string]map[string][]storage.PlanEvalEvaluationResult,
-) (*EvaluationProgress, error) {
-	if run != nil {
-		artifacts, err := run.Selection()
-		if err != nil {
-			return nil, err
-		}
-		_, evaluated, _, summary := tallyRound(runExecutions(*run, artifacts, results[run.ID], nil, nil))
-		return &EvaluationProgress{Status: run.Status, Round: run.Round, Kind: EvaluationStandalone, Selected: len(artifacts), Evaluated: evaluated, Summary: summary, Result: summary.result()}, nil
-	}
-	if task.GenerateOnly() {
-		return &EvaluationProgress{Status: storage.PlanEvalEvaluatePending, Result: "pending"}, nil
-	}
+func stageViews(executions []storage.PlanEvalExecution, artifactByID map[string]*storage.PlanEvalArtifact, checksByArtifact map[string][]storage.PlanEvalCheckResult) []ExecutionView {
 	views := make([]ExecutionView, 0, len(executions))
 	for _, execution := range executions {
 		artifact, checks := artifactByID[execution.ArtifactID], []CheckResultView(nil)
@@ -874,15 +853,56 @@ func latestEvaluation(task storage.PlanEvalTask, executions []storage.PlanEvalEx
 		}
 		views = append(views, assembleExecution(execution, artifact, checks))
 	}
-	selected, evaluated, waiting, summary := tallyRound(views)
-	progress := &EvaluationProgress{
-		Status: evaluationStatus(task.Status, hasArtifacts(views)), Round: 1, Kind: EvaluationInitial,
-		Selected: selected, Evaluated: evaluated, Summary: summary, Result: summary.result(),
+	return views
+}
+
+func taskStages(taskStatus string, generateOnly bool, executions []ExecutionView, run *storage.PlanEvalEvaluationRun,
+	results map[string]map[string][]storage.PlanEvalEvaluationResult,
+) (GenerationProgress, EvaluationProgress, error) {
+	generation := GenerationProgress{Status: storage.PlanEvalTaskDone, Total: len(executions)}
+	for _, execution := range executions {
+		switch execution.Generate.Status {
+		case storage.PlanEvalGenerateLeased:
+			generation.Status = storage.PlanEvalTaskRunning
+		case storage.PlanEvalGenerateQueued:
+			if generation.Status != storage.PlanEvalTaskRunning {
+				generation.Status = storage.PlanEvalGenerateQueued
+			}
+		case storage.PlanEvalGenerateFailed:
+			generation.Failed++
+		}
+		if execution.Artifact != nil {
+			generation.Artifacts++
+		}
 	}
-	if waiting > 0 {
-		progress.WaitingForArtifacts = waiting
+	evaluation := EvaluationProgress{}
+	switch {
+	case run != nil:
+		artifacts, err := run.Selection()
+		if err != nil {
+			return generation, evaluation, err
+		}
+		_, evaluation.Evaluated, _, evaluation.Summary = tallyRound(runExecutions(*run, artifacts, results[run.ID], nil, nil))
+		evaluation.Status, evaluation.Round, evaluation.Kind = statusForWorkbench(run.Status), run.Round, EvaluationStandalone
+		evaluation.Selected, evaluation.Result, evaluation.Error = len(artifacts), evaluation.Summary.result(), runError(*run)
+	case generateOnly:
+		evaluation.Status, evaluation.Result = storage.PlanEvalEvaluatePending, "pending"
+	default:
+		selected, evaluated, waiting, summary := tallyRound(executions)
+		evaluation = EvaluationProgress{
+			Status: storage.PlanEvalEvaluationRunning, Round: 1, Kind: EvaluationInitial, WaitingForArtifacts: waiting,
+			Selected: selected, Evaluated: evaluated, Summary: summary, Result: summary.result(),
+		}
+		switch {
+		case waiting > 0:
+			evaluation.Status = EvaluationWaiting
+		case taskStatus == storage.PlanEvalTaskDone && hasArtifacts(executions):
+			evaluation.Status = storage.PlanEvalEvaluationDone
+		case taskStatus == storage.PlanEvalTaskDone:
+			evaluation.Status = storage.PlanEvalEvaluateSkipped
+		}
 	}
-	return progress, nil
+	return generation, evaluation, nil
 }
 
 // taskViews attaches each task's progress and its launch configuration's
@@ -942,7 +962,20 @@ func (s *Service) taskViewsWithLaunch(ctx context.Context, tasks []storage.PlanE
 
 // TaskDetail assembles Generate, Artifact and Evaluate per snapshot execution.
 func (s *Service) TaskDetail(ctx context.Context, id string) (*TaskDetailView, *Error) {
-	return s.taskDetail(ctx, id, true)
+	view, err := s.taskDetail(ctx, id, true)
+	if err != nil {
+		return nil, err
+	}
+	latest, grouped, lerr := s.latestRounds(ctx, []string{view.ID})
+	if lerr != nil {
+		return nil, s.internal(lerr)
+	}
+	generation, evaluation, serr := taskStages(view.Status, view.Mode == storage.PlanEvalTaskGenerateOnly, view.Executions, latest[view.ID], grouped)
+	if serr != nil {
+		return nil, s.internal(serr)
+	}
+	view.Generation, view.Evaluation = &generation, &evaluation
+	return view, nil
 }
 
 func (s *Service) taskDetail(ctx context.Context, id string, liveLaunchFallback bool) (*TaskDetailView, *Error) {

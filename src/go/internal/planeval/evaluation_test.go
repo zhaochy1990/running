@@ -211,6 +211,16 @@ func count(summary map[string]any, key string) int {
 	return int(value)
 }
 
+func ownVerdicts(task map[string]any) []byte {
+	rest := make(map[string]any, len(task))
+	for key, value := range task {
+		if key != "generation" && key != "evaluation" {
+			rest[key] = value
+		}
+	}
+	return mustJSON(rest)
+}
+
 func TestHTTP_EvaluationReusesSavedArtifactsWithNewCheckVersions(t *testing.T) {
 	h := openHarness(t)
 	h.svc.cfg.EvaluatorVersion = "2026.12.7"
@@ -235,8 +245,11 @@ func TestHTTP_EvaluationReusesSavedArtifactsWithNewCheckVersions(t *testing.T) {
 		t.Fatalf("first evaluation did not finish: %s %s", firstDetail.body, firstReport.body)
 	}
 	rawArtifact := h.admin(http.MethodGet, adminPrefix+"/artifacts/"+artifacts[0], nil, nil)
-	first := h.rounds(t, taskID)
-	if len(first) != 1 || first[0]["kind"] != EvaluationInitial || first[0]["round"].(float64) != 1 || first[0]["status"] != storage.PlanEvalEvaluationDone {
+	initial := h.json(h.admin(http.MethodGet, path+"/evaluations/initial", nil, nil))
+	if initial["kind"] != EvaluationInitial || initial["number"].(float64) != 1 || initial["status"] != storage.PlanEvalEvaluationDone {
+		t.Fatalf("first evaluation: %s", mustJSON(initial))
+	}
+	if first := h.rounds(t, taskID); len(first) != 0 {
 		t.Fatalf("history before re-evaluation: %s", mustJSON(first))
 	}
 	next := h.publishNextWeeklyRule(t)
@@ -249,11 +262,12 @@ func TestHTTP_EvaluationReusesSavedArtifactsWithNewCheckVersions(t *testing.T) {
 	}
 	second := h.json(created)
 	runID := second["run_id"].(string)
-	if second["kind"] != EvaluationStandalone || second["round"].(float64) != 2 || second["status"] != storage.PlanEvalEvaluationQueued ||
-		second["selected"].(float64) != 2 || second["evaluated"].(float64) != 0 || second["evaluator_version"] != nil {
+	if second["kind"] != EvaluationStandalone || second["number"].(float64) != 2 || second["status"] != storage.PlanEvalEvaluationRunning ||
+		second["selected"].(float64) != 2 || second["evaluated"].(float64) != 0 || second["service_version"] != "" {
 		t.Fatalf("initial round: %s", created.body)
 	}
-	if rules := second["rules"].([]any); len(rules) != 1 || rules[0].(map[string]any)["version"].(float64) != float64(next) || rules[0].(map[string]any)["source"] != nil {
+	if rules := second["scenario_checks"].([]any); len(rules) != 1 ||
+		rules[0].(map[string]any)["checks"].([]any)[0].(map[string]any)["version"].(float64) != float64(next) {
 		t.Fatalf("frozen rules: %v", rules)
 	}
 	if res := h.admin(http.MethodGet, path+"/evaluations/"+runID+"/report", nil, nil); res.status != http.StatusConflict || h.json(res)["error"] != "evaluation_not_final" {
@@ -264,105 +278,109 @@ func TestHTTP_EvaluationReusesSavedArtifactsWithNewCheckVersions(t *testing.T) {
 	third := h.json(h.admin(http.MethodPost, path+"/evaluations", evaluation([]string{artifacts[1], artifacts[0]},
 		ScenarioChecks{ScenarioID: scene, Checks: []RuleRef{{ID: PresetRuleID, Version: 2}, RuleRef{ID: "race_goal", Version: 1}}}),
 		map[string]string{"Idempotency-Key": uuid.NewString()}))
-	if third["round"].(float64) != 3 {
+	if third["number"].(float64) != 3 {
 		t.Fatalf("third round: %s", mustJSON(third))
 	}
 	h.svc.EvaluatePending(ctx)
 
 	rounds := h.rounds(t, taskID)
-	if len(rounds) != 3 {
-		t.Fatalf("history: %s", mustJSON(rounds))
+	if len(rounds) != 2 || rounds[0]["number"].(float64) != 2 || rounds[1]["number"].(float64) != 3 {
+		t.Fatalf("history holds the stored rounds only: %s", mustJSON(rounds))
+	}
+	verdictsOf := func(round map[string]any) map[string]map[string]string {
+		t.Helper()
+		detail := h.json(h.admin(http.MethodGet, path+"/evaluations/"+round["run_id"].(string), nil, nil))
+		if detail["run_id"] != round["run_id"] || detail["status"] != storage.PlanEvalEvaluationDone {
+			t.Fatalf("round %v detail: %s", round["number"], mustJSON(detail))
+		}
+		out := map[string]map[string]string{}
+		for _, raw := range detail["results"].([]any) {
+			result := raw.(map[string]any)
+			if result["result"] == "error" {
+				t.Fatalf("round %v artifact %v: %v", round["number"], result["artifact_id"], mustJSON(result))
+			}
+			out[result["artifact_id"].(string)] = verdicts(t, result)
+		}
+		return out
 	}
 	for i, want := range []struct {
-		kind, status string
-		rules        []string
-	}{{EvaluationInitial, storage.PlanEvalEvaluationDone, []string{"v2", "v1"}}, {EvaluationStandalone, storage.PlanEvalEvaluationDone, []string{fmt.Sprintf("v%d", next)}}, {EvaluationStandalone, storage.PlanEvalEvaluationDone, []string{"v1", "v2"}}} {
+		number  float64
+		service string
+		rules   []string
+	}{{2, "2026.12.7", []string{fmt.Sprintf("v%d", next)}}, {3, "2026.12.7", []string{"v1", "v2"}}} {
 		round := rounds[i]
-		if round["kind"] != want.kind || round["status"] != want.status || round["selected"].(float64) != 2 || round["evaluated"].(float64) != 2 {
-			t.Fatalf("round %d: %s", i+1, mustJSON(round))
+		if round["kind"] != EvaluationStandalone || round["status"] != storage.PlanEvalEvaluationDone || round["selected"].(float64) != 2 || round["evaluated"].(float64) != 2 {
+			t.Fatalf("round %d: %s", i+2, mustJSON(round))
 		}
 		versions := []string{}
-		for _, raw := range round["rules"].([]any) {
-			versions = append(versions, fmt.Sprintf("v%d", int(raw.(map[string]any)["version"].(float64))))
-		}
-		if strings.Join(versions, ",") != strings.Join(want.rules, ",") {
-			t.Fatalf("round %d rules: %v, want %v", i+1, versions, want.rules)
-		}
-		if i > 0 && round["evaluator_version"] != "2026.12.7" {
-			t.Fatalf("round %d does not name its evaluator: %v", i+1, round)
-		}
-	}
-	for _, round := range rounds {
-		for _, raw := range round["executions"].([]any) {
-			execution := raw.(map[string]any)
-			got := verdicts(t, execution)
-			if execution["result"] == "error" || got[SchemaCheckID] != "v0:pass" {
-				t.Fatalf("round %v execution %v: %v", round["round"], execution["artifact"].(map[string]any)["id"], got)
+		for _, raw := range round["scenario_checks"].([]any) {
+			for _, check := range raw.(map[string]any)["checks"].([]any) {
+				versions = append(versions, fmt.Sprintf("v%d", int(check.(map[string]any)["version"].(float64))))
 			}
-			if round["kind"] == EvaluationStandalone && round["round"].(float64) == 3 && got[PresetRuleID] != "v2:pass" {
-				t.Fatalf("v2 verdict changed on re-evaluation: %v", got)
+		}
+		if strings.Join(versions, ",") != strings.Join(want.rules, ",") || round["service_version"] != want.service || round["number"] != want.number {
+			t.Fatalf("round %d rules %v (want %v), service %v, number %v", i+2, versions, want.rules, round["service_version"], round["number"])
+		}
+		for artifactID, got := range verdictsOf(round) {
+			if got[SchemaCheckID] != "v0:pass" || (want.number == 3 && got[PresetRuleID] != "v2:pass") {
+				t.Fatalf("round %v artifact %s: %v", want.number, artifactID, got)
 			}
 		}
 	}
-	for _, raw := range rounds[0]["executions"].([]any) {
-		got := verdicts(t, raw.(map[string]any))
-		if got[PresetRuleID] != "v2:pass" {
+	for _, raw := range initial["results"].([]any) {
+		if got := verdicts(t, raw.(map[string]any)); got[PresetRuleID] != "v2:pass" {
 			t.Fatalf("first evaluation: %v", got)
 		}
 	}
 	detail := h.json(h.admin(http.MethodGet, path+"/evaluations/"+runID, nil, nil))
-	if detail["run_id"] != runID || detail["status"] != storage.PlanEvalEvaluationDone || len(detail["executions"].([]any)) != 2 {
+	if detail["run_id"] != runID || detail["status"] != storage.PlanEvalEvaluationDone || len(detail["results"].([]any)) != 2 {
 		t.Fatalf("round detail: %s", mustJSON(detail))
-	}
-	execution := detail["executions"].([]any)[0].(map[string]any)
-	if generate := execution["generate"].(map[string]any); generate["status"] != storage.PlanEvalGenerateDone {
-		t.Fatalf("source execution generate stage: %v", generate)
-	}
-	if execution["snapshot_name"] == "" || execution["as_of"] == "" || execution["artifact"].(map[string]any)["size_bytes"].(float64) == 0 {
-		t.Fatalf("round detail lost its source: %v", execution)
 	}
 
 	exports := [][]byte{}
 	for _, round := range rounds {
 		res := h.admin(http.MethodGet, path+"/evaluations/"+round["run_id"].(string)+"/report", nil, nil)
 		if res.status != http.StatusOK || !strings.Contains(res.header.Get("Content-Disposition"), round["run_id"].(string)) {
-			t.Fatalf("export round %v: %d %s", round["round"], res.status, res.body)
+			t.Fatalf("export round %v: %d %s", round["number"], res.status, res.body)
 		}
 		exports = append(exports, res.body)
 		var report EvaluationReportView
 		if err := json.Unmarshal(res.body, &report); err != nil {
 			t.Fatal(err)
 		}
-		if len(report.ExecutionInputs) != 2 || len(report.ArtifactContents) != 2 {
-			t.Fatalf("round %v report inputs: %s", round["round"], res.body[:200])
+		if len(report.ExecutionInputs) != 2 || len(report.ArtifactContents) != 2 || len(report.Executions) != 2 {
+			t.Fatalf("round %v report inputs: %s", round["number"], res.body[:200])
 		}
 		for _, e := range report.Executions {
 			input := report.ExecutionInputs[e.ID]
 			if input.SnapshotSHA256 != documentSHA256(input.SnapshotJSON) || input.RequestSHA256 != documentSHA256(input.RequestJSON) || input.AsOf != e.AsOf {
-				t.Fatalf("round %v input lineage of %s", round["round"], e.ID)
+				t.Fatalf("round %v input lineage of %s", round["number"], e.ID)
 			}
 			if e.Artifact.Sha256 != sha256Hex(original) || report.ArtifactContents[e.Artifact.ID] != original {
-				t.Fatalf("round %v changed the original artifact bytes", round["round"])
+				t.Fatalf("round %v changed the original artifact bytes", round["number"])
+			}
+			if e.Generate.Status != storage.PlanEvalGenerateDone || e.SnapshotName == "" || e.AsOf == "" || e.Artifact.SizeBytes == 0 {
+				t.Fatalf("round %v report lost its source: %+v", round["number"], e)
 			}
 		}
 	}
 	var secondReport EvaluationReportView
-	if err := json.Unmarshal(exports[1], &secondReport); err != nil {
+	if err := json.Unmarshal(exports[0], &secondReport); err != nil {
 		t.Fatal(err)
 	}
-	if secondReport.Schema != "plan-eval-evaluation-report/v1" || secondReport.AgentVersion != h.version || secondReport.EvaluatorVersion != "2026.12.7" || secondReport.Round != 2 {
+	if secondReport.Schema != "plan-eval-evaluation-report/v1" || secondReport.AgentVersion != h.version || secondReport.ServiceVersion != "2026.12.7" || secondReport.Number != 2 {
 		t.Fatalf("report envelope: %+v", secondReport)
 	}
 	published := h.json(h.admin(http.MethodGet, adminPrefix+"/rules/"+PresetRuleID+"/2", nil, nil))["Source"].(string)
-	if secondReport.Rules[0].Version != next || secondReport.Rules[0].Source != published {
-		t.Fatalf("report rules: %+v", secondReport.Rules)
+	if rule := secondReport.ScenarioChecks[0].Checks[0]; rule.Version != next || rule.Source != published {
+		t.Fatalf("report rules: %+v", secondReport.ScenarioChecks)
 	}
-	if again := h.admin(http.MethodGet, path+"/evaluations/"+runID+"/report", nil, nil); !bytes.Equal(again.body, exports[1]) {
+	if again := h.admin(http.MethodGet, path+"/evaluations/"+runID+"/report", nil, nil); !bytes.Equal(again.body, exports[0]) {
 		t.Fatal("the same round exported twice differs")
 	}
 
-	if after := h.admin(http.MethodGet, path, nil, nil); !bytes.Equal(after.body, firstDetail.body) {
-		t.Fatalf("task detail changed after re-evaluation:\n%s\n%s", firstDetail.body, after.body)
+	if after := h.json(h.admin(http.MethodGet, path, nil, nil)); !bytes.Equal(ownVerdicts(after), ownVerdicts(h.json(firstDetail))) {
+		t.Fatalf("task detail changed after re-evaluation:\n%s\n%s", firstDetail.body, mustJSON(after))
 	}
 	for _, suffix := range []string{"/report", "/evaluations/initial/report"} {
 		if after := h.admin(http.MethodGet, path+suffix, nil, nil); after.status != http.StatusOK || !bytes.Equal(after.body, firstReport.body) {
@@ -393,9 +411,9 @@ func TestHTTP_EvaluationReusesSavedArtifactsWithNewCheckVersions(t *testing.T) {
 	}
 	latest := row["evaluation"].(map[string]any)
 	if latest["status"] != storage.PlanEvalEvaluationDone || latest["round"].(float64) != 3 || latest["kind"] != EvaluationStandalone ||
-		latest["selected"].(float64) != 2 || latest["evaluated"].(float64) != 2 || !bytes.Equal(mustJSON(latest["summary"]), mustJSON(rounds[2]["summary"])) ||
-		latest["result"] != rounds[2]["result"] {
-		t.Fatalf("evaluation stage: %s, round: %s", mustJSON(latest), mustJSON(rounds[2]))
+		latest["selected"].(float64) != 2 || latest["evaluated"].(float64) != 2 || !bytes.Equal(mustJSON(latest["summary"]), mustJSON(rounds[1]["summary"])) ||
+		latest["result"] != rounds[1]["result"] {
+		t.Fatalf("evaluation stage: %s, round: %s", mustJSON(latest), mustJSON(rounds[1]))
 	}
 	if replay := h.admin(http.MethodPost, path+"/evaluations", body, key); replay.status != http.StatusOK || h.json(replay)["run_id"] != runID {
 		t.Fatalf("replay: %d %s", replay.status, replay.body)
@@ -460,7 +478,7 @@ func TestHTTP_EvaluationRejectsInvalidSelections(t *testing.T) {
 	if res.status != http.StatusUnprocessableEntity || !bytes.Contains(res.body, []byte(other)) {
 		t.Fatalf("a scenario without rules was accepted: %d %s", res.status, res.body)
 	}
-	if rounds := h.rounds(t, taskID); len(rounds) != 1 {
+	if rounds := h.rounds(t, taskID); len(rounds) != 0 {
 		t.Fatalf("a rejected selection left a round behind: %s", mustJSON(rounds))
 	}
 
@@ -480,7 +498,7 @@ func TestHTTP_EvaluationRejectsInvalidSelections(t *testing.T) {
 	if conflict := h.admin(http.MethodPost, path+both["id"].(string)+"/evaluations", evaluation([]string{bothArtifacts[0]}, weekly), key); conflict.status != http.StatusConflict {
 		t.Fatalf("another task replayed the round: %d %s", conflict.status, conflict.body)
 	}
-	if rounds := h.rounds(t, taskID); len(rounds) != 2 {
+	if rounds := h.rounds(t, taskID); len(rounds) != 1 {
 		t.Fatalf("replays created rounds: %s", mustJSON(rounds))
 	}
 
@@ -520,17 +538,20 @@ func TestHTTP_EvaluationCoversPartialSchemaAndExtendedArtifacts(t *testing.T) {
 	h.svc.EvaluatePending(ctx)
 
 	row := h.taskRow(t, "", taskID)
-	if generation := row["generation"].(map[string]any); generation["status"] != storage.PlanEvalTaskRunning || generation["total"].(float64) != 3 || generation["artifacts"].(float64) != 2 || generation["failed"].(float64) != 0 {
+	if generation := row["generation"].(map[string]any); generation["status"] != storage.PlanEvalGenerateQueued || generation["total"].(float64) != 3 || generation["artifacts"].(float64) != 2 || generation["failed"].(float64) != 0 {
 		t.Fatalf("generation stage: %v", generation)
 	}
 	first := row["evaluation"].(map[string]any)
-	if first["status"] != storage.PlanEvalEvaluationRunning || first["round"].(float64) != 1 || first["kind"] != EvaluationInitial ||
+	if first["status"] != EvaluationWaiting || first["round"].(float64) != 1 || first["kind"] != EvaluationInitial ||
 		first["selected"].(float64) != 3 || first["evaluated"].(float64) != 2 || first["waiting_for_artifacts"].(float64) != 1 ||
 		count(first["summary"].(map[string]any), "pass") != 1 || count(first["summary"].(map[string]any), "fail") != 1 {
 		t.Fatalf("first evaluation progress: %s", mustJSON(first))
 	}
-	if history := h.rounds(t, taskID); len(history) != 1 || !bytes.Equal(mustJSON(history[0]["summary"]), mustJSON(first["summary"])) || history[0]["status"] != storage.PlanEvalEvaluationRunning {
-		t.Fatalf("list and history disagree on the first evaluation: %s", mustJSON(history))
+	if detail := h.json(h.admin(http.MethodGet, path, nil, nil)); !bytes.Equal(mustJSON(detail["evaluation"]), mustJSON(first)) {
+		t.Fatalf("list and detail disagree on the first evaluation: %s", mustJSON(detail["evaluation"]))
+	}
+	if history := h.rounds(t, taskID); len(history) != 0 {
+		t.Fatalf("the history repeated the first evaluation: %s", mustJSON(history))
 	}
 
 	h.svc.evaluateMu.Lock()
@@ -547,16 +568,15 @@ func TestHTTP_EvaluationCoversPartialSchemaAndExtendedArtifacts(t *testing.T) {
 		t.Fatalf("round: %s", mustJSON(round))
 	}
 	byArtifact := map[string]map[string]any{}
-	for _, raw := range round["executions"].([]any) {
-		execution := raw.(map[string]any)
-		byArtifact[execution["artifact"].(map[string]any)["id"].(string)] = execution
+	for _, raw := range round["results"].([]any) {
+		result := raw.(map[string]any)
+		byArtifact[result["artifact_id"].(string)] = result
 	}
 	valid, invalid := byArtifact[kept], byArtifact[rejected]
 	if valid["result"] != "pass" || len(verdicts(t, valid)) != 2 {
 		t.Fatalf("extended artifact: %s", mustJSON(valid))
 	}
-	stage := invalid["evaluate"].(map[string]any)
-	if invalid["result"] != "fail" || stage["status"] != storage.PlanEvalEvaluateSkipped || stage["error"].(map[string]any)["code"] != "schema_invalid" || len(verdicts(t, invalid)) != 1 {
+	if invalid["result"] != "fail" || len(verdicts(t, invalid)) != 1 {
 		t.Fatalf("schema-rejected artifact must only carry its archived Schema verdict: %s", mustJSON(invalid))
 	}
 	row = h.taskRow(t, "", taskID)
@@ -570,6 +590,14 @@ func TestHTTP_EvaluationCoversPartialSchemaAndExtendedArtifacts(t *testing.T) {
 	if report.ArtifactContents[kept] != string(extendedBytes) || report.ArtifactContents[rejected] != "not valid JSON <keep raw bytes>" {
 		t.Fatalf("report lost original artifact bytes: %+v", report.ArtifactContents)
 	}
+	if len(report.Executions) != 2 {
+		t.Fatalf("report executions: %+v", report.Executions)
+	}
+	for _, e := range report.Executions {
+		if e.Artifact.ID == rejected && (e.Evaluate.Status != storage.PlanEvalEvaluateSkipped || e.Evaluate.Error == nil || e.Evaluate.Error.Code != "schema_invalid") {
+			t.Fatalf("schema-rejected artifact must skip the business rules: %+v", e.Evaluate)
+		}
+	}
 
 	failure := map[string]any{"agent_version": h.version, "worker_id": "worker-1", "submit_id": "submit-1", "lease_epoch": 1,
 		"result": map[string]any{"kind": "failed", "error": map[string]string{"code": "model_timeout", "message": "生成模型调用超时。"}}}
@@ -578,11 +606,10 @@ func TestHTTP_EvaluationCoversPartialSchemaAndExtendedArtifacts(t *testing.T) {
 		t.Fatalf("failed generate ack: %v", ack)
 	}
 	detail := h.json(h.admin(http.MethodGet, path, nil, nil))
-	history := h.rounds(t, taskID)
 	if detail["status"] != storage.PlanEvalTaskDone || count(detail["summary"].(map[string]any), "error") != 1 {
 		t.Fatalf("settled task: %s", mustJSON(detail))
 	}
-	initial := history[0]
+	initial := h.json(h.admin(http.MethodGet, path+"/evaluations/initial", nil, nil))
 	for _, summary := range []map[string]any{initial["summary"].(map[string]any), detail["summary"].(map[string]any), detail["scenarios"].([]any)[0].(map[string]any)["summary"].(map[string]any)} {
 		if count(summary, "pass") != 1 || count(summary, "fail") != 1 || count(summary, "error") != 1 || count(summary, "running") != 0 {
 			t.Fatalf("history and detail disagree: %s", mustJSON(summary))
@@ -597,8 +624,8 @@ func TestHTTP_EvaluationCoversPartialSchemaAndExtendedArtifacts(t *testing.T) {
 	if progress := row["progress"].(map[string]any); progress["finished"].(float64) != 3 || progress["generate_failed"].(float64) != 1 || progress["rule_failed"].(float64) != 1 {
 		t.Fatalf("progress: %v", progress)
 	}
-	if initial["status"] != storage.PlanEvalEvaluationDone || initial["evaluated"].(float64) != 3 || initial["waiting_for_artifacts"] != nil || len(history) != 2 {
-		t.Fatalf("closed first evaluation: %s", mustJSON(history))
+	if initial["status"] != storage.PlanEvalEvaluationDone || initial["evaluated"].(float64) != 3 || initial["waiting_for_artifacts"] != nil || len(h.rounds(t, taskID)) != 1 {
+		t.Fatalf("closed first evaluation: %s", mustJSON(initial))
 	}
 	if rows := h.json(h.admin(http.MethodGet, adminPrefix+"/tasks?has_artifacts=true&limit=200", nil, nil))["tasks"].([]any); !listed(rows, taskID) {
 		t.Fatalf("has_artifacts hid a task with artifacts")
@@ -659,12 +686,12 @@ func TestHTTP_GenerateOnlyTaskIsJudgedByItsFirstStoredRound(t *testing.T) {
 	}
 	created := h.admin(http.MethodPost, path+"/evaluations", evaluation([]string{artifact}, ScenarioChecks{ScenarioID: scene, Checks: []RuleRef{{ID: PresetRuleID, Version: 2}}}),
 		map[string]string{"Idempotency-Key": uuid.NewString()})
-	if created.status != http.StatusCreated || h.json(created)["round"].(float64) != 1 {
+	if created.status != http.StatusCreated || h.json(created)["number"].(float64) != 1 {
 		t.Fatalf("first stored round of a generate-only task: %d %s", created.status, created.body)
 	}
 	h.svc.EvaluatePending(ctx)
 	rounds := h.rounds(t, taskID)
-	if len(rounds) != 1 || rounds[0]["kind"] != EvaluationStandalone || rounds[0]["round"].(float64) != 1 || rounds[0]["status"] != storage.PlanEvalEvaluationDone {
+	if len(rounds) != 1 || rounds[0]["kind"] != EvaluationStandalone || rounds[0]["number"].(float64) != 1 || rounds[0]["status"] != storage.PlanEvalEvaluationDone {
 		t.Fatalf("generate-only history: %s", mustJSON(rounds))
 	}
 	row = h.taskRow(t, "", taskID)
@@ -723,25 +750,33 @@ func TestHTTP_LegacyTaskArtifactsCanBeReevaluated(t *testing.T) {
 	if firstReport.status != http.StatusOK {
 		t.Fatalf("legacy report: %d %s", firstReport.status, firstReport.body)
 	}
-	first := h.rounds(t, taskID)
-	if len(first) != 1 || len(first[0]["executions"].([]any)[0].(map[string]any)["checks"].([]any)) != 2 {
+	first := h.json(h.admin(http.MethodGet, path+"/evaluations/initial", nil, nil))
+	if len(first["results"].([]any)) != 1 || len(first["results"].([]any)[0].(map[string]any)["checks"].([]any)) != 2 {
 		t.Fatalf("legacy first evaluation: %s", mustJSON(first))
 	}
-	for _, raw := range first[0]["rules"].([]any) {
+	for _, raw := range first["scenario_checks"].([]any) {
 		if raw.(map[string]any)["scenario_id"] != legacyScenario {
 			t.Fatalf("legacy rules lost their scenario: %v", raw)
 		}
 	}
 	created := h.admin(http.MethodPost, path+"/evaluations", evaluation([]string{artifact}, ScenarioChecks{ScenarioID: legacyScenario, Checks: []RuleRef{{ID: PresetRuleID, Version: 2}}}),
 		map[string]string{"Idempotency-Key": uuid.NewString()})
-	if created.status != http.StatusCreated || h.json(created)["round"].(float64) != 2 {
+	if created.status != http.StatusCreated || h.json(created)["number"].(float64) != 2 {
 		t.Fatalf("legacy re-evaluation: %d %s", created.status, created.body)
 	}
 	h.svc.EvaluatePending(ctx)
 	rounds := h.rounds(t, taskID)
-	second := rounds[1]["executions"].([]any)[0].(map[string]any)
-	if len(rounds) != 2 || rounds[1]["status"] != storage.PlanEvalEvaluationDone || second["snapshot_name"] != "旧跑者" || verdicts(t, second)[PresetRuleID] != "v2:pass" {
+	if len(rounds) != 1 || rounds[0]["status"] != storage.PlanEvalEvaluationDone {
 		t.Fatalf("legacy re-evaluation: %s", mustJSON(rounds))
+	}
+	runPath := path + "/evaluations/" + rounds[0]["run_id"].(string)
+	second := h.json(h.admin(http.MethodGet, runPath, nil, nil))["results"].([]any)[0].(map[string]any)
+	var report EvaluationReportView
+	if res := h.admin(http.MethodGet, runPath+"/report", nil, nil); res.status != http.StatusOK || json.Unmarshal(res.body, &report) != nil || len(report.Executions) != 1 {
+		t.Fatalf("legacy re-evaluation report: %d", res.status)
+	}
+	if report.Executions[0].SnapshotName != "旧跑者" || verdicts(t, second)[PresetRuleID] != "v2:pass" {
+		t.Fatalf("legacy re-evaluation: %s / %+v", mustJSON(second), report.Executions)
 	}
 	if after := h.admin(http.MethodGet, path+"/report", nil, nil); !bytes.Equal(after.body, firstReport.body) {
 		t.Fatal("legacy task report changed after re-evaluation")
@@ -805,15 +840,20 @@ func TestHTTP_EvaluationRoundKeepsItsEvaluatorVersion(t *testing.T) {
 		round["evaluated"].(float64) != 1 || round["result"] != "error" || count(round["summary"].(map[string]any), "error") != 1 {
 		t.Fatalf("abandoned round: %s", mustJSON(round))
 	}
-	lost := round["executions"].([]any)[0].(map[string]any)
-	if stage := lost["evaluate"].(map[string]any); stage["status"] != storage.PlanEvalEvaluateFailed || len(verdicts(t, lost)) != 2 {
+	lost := round["results"].([]any)[0].(map[string]any)
+	if len(verdicts(t, lost)) != 2 {
 		t.Fatalf("abandoned artifact: %s", mustJSON(lost))
 	}
-	if res := h.admin(http.MethodGet, path+"/evaluations/"+abandoned+"/report", nil, nil); res.status != http.StatusOK {
+	var report EvaluationReportView
+	if res := h.admin(http.MethodGet, path+"/evaluations/"+abandoned+"/report", nil, nil); res.status != http.StatusOK || json.Unmarshal(res.body, &report) != nil {
 		t.Fatalf("a failed round is final and exportable: %d %s", res.status, res.body)
 	}
-	if row := h.taskRow(t, "", taskID); row["evaluation"].(map[string]any)["status"] != storage.PlanEvalEvaluationFailed {
-		t.Fatalf("list after the abandoned round: %s", mustJSON(row))
+	if stage := report.Executions[0].Evaluate; stage.Status != storage.PlanEvalEvaluateFailed || stage.Error == nil || stage.Error.Code != storage.PlanEvalEvaluatorVersionUnavailable {
+		t.Fatalf("abandoned artifact in the report: %+v", stage)
+	}
+	if stage := h.taskRow(t, "", taskID)["evaluation"].(map[string]any); stage["status"] != storage.PlanEvalEvaluationFailed ||
+		!bytes.Equal(mustJSON(stage["error"]), mustJSON(failure)) {
+		t.Fatalf("list after the abandoned round: %s", mustJSON(stage))
 	}
 
 	h.svc.evaluateMu.Lock()
@@ -822,10 +862,10 @@ func TestHTTP_EvaluationRoundKeepsItsEvaluatorVersion(t *testing.T) {
 	h.svc.evaluateMu.Unlock()
 	h.svc.EvaluatePending(ctx)
 	round = h.json(h.admin(http.MethodGet, path+"/evaluations/"+resumed, nil, nil))
-	if round["status"] != storage.PlanEvalEvaluationDone || round["evaluator_version"] != "2026.12.1" || round["evaluated"].(float64) != 1 {
+	if round["status"] != storage.PlanEvalEvaluationDone || round["service_version"] != "2026.12.1" || round["evaluated"].(float64) != 1 {
 		t.Fatalf("resumed round: %s", mustJSON(round))
 	}
-	got := verdicts(t, round["executions"].([]any)[0].(map[string]any))
+	got := verdicts(t, round["results"].([]any)[0].(map[string]any))
 	if len(got) != 3 || !strings.HasPrefix(got["no_run_days"], "v1:") || got[PresetRuleID] != "v2:pass" {
 		t.Fatalf("resumed verdicts: %v", got)
 	}
