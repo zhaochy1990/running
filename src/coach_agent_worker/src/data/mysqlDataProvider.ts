@@ -1305,6 +1305,7 @@ function rowToRaceEffort(row: RowDataPacket): RaceEffort {
     sport: (row.sport ?? null) as string | null,
     distanceKm: distanceM === null ? null : Math.round(distanceM / 100) / 10,
     durationMin: durationS === null ? null : Math.round(durationS / 6) / 10,
+    durationS,
     avgPaceSKm: (row.avg_pace_s_km ?? null) as number | null,
     avgHr: (row.avg_hr ?? null) as number | null,
     maxHr: (row.max_hr ?? null) as number | null,

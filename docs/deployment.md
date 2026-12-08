@@ -165,6 +165,12 @@ candidates. It is not a scheduled job and is unnecessary for newly synced
 activities. The job is partial-success: confirmed rows are committed as they are
 found, while a failed candidate remains absent and causes the job to retry/fail.
 
+From `src/migration`, run `node src/race-prediction.js` to preview the real-user
+count. Use `--commit --run-key <batch>` with `STRIDE_INTERNAL_TOKEN` to enqueue
+the jobs. Repeat `--user <uuid>` to select users. Reuse the batch key to resume
+an interrupted invocation. Use a fresh key for a new attempt after a terminal
+failure. The command reports failures and continues to the remaining users.
+
 #### WeChat Pay module configuration (devops#904)
 
 The points-shop shipping-fee checkout lives in `internal/wxpay` (WeChat Pay

@@ -18,7 +18,7 @@ const getRaceHistorySchema = z.object({
     .positive()
     .optional()
     .describe("返回记录的最小距离（公里），缺省 4.5。只是防极小课噪音的地板，不筛选比赛——比赛身份由 races 表与 session_class 判定。"),
-  limit: z.number().int().positive().optional().describe("最多返回几条，缺省 15，最近在前"),
+  limit: z.number().int().positive().optional().describe("最多返回几条，缺省 15，上限 100，最近在前"),
 });
 
 type GetRaceHistoryInput = z.infer<typeof getRaceHistorySchema>;
@@ -71,16 +71,16 @@ export function createRaceTools(store: DataProvider): StructuredTool[] {
     {
       name: "get_race_history",
       description:
-        "回看运动员确认过的比赛记录（最近在前），含距离、用时、平均配速、平均/最大心率与主观感受 feel。" +
-        "比赛身份来自两个显式信号（race detection 的 races 表、活动分类器 session_class='race'），长距离训练课不会混入。",
+        "回看系统识别的比赛记录（最近在前），含距离、原始用时 durationS（秒）、平均配速、平均/最大心率和体感 feel。" +
+        "source 标明比赛检测（races）和活动分类器（sessionClass）的命中情况。正式赛事身份及官方成绩需要独立证据。",
       schema: getRaceHistorySchema,
-      handler: (input, runtime) => impl.getRaceHistory(input, runtime),
+      handler: async (input, runtime) => JSON.stringify(await impl.getRaceHistory(input, runtime)),
     },
     {
       name: "get_personal_bests",
-      description: "获取运动员各标准距离（5K/10K/HM/FM 等）的个人最好成绩（用时秒 + 取得日期）。",
+      description: "获取运动员各标准距离（5K/10K/HM/FM 等）的个人最好成绩，含用时秒、取得日期和来源活动 activityLabelId。",
       schema: getPersonalBestsSchema,
-      handler: (input, runtime) => impl.getPersonalBests(input, runtime),
+      handler: async (input, runtime) => JSON.stringify(await impl.getPersonalBests(input, runtime)),
     },
   ]);
 }

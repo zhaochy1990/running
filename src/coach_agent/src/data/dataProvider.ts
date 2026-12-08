@@ -212,6 +212,7 @@ export interface RaceEffort {
   sport: string | null;
   distanceKm: number | null;
   durationMin: number | null;
+  durationS?: number | null;
   avgPaceSKm: number | null;
   avgHr: number | null;
   maxHr: number | null;
