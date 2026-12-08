@@ -425,7 +425,12 @@ func TestPlanEval_EvaluationRecoveryFromPartialChecks(t *testing.T) {
 	now := time.Now().UTC()
 	version := "v" + uuid.NewString()[:8]
 	in := newPlanEvalTaskCreate(version, `[]`, 1)
-	in.FrozenRules = []*PlanEvalFrozenRule{{CheckID: "first", Version: 1, ArtifactType: "master_plan", Source: "function run(){}"}, {CheckID: "second", Version: 1, ArtifactType: "master_plan", Source: "function run(){}"}}
+	in.FrozenRules = []*PlanEvalFrozenRule{
+		{CheckID: "first", Version: 1, ArtifactType: "master_plan"},
+		{ScenarioID: "scenario", CheckID: "second", Version: 1, ArtifactType: "*"},
+		{ScenarioID: "other", CheckID: "second", Version: 2, ArtifactType: "*"},
+		{ScenarioID: "scenario", CheckID: "weekly", Version: 1, ArtifactType: "weekly_plan_batch"},
+	}
 	task, _, err := st.CreatePlanEvalTask(ctx, in)
 	if err != nil {
 		t.Fatal(err)
@@ -455,6 +460,15 @@ func TestPlanEval_EvaluationRecoveryFromPartialChecks(t *testing.T) {
 	result := []PlanEvalCheckResult{{ArtifactID: artifact.ID, CheckID: "first", RuleVersion: 1, Status: PlanEvalCheckPass}}
 	if err := st.SavePlanEvalCheckResults(ctx, id, first.LeaseUntil, result, PlanEvalEvaluateRunning, now.Add(2*time.Second)); err != nil {
 		t.Fatal(err)
+	}
+	if err := st.SavePlanEvalCheckResults(ctx, id, first.LeaseUntil, nil, PlanEvalEvaluateDone, now.Add(3*time.Second)); err == nil {
+		t.Fatal("settled with a missing frozen check")
+	}
+	if err := st.SavePlanEvalCheckResults(ctx, id, first.LeaseUntil, []PlanEvalCheckResult{{ArtifactID: artifact.ID, CheckID: "second", RuleVersion: 2, Status: PlanEvalCheckPass}}, PlanEvalEvaluateDone, now.Add(4*time.Second)); err == nil {
+		t.Fatal("settled with the wrong version of a frozen check")
+	}
+	if current, err := st.GetPlanEvalTask(ctx, task.ID); err != nil || current.Status != PlanEvalTaskRunning || onlyExecution(t, st, task.ID).EvaluateStatus != PlanEvalEvaluateRunning {
+		t.Fatalf("incomplete evaluation must stay retryable: %+v, %v", current, err)
 	}
 	// API dies after saving one check; a different replica resumes only the other.
 	second := find(now.Add(2 * time.Minute))
@@ -721,14 +735,6 @@ func TestPlanEval_CleanupIntentFencesNewWorkAndPreservesRevision(t *testing.T) {
 	updated, err := st.GetPlanEvalLaunchConfig(ctx, newTask.LaunchConfigID)
 	if err != nil || updated.RuntimeRevision <= intent.RuntimeRevision || updated.Replicas != 2 {
 		t.Fatalf("late cleanup affected the new runtime: %+v, %v", updated, err)
-	}
-}
-
-func TestPlanEvalScenarioRulesKeepLegacyAndExcludeOtherScenarios(t *testing.T) {
-	rules := []PlanEvalFrozenRule{{CheckID: "legacy"}, {ScenarioID: "a", CheckID: "rule", Version: 1}, {ScenarioID: "b", CheckID: "rule", Version: 2}}
-	got := scenarioRules(rules, "a")
-	if len(got) != 2 || got[1].Version != 1 {
-		t.Fatalf("wrong scenario rules: %v", got)
 	}
 }
 
