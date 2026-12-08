@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -36,6 +37,26 @@ func (h *harness) generate(t *testing.T, executionID, content string) map[string
 		t.Fatalf("submit %s: %d %s", executionID, submitted.status, submitted.body)
 	}
 	return h.json(submitted)
+}
+
+func TestRunRulesStopsOnUnpersistedVerdict(t *testing.T) {
+	s := &Service{cfg: Config{RuleTimeout: time.Second, RuleMemoryLimit: DefaultRuleMemoryLimit}}
+	rules := []storage.PlanEvalFrozenRule{
+		{CheckID: "first", Version: 1, ArtifactType: "master_plan", Source: "function run() { return {status:'pass',reason:'ok'} }"},
+		{CheckID: "second", Version: 1, ArtifactType: "*"},
+	}
+	writeErr := errors.New("write failed")
+	var attempted []string
+	err := s.runRules(context.Background(), ruleInput(t, loadValidArtifact(t), 5), "master_plan", rules, func(_ context.Context, result CheckResult) error {
+		if result.Status != storage.PlanEvalCheckPass {
+			t.Fatalf("expected a passing verdict to persist, got %+v", result)
+		}
+		attempted = append(attempted, result.CheckID)
+		return writeErr
+	})
+	if !errors.Is(err, writeErr) || len(attempted) != 1 || attempted[0] != "first" {
+		t.Fatalf("unpersisted verdict: attempted=%v err=%v", attempted, err)
+	}
 }
 
 func TestHTTP_GenerateOnlyTaskFinishesAwaitingEvaluation(t *testing.T) {

@@ -554,11 +554,12 @@ func (s *Service) evaluateRound(ctx context.Context, work storage.PlanEvalEvalua
 		}
 		save := func(ctx context.Context, verdict CheckResult) error {
 			result := evaluationResultRow(verdict, work.RunID, unit.ArtifactID)
-			err := s.store.SavePlanEvalEvaluationResults(ctx, work.RunID, work.LeaseUntil, []storage.PlanEvalEvaluationResult{*result}, time.Now().UTC())
-			saved = saved && err == nil
-			return err
+			return s.store.SavePlanEvalEvaluationResults(ctx, work.RunID, work.LeaseUntil, []storage.PlanEvalEvaluationResult{*result}, time.Now().UTC())
 		}
-		s.runRules(ctx, input, unit.ArtifactType, unit.Rules, save, zap.String("evaluation", work.RunID))
+		if err := s.runRules(ctx, input, unit.ArtifactType, unit.Rules, save); err != nil {
+			saved = false
+			s.log.Error("plan-eval: save check result", zap.String("evaluation", work.RunID), zap.Error(err))
+		}
 	}
 	if saved && ctx.Err() == nil {
 		s.log.Info("plan-eval evaluation round finished", zap.String("evaluation", work.RunID), zap.Int("units", len(work.Units)))

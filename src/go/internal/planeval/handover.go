@@ -266,20 +266,20 @@ func checkResultFields(checkID string, version int, status, reason string, detai
 	return view
 }
 
-func (s *Service) runRules(ctx context.Context, input CheckInput, artifactType string, rules []storage.PlanEvalFrozenRule, save func(context.Context, CheckResult) error, scope zap.Field) {
+func (s *Service) runRules(ctx context.Context, input CheckInput, artifactType string, rules []storage.PlanEvalFrozenRule, save func(context.Context, CheckResult) error) error {
 	for _, rule := range rules {
 		if !ruleAppliesTo(rule.ArtifactType, artifactType) {
 			continue
 		}
 		verdict := s.staticRule(rule.CheckID, rule.Version, rule.Source).Run(ctx, input)
-		if ctx.Err() != nil {
-			return
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if err := save(ctx, verdict); err != nil {
-			s.log.Error("plan-eval: save check result", scope, zap.Error(err))
-			return
+			return err
 		}
 	}
+	return nil
 }
 
 // EvaluatePending judges every artifact that is waiting (or whose previous
@@ -323,9 +323,13 @@ func (s *Service) evaluate(ctx context.Context, work storage.PlanEvalEvaluationW
 		AsOf:     work.AsOf,
 	}
 	executionID, artifactID, leaseUntil := work.ExecutionID, work.ArtifactID, work.LeaseUntil
-	s.runRules(ctx, input, work.ArtifactType, work.Rules, func(ctx context.Context, verdict CheckResult) error {
+	err := s.runRules(ctx, input, work.ArtifactType, work.Rules, func(ctx context.Context, verdict CheckResult) error {
 		return s.store.SavePlanEvalCheckResults(ctx, executionID, leaseUntil, []storage.PlanEvalCheckResult{*checkResultRow(verdict, artifactID)}, storage.PlanEvalEvaluateRunning, time.Now().UTC())
-	}, zap.String("execution", executionID))
+	})
+	if err != nil {
+		s.log.Error("plan-eval: save check result", zap.String("execution", executionID), zap.Error(err))
+		return
+	}
 	status := storage.PlanEvalEvaluateDone
 	if err := s.store.SavePlanEvalCheckResults(ctx, work.ExecutionID, work.LeaseUntil, nil, status, time.Now().UTC()); err != nil {
 		s.log.Error("plan-eval: save check results", zap.String("execution", work.ExecutionID), zap.Error(err))

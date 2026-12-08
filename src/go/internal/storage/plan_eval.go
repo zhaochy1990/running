@@ -976,33 +976,22 @@ func (s *Store) loadPlanEvalEvaluationWork(ctx context.Context, executionID stri
 	if err := s.db.WithContext(ctx).First(&artifact, "execution_id = ?", executionID).Error; err != nil {
 		return nil, fmt.Errorf("storage: get plan_eval_artifacts for evaluation: %w", err)
 	}
-	rules, err := s.ListPlanEvalFrozenRules(ctx, execution.TaskID)
-	if err != nil {
+	var pending []PlanEvalFrozenRule
+	if err := pendingPlanEvalRules(s.db.WithContext(ctx), execution).Order("plan_eval_frozen_rules.id").Find(&pending).Error; err != nil {
 		return nil, err
-	}
-	rules = scenarioRules(rules, execution.ScenarioID)
-	var done []string
-	if err := s.db.WithContext(ctx).Model(&PlanEvalCheckResult{}).Where("artifact_id = ?", artifact.ID).Pluck("check_id", &done).Error; err != nil {
-		return nil, err
-	}
-	pending := rules[:0]
-	for _, rule := range rules {
-		found := false
-		for _, checkID := range done {
-			if rule.CheckID == checkID {
-				found = true
-				break
-			}
-		}
-		if !found {
-			pending = append(pending, rule)
-		}
 	}
 	return &PlanEvalEvaluationWork{
 		ExecutionID: executionID, ScenarioID: execution.ScenarioID, ArtifactID: artifact.ID, ArtifactType: artifact.ArtifactType,
 		ArtifactContent: artifact.Content, AsOf: execution.AsOf, RequestJSON: execution.RequestJSON,
 		SnapshotJSON: execution.SnapshotJSON, Rules: pending,
 	}, nil
+}
+
+func pendingPlanEvalRules(db *gorm.DB, execution PlanEvalExecution) *gorm.DB {
+	return db.Model(&PlanEvalFrozenRule{}).
+		Joins("JOIN plan_eval_artifacts a ON a.id = ? AND (plan_eval_frozen_rules.artifact_type = a.artifact_type OR plan_eval_frozen_rules.artifact_type = '*')", execution.ArtifactID).
+		Where("plan_eval_frozen_rules.task_id = ? AND (COALESCE(plan_eval_frozen_rules.scenario_id, '') = '' OR plan_eval_frozen_rules.scenario_id = ?)", execution.TaskID, execution.ScenarioID).
+		Where("NOT EXISTS (SELECT 1 FROM plan_eval_check_results r WHERE r.artifact_id = a.id AND r.check_id = plan_eval_frozen_rules.check_id AND r.rule_version = plan_eval_frozen_rules.version)")
 }
 
 // SavePlanEvalCheckResults records each verdict once per (artifact_id,
@@ -1028,6 +1017,15 @@ func (s *Store) SavePlanEvalCheckResults(ctx context.Context, executionID string
 			results[i].CreatedAt = now
 			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&results[i]).Error; err != nil {
 				return fmt.Errorf("storage: create plan_eval_check_results: %w", err)
+			}
+		}
+		if evaluateStatus == PlanEvalEvaluateDone {
+			var missing int64
+			if err := pendingPlanEvalRules(tx, execution).Count(&missing).Error; err != nil {
+				return err
+			}
+			if missing > 0 {
+				return fmt.Errorf("storage: %d frozen checks missing for execution %s", missing, execution.ID)
 			}
 		}
 		changes := map[string]any{"evaluate_status": evaluateStatus, "updated_at": now}
@@ -1131,17 +1129,6 @@ func planEvalIdentifier(name string) bool {
 		}
 	}
 	return true
-}
-
-// Empty scenario IDs belong to legacy single-scenario tasks.
-func scenarioRules(rules []PlanEvalFrozenRule, scenarioID string) []PlanEvalFrozenRule {
-	out := make([]PlanEvalFrozenRule, 0, len(rules))
-	for _, rule := range rules {
-		if rule.ScenarioID == "" || rule.ScenarioID == scenarioID {
-			out = append(out, rule)
-		}
-	}
-	return out
 }
 
 func (s *Store) ListPlanEvalScenarios(ctx context.Context) ([]PlanEvalScenario, error) {
