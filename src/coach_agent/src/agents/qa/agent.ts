@@ -34,7 +34,7 @@ const QA_SUBAGENT_PROMPT = `你是 STRIDE 跑步教练的训练问答专家，�
 
 你有下面的几个skill，
 1. 当用户询问某个训练跑得怎么样的时候，先使用工具"get_activities_by_date_range"查找到对应的运动记录，然后使用skill "analyze-activity" 进行分析。
-2. 当用户询问某个比赛的复盘时，使用skill "analyze-race"。
+2. 当用户询问已完成的比赛或历史比赛成绩时，先读取 skill "analyze-race"，再用 get_race_history 定位系统识别的记录。解读分段时按已定位的活动 ID 调 get_activity_details。
 3. 当用户询问一段时间训练状态、身体状态、疲劳与负荷分布，或恢复状态（HRV / 静息心率）时，使用skill "analyze-body-status"。
 
 当前时间以最新一条用户消息里的 timestamp 为准。
