@@ -48,7 +48,7 @@ export class CoachInvokerImpl implements CoachInvoker {
   }
 
   async streamEvents(input: unknown, invocationConfig: Record<string, unknown>) {
-    const events = await this.agent.stream(input, { ...invocationConfig, streamMode: ["messages", "values"] });
+    const events = await this.agent.stream(input, { ...invocationConfig, streamMode: ["messages", "values", "custom"] });
     return { events: this.watchForDegradedReply(events, invocationConfig) };
   }
 

@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { HumanMessage } from "@langchain/core/messages";
 import { createCoachAgent } from "../dist/agents/coachAgent.js";
 import { loadConfig } from "../dist/config/config.js";
-import { buildRelease, publishRelease } from "./publish-skill-pilot.mjs";
+import { buildRelease, publishRelease, rollbackRelease } from "./publish-skill-pilot.mjs";
 
 const configDir = fileURLToPath(new URL("../../../config/", import.meta.url));
 const catalog = await buildRelease(join(configDir, "coach-skill-pilot"));
@@ -62,9 +62,24 @@ try {
     const human = new HumanMessage(JSON.stringify({ message: question, timestamp: `${asof}T08:00:00+08:00` }));
     const input = { userId, messages: [human] };
     let result;
+    const deltas = [];
     if (duringStream) {
       let published = false;
-      for await (const [mode, value] of await coach.stream(input, { ...config, streamMode: ["messages", "values"] })) {
+      let answerOpen = false;
+      for await (const [mode, value] of await coach.stream(input, { ...config, streamMode: ["messages", "values", "custom"] })) {
+        if (mode === "custom" && value.kind === "stride-coach-skill-reply") answerOpen = value.open === true;
+        if (mode === "messages") {
+          const [chunk, meta] = value;
+          if (
+            answerOpen &&
+            meta.langgraph_node === "model_request" &&
+            meta.langgraph_checkpoint_ns?.startsWith("qa:") &&
+            chunk.getType() === "ai" &&
+            chunk.text &&
+            !chunk.tool_calls?.length
+          )
+            deltas.push(chunk.text);
+        }
         if (mode !== "values") continue;
         result = value;
         if (!published && value.activeSkill?.version === version && value.messages.at(-1)?.getType() === "human") {
@@ -90,6 +105,7 @@ try {
     for (const name of requiredCalls) assert.ok(names.includes(name), `Missing ${name}`);
     const answer = messages.at(-1)?.text;
     assert.ok(answer);
+    if (duringStream) assert.equal(deltas.join(""), answer, "streamed reply chunks must reproduce the final answer");
     console.log(
       JSON.stringify(
         { question, skill: snapshot.id, version, digest: snapshot.digest, available: snapshot.tools, calls: names, elapsedMs: Date.now() - started, answer },
@@ -99,7 +115,7 @@ try {
     );
     return answer;
   }
-  await turn("复盘昨天的间歇跑，各组有没有掉速？", "run-review", catalog.version, ["get_activity_details"]);
+  await turn("复盘昨天的间歇跑，各组有没有掉速？", "run-review", catalog.version, ["get_activity_details", "read_skill_reference"]);
   await turn("结合刚才那次跑和最近的负荷，我的恢复状态怎么样？", "recovery", catalog.version, ["get_recovery_status", "get_daily_training_load"]);
   const revised = structuredClone(catalog);
   revised.version = "pilot-2";
@@ -114,7 +130,7 @@ try {
     "recovery",
     revised.version,
     ["get_activities_by_date_range", "get_recovery_status", "get_daily_training_load"],
-    () => publishRelease(catalogPath, catalog),
+    () => rollbackRelease(catalogPath, catalog.version),
   );
   assert.ok(answer.includes("恢复复核"), "New instructions were not reflected in the answer");
   await turn("今天恢复情况还有什么值得关注的？", "recovery", catalog.version, ["get_recovery_status", "get_daily_training_load"]);

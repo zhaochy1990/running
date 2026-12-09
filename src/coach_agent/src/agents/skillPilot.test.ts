@@ -3,9 +3,15 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { HumanMessage, ToolMessage } from "@langchain/core/messages";
-import { pendingEvidence } from "./qa/skillAgent.js";
-import { openSkillCatalog, readSkillCatalog, skillSelectionPrompt } from "./qa/skillCatalog.js";
+import { AIMessage, HumanMessage, ToolMessage } from "@langchain/core/messages";
+import { END, START, StateGraph } from "@langchain/langgraph";
+import type { ModelConfig } from "../config/config.js";
+import type { DataProvider } from "../data/dataProvider.js";
+import { skillConversation } from "./messages.js";
+import { currentActivityDetail } from "./qa/activityEvidence.js";
+import { makeSkillQaNode, pendingEvidence } from "./qa/skillAgent.js";
+import { type ActiveSkill, openSkillCatalog, readSkillCatalog, skillSelectionPrompt } from "./qa/skillCatalog.js";
+import { AgentsState } from "./state.js";
 
 const runReview = {
   id: "run-review",
@@ -70,4 +76,115 @@ test("current-turn evidence excludes earlier turns and failed calls; a successfu
   const messages = [new HumanMessage("先看恢复"), result("success"), new HumanMessage("那今天呢"), result("error")];
   assert.deepEqual(pendingEvidence(required, messages), required);
   assert.deepEqual(pendingEvidence(required, [...messages, result("success")]), []);
+});
+
+test("a new selection sees the conversation without another skill's tool calls, private references or hidden metadata", () => {
+  const first = new HumanMessage("昨天跑得怎么样？");
+  const read = new AIMessage({ content: "", tool_calls: [{ name: "read_skill_reference", args: { name: "laps.md" }, id: "ref", type: "tool_call" }] });
+  const reference = new ToolMessage({ name: "read_skill_reference", tool_call_id: "ref", content: "only-in-prior-package" });
+  const summary = new AIMessage({ content: "第三组慢了一点。", additional_kwargs: { hidden: "only-in-prior-package" } });
+  const next = new HumanMessage("那我恢复得怎么样？");
+  const conversation = skillConversation([first, read, reference, summary, next]);
+  assert.deepEqual(
+    conversation.map((message) => message.text),
+    [first.text, summary.text, next.text],
+  );
+  assert.ok(!JSON.stringify(conversation).includes("only-in-prior-package"));
+  assert.deepEqual(
+    skillConversation([first, read, reference, next]).map((message) => message.text),
+    [first.text, next.text],
+  );
+});
+
+test("activity details are tied to a fresh list, including ambiguity, no match and deleted records", () => {
+  const human = new HumanMessage("复盘昨天的跑步");
+  const list = (...ids: string[]) =>
+    new ToolMessage({
+      tool_call_id: "list",
+      name: "get_activities_by_date_range",
+      content: JSON.stringify({ activities: ids.map((labelId) => ({ labelId })), truncated: false }),
+    });
+  const detail = (id: string | null) =>
+    new ToolMessage({ tool_call_id: "detail", name: "get_activity_details", content: JSON.stringify({ activity: id ? { labelId: id } : null }) });
+  assert.equal(currentActivityDetail([human, list()]).type, "stop");
+  assert.equal(currentActivityDetail([human, list("a", "b")]).type, "stop");
+  assert.deepEqual(currentActivityDetail([new HumanMessage("活动编号 b"), list("a", "b")]), { type: "read", id: "b" });
+  assert.deepEqual(currentActivityDetail([human, list("a")]), { type: "read", id: "a" });
+  for (const id of [null, "other"]) assert.equal(currentActivityDetail([human, list("a"), detail(id)]).type, "stop");
+  assert.equal(currentActivityDetail([human, list("a"), detail("a")]).type, "ready");
+});
+
+test("real tool execution distinguishes a database failure, invalid arguments, and successful empty reads", async (t) => {
+  const envKey = "COACH_PILOT_TEST_KEY";
+  const original = process.env[envKey];
+  process.env[envKey] = "test";
+  t.after(() => {
+    if (original === undefined) delete process.env[envKey];
+    else process.env[envKey] = original;
+  });
+  const config: ModelConfig = {
+    name: "pilot-test",
+    model: "pilot-test",
+    endpoint: "http://127.0.0.1:1",
+    api_key_env: envKey,
+    api_kind: "chat-completions",
+    max_tokens: 100,
+    timeout_s: 5,
+  };
+  let modelCalls = 0;
+  let invalid = false;
+  t.mock.method(globalThis, "fetch", async () => {
+    modelCalls++;
+    const message = invalid
+      ? {
+          role: "assistant",
+          content: "",
+          tool_calls: [{ id: "bad", type: "function", function: { name: "get_daily_training_load", arguments: '{"startDay":"invalid"}' } }],
+        }
+      : { role: "assistant", content: "没有同步会话" };
+    return Response.json({
+      id: "test",
+      object: "chat.completion",
+      created: 1,
+      model: "pilot-test",
+      choices: [{ index: 0, finish_reason: invalid ? "tool_calls" : "stop", message }],
+    });
+  });
+  let dbError = true;
+  const store = {
+    async getSyncCoverage() {
+      if (dbError) throw new Error("private database error");
+      return null;
+    },
+  } as unknown as DataProvider;
+  const graph = new StateGraph(AgentsState)
+    .addNode("qa", makeSkillQaNode(store, config), { ends: [END] })
+    .addEdge(START, "qa")
+    .compile();
+  const run = (required: ActiveSkill["tools"]) =>
+    graph.invoke(
+      {
+        messages: [new HumanMessage("今天怎么样")],
+        activeSkill: {
+          id: "test",
+          version: "1",
+          digest: "digest",
+          when: "test",
+          instructions: "test",
+          references: [],
+          tools: required,
+          requiredEvidence: required,
+        },
+      },
+      { context: { userId: "fake", asof: "2026-12-09" } },
+    );
+  const failed = await run(["get_sync_coverage"]);
+  assert.match(failed.messages.at(-1)?.text ?? "", /没有取到同步覆盖/);
+  assert.equal(modelCalls, 0);
+  dbError = false;
+  assert.equal((await run(["get_sync_coverage"])).messages.at(-1)?.text, "没有同步会话");
+  invalid = true;
+  const bad = await run(["get_daily_training_load"]);
+  assert.match(bad.messages.at(-1)?.text ?? "", /没有取到每日负荷/);
+  assert.equal(modelCalls, 2);
 });

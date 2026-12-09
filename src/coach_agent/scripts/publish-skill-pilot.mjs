@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { link, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parse } from "yaml";
@@ -32,17 +32,37 @@ export async function buildRelease(source) {
 
 export async function publishRelease(path, release) {
   const data = catalogSchema.parse(release);
+  const bytes = JSON.stringify(data);
   const draft = `${path}.${randomUUID()}`;
+  const archive = `${path}.releases`;
+  const snapshot = join(archive, `${data.version}.json`);
+  await mkdir(archive, { recursive: true });
   try {
-    await writeFile(draft, JSON.stringify(data), { flag: "wx" });
+    await writeFile(draft, bytes, { flag: "wx" });
+    try {
+      await link(draft, snapshot);
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      if ((await readFile(snapshot, "utf8")) !== bytes) throw new Error("Version already published with different content");
+    }
+    await rm(draft);
+    await writeFile(draft, bytes, { flag: "wx" });
     await rename(draft, path);
   } finally {
     await rm(draft, { force: true });
   }
 }
 
+export async function rollbackRelease(path, version) {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/.test(version)) throw new Error("Invalid release version");
+  const data = JSON.parse(await readFile(join(`${path}.releases`, `${version}.json`), "utf8"));
+  if (data.version !== version) throw new Error("Archived version mismatch");
+  await publishRelease(path, data);
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const [, , source, target] = process.argv;
+  const [, , source, target, version] = process.argv;
   if (!source || !target) throw new Error("Usage: node scripts/publish-skill-pilot.mjs SOURCE_DIR ACTIVE_JSON");
-  await publishRelease(target, await buildRelease(source));
+  if (source === "--rollback") await rollbackRelease(target, version);
+  else await publishRelease(target, await buildRelease(source));
 }

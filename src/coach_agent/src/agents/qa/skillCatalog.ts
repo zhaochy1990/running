@@ -22,7 +22,7 @@ const skillFields = z.strictObject({
 const skill = skillFields.refine((item) => item.requiredEvidence.every((name) => item.tools.includes(name)), "required evidence tool is disabled");
 export const catalogSchema = z
   .strictObject({
-    version: z.string().trim().min(1).max(80),
+    version: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/),
     agents: agentBindings,
     skills: z
       .array(skill)

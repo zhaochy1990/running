@@ -6,4 +6,5 @@ tools:
 requiredEvidence:
   - get_sync_coverage
   - get_activities_by_date_range
+  - get_activity_details
 references: [laps.md]

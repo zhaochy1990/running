@@ -2,7 +2,7 @@ import { SystemMessage, ToolMessage } from "@langchain/core/messages";
 import { Command, END, type GraphNode } from "@langchain/langgraph";
 import { buildChatModel, getLogger } from "@stride/common";
 import type { ModelConfig } from "../config/config.js";
-import { normalizeMessageContent } from "./messages.js";
+import { normalizeMessageContent, skillConversation } from "./messages.js";
 import { type ActiveSkill, type ReadActiveSkills, skillSelectionPrompt } from "./qa/skillCatalog.js";
 import { RACE_STRATEGY_REQUEST } from "./race_strategy/handoff.js";
 import { type AgentsState, IntentClassificationSchema, type IntentLabel } from "./state.js";
@@ -100,7 +100,8 @@ export function getOrchestratorNode(
       // E6 裁剪到最近 N 条（实证 in=4,128 tokens，全量 31k 省 87%）+ E5 分类指令
       // 移到消息序列末尾抗指令稀释——两臂在污染会话上各自实证 4/4 恢复，
       // 叠加形态 = 裁剪后的消息 + 末位 system。
-      let history = state.messages.slice(-INTENT_CONTEXT_MESSAGES).map(normalizeMessageContent);
+      const conversation = readSkills ? skillConversation(state.messages) : state.messages;
+      let history = conversation.slice(-INTENT_CONTEXT_MESSAGES).map(normalizeMessageContent);
       // 裁剪边界若切进上一轮工具块（AIMessage(tool_calls) 在窗外、其 ToolMessage
       // 成为窗口首条），孤儿 tool 消息会被 DeepSeek 400 拒收，分类挂 fallback 锁
       // 旧意图——恰是本票要修的症状。丢弃头部孤儿 ToolMessage；AIMessage(tool_calls)

@@ -681,3 +681,24 @@ test("plain text from a non-reply node stays suppressed even without tool calls"
   assert.equal(events.filter((event) => event.event === "text_delta").length, 0);
   assert.equal(events.filter((event) => event.event === "narration").length, 0);
 });
+
+
+test("only the skill answer model streams from the QA subgraph", async () => {
+  const qa = { langgraph_node: "model_request", langgraph_checkpoint_ns: "qa:outer|model_request:inner" };
+  const reply = qa;
+  const events = eventsFrom([
+    msgChunk(ai("内部取证"), qa),
+    ["custom", {kind:"stride-coach-skill-reply",open:true}],
+    msgChunk(ai("其他节点"), { ...reply, langgraph_checkpoint_ns: "training:outer|model_request:inner" }),
+    msgChunk(ai("恢复"), reply),
+    msgChunk(ai("复核"), reply),
+    ["custom", {kind:"stride-coach-skill-reply",open:false}],
+    msgChunk(ai("内部处理"), qa),
+    valuesChunk({ messages: [ai("恢复复核")] }),
+  ]);
+  const deltas: string[] = [];
+  await collectCoachStream(source(events), async (event) => {
+    if (event.kind === "text_delta") deltas.push(event.delta);
+  });
+  assert.deepEqual(deltas, ["恢复", "复核"]);
+});
