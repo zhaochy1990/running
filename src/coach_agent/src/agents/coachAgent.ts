@@ -7,6 +7,7 @@ import type { ActivityFeelWriter } from "../tools/feel.js";
 import type { RaceTargetBindingGateway } from "../tools/raceStrategyContext.js";
 import { getAgentNode, makeAgentNode } from "./agents.js";
 import { withLangfuseInvokeTracing } from "./langfuse.js";
+import { openSkillCatalog } from "./qa/skillCatalog.js";
 import { AgentsState } from "./state.js";
 import { getStrengthReviewAgent } from "./strengthReview.js";
 import { createTrainingNode } from "./training/agent.js";
@@ -16,6 +17,7 @@ export { CoachContext, type CoachToolRuntime } from "./context.js";
 const logger = getLogger("coachAgent");
 
 export interface CoachAgentOptions {
+  skillCatalogPath?: string;
   /** Runtime-owned LangGraph checkpointer adapter. */
   checkpointer?: BaseCheckpointSaver;
   /** Runtime-owned LangGraph long-term memory adapter. */
@@ -37,6 +39,7 @@ export interface CoachAgent {
  * rewrite — the business node's answer IS the reply.
  */
 export async function createCoachAgent(dataProvider: DataProvider, config: CoachAgentConfig, options: CoachAgentOptions = {}) {
+  const qaOptions = options.skillCatalogPath ? { ...options, readSkills: await openSkillCatalog(options.skillCatalogPath) } : options;
   const orchestratorConfig = getAgentConfig(config, "orchestrator");
   logger.info(`creating orchestrator with model ${orchestratorConfig.name} (${orchestratorConfig.model})`);
   // training 节点在 turn 内同步跑 deepagent 版 generate-master-plan agent。
@@ -44,12 +47,12 @@ export async function createCoachAgent(dataProvider: DataProvider, config: Coach
   const strengthReview = getStrengthReviewAgent(dataProvider, getAgentConfig(config, "qa"));
 
   const graph = new StateGraph(AgentsState)
-    .addNode("orchestrator", getAgentNode("orchestrator", config, dataProvider), {
+    .addNode("orchestrator", getAgentNode("orchestrator", config, dataProvider, qaOptions), {
       ends: ["qa", "training", "race_strategy", "custom_workout", "workout_manage"],
     })
-    .addNode("qa", getAgentNode("qa", config, dataProvider, options.activityFeelWriter), { ends: ["race_strategy", END] })
+    .addNode("qa", getAgentNode("qa", config, dataProvider, qaOptions), { ends: ["race_strategy", END] })
     .addNode("training", trainingNode)
-    .addNode("race_strategy", getAgentNode("race_strategy", config, dataProvider, undefined, options.raceTargetGateway))
+    .addNode("race_strategy", getAgentNode("race_strategy", config, dataProvider, options))
     .addNode("custom_workout", getAgentNode("custom_workout", config, dataProvider))
     .addNode("workout_manage", getAgentNode("workout_manage", config, dataProvider))
     .addNode("strength_review", makeAgentNode(strengthReview))
