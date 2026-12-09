@@ -67,8 +67,6 @@ function requireSkillEvidence(required: string[], setAnswerPhase: (open: boolean
           });
       }
       if (!missing.length) {
-        // The tool-capable round can emit prose before deciding to call a tool.
-        // Only the separate, tool-free final model call may stream reply text.
         const optionalTools = request.tools.filter(
           (candidate) => "name" in candidate && typeof candidate.name === "string" && !required.includes(candidate.name),
         );
