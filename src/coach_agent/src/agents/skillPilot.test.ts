@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { AIMessage, HumanMessage, ToolMessage } from "@langchain/core/messages";
 import { END, START, StateGraph } from "@langchain/langgraph";
 import type { ModelConfig } from "../config/config.js";
@@ -102,19 +103,22 @@ test("activity details are tied to a fresh list, including ambiguity, no match a
     new ToolMessage({
       tool_call_id: "list",
       name: "get_activities_by_date_range",
-      content: JSON.stringify({ activities: ids.map((labelId) => ({ labelId })), truncated: false }),
+      content: JSON.stringify({ activities: ids.map((labelId) => ({ labelId, sport: labelId === "bike" ? "cycling" : "running" })), truncated: false }),
     });
   const detail = (id: string | null) =>
     new ToolMessage({ tool_call_id: "detail", name: "get_activity_details", content: JSON.stringify({ activity: id ? { labelId: id } : null }) });
   assert.equal(currentActivityDetail([human, list()]).type, "stop");
   assert.equal(currentActivityDetail([human, list("a", "b")]).type, "stop");
   assert.deepEqual(currentActivityDetail([new HumanMessage("活动编号 b"), list("a", "b")]), { type: "read", id: "b" });
+  assert.equal(currentActivityDetail([new HumanMessage("活动编号 b"), list("a")]).type, "stop");
+  assert.equal(currentActivityDetail([human, list("bike")]).type, "stop");
+  assert.deepEqual(currentActivityDetail([human, list("a", "bike")]), { type: "read", id: "a" });
   assert.deepEqual(currentActivityDetail([human, list("a")]), { type: "read", id: "a" });
   for (const id of [null, "other"]) assert.equal(currentActivityDetail([human, list("a"), detail(id)]).type, "stop");
   assert.equal(currentActivityDetail([human, list("a"), detail("a")]).type, "ready");
 });
 
-test("real tool execution distinguishes a database failure, invalid arguments, and successful empty reads", async (t) => {
+function makeTestSkillRun(t: TestContext, store: DataProvider) {
   const envKey = "COACH_PILOT_TEST_KEY";
   const original = process.env[envKey];
   process.env[envKey] = "test";
@@ -131,6 +135,30 @@ test("real tool execution distinguishes a database failure, invalid arguments, a
     max_tokens: 100,
     timeout_s: 5,
   };
+  const graph = new StateGraph(AgentsState)
+    .addNode("qa", makeSkillQaNode(store, config), { ends: [END] })
+    .addEdge(START, "qa")
+    .compile();
+  return (required: ActiveSkill["tools"], question = "今天怎么样", references: ActiveSkill["references"] = []) =>
+    graph.invoke(
+      {
+        messages: [new HumanMessage(JSON.stringify({ message: question, timestamp: "2026-12-09T08:00:00+08:00" }))],
+        activeSkill: {
+          id: "test",
+          version: "1",
+          digest: "digest",
+          when: "test",
+          instructions: "test",
+          references,
+          tools: required,
+          requiredEvidence: required,
+        },
+      },
+      { context: { userId: "fake", asof: "2026-12-09" } },
+    );
+}
+
+test("real tool execution distinguishes a database failure, invalid arguments, and successful empty reads", async (t) => {
   let modelCalls = 0;
   let invalid = false;
   t.mock.method(globalThis, "fetch", async () => {
@@ -143,7 +171,7 @@ test("real tool execution distinguishes a database failure, invalid arguments, a
         }
       : { role: "assistant", content: "没有同步会话" };
     return Response.json({
-      id: "test",
+      id: randomUUID(),
       object: "chat.completion",
       created: 1,
       model: "pilot-test",
@@ -157,27 +185,7 @@ test("real tool execution distinguishes a database failure, invalid arguments, a
       return null;
     },
   } as unknown as DataProvider;
-  const graph = new StateGraph(AgentsState)
-    .addNode("qa", makeSkillQaNode(store, config), { ends: [END] })
-    .addEdge(START, "qa")
-    .compile();
-  const run = (required: ActiveSkill["tools"]) =>
-    graph.invoke(
-      {
-        messages: [new HumanMessage("今天怎么样")],
-        activeSkill: {
-          id: "test",
-          version: "1",
-          digest: "digest",
-          when: "test",
-          instructions: "test",
-          references: [],
-          tools: required,
-          requiredEvidence: required,
-        },
-      },
-      { context: { userId: "fake", asof: "2026-12-09" } },
-    );
+  const run = makeTestSkillRun(t, store);
   const failed = await run(["get_sync_coverage"]);
   assert.match(failed.messages.at(-1)?.text ?? "", /没有取到同步覆盖/);
   assert.equal(modelCalls, 0);
@@ -187,4 +195,55 @@ test("real tool execution distinguishes a database failure, invalid arguments, a
   const bad = await run(["get_daily_training_load"]);
   assert.match(bad.messages.at(-1)?.text ?? "", /没有取到每日负荷/);
   assert.equal(modelCalls, 2);
+});
+
+test("chat envelope selects the named run and the final model receives no optional tools", async (t) => {
+  let ids = ["one", "two"];
+  const reads: string[] = [];
+  const store = {
+    getActivitySummariesByDateRange: async () => ids.map((labelId) => ({ labelId, sport: "running" })),
+    getActivityDetail: async (_user: string, labelId: string) => {
+      reads.push(labelId);
+      return { labelId };
+    },
+  } as unknown as DataProvider;
+  let referenceAsked = false;
+  let finalCalls = 0;
+  t.mock.method(globalThis, "fetch", async (_: unknown, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body));
+    const names = (body.tools ?? []).map((tool: { function: { name: string } }) => tool.function.name);
+    const call = (name: string, args: Record<string, unknown>, content: string) => ({
+      content,
+      tool_calls: [{ id: name, type: "function", function: { name, arguments: JSON.stringify(args) } }],
+    });
+    let message: { content: string } | ReturnType<typeof call>;
+    if (names.includes("get_activities_by_date_range")) {
+      message = call("get_activities_by_date_range", { startDay: "2026-12-08" }, "");
+    } else if (names.includes("read_skill_reference") && !referenceAsked) {
+      referenceAsked = true;
+      message = call("read_skill_reference", { name: "laps.md" }, "我先查一下。");
+    } else if (names.length) {
+      message = { content: "就绪" };
+    } else {
+      finalCalls++;
+      message = { content: "分段复盘。" };
+    }
+    return Response.json({
+      id: randomUUID(),
+      object: "chat.completion",
+      created: 1,
+      model: "pilot-test",
+      choices: [{ index: 0, finish_reason: "tool_calls" in message ? "tool_calls" : "stop", message: { role: "assistant", ...message } }],
+    });
+  });
+  const run = makeTestSkillRun(t, store);
+  const required: ActiveSkill["tools"] = ["get_activities_by_date_range", "get_activity_details"];
+  const selected = await run(required, "活动编号 two", [{ name: "laps.md", text: "圈说明" }]);
+  assert.deepEqual(reads, ["two"]);
+  assert.ok(referenceAsked);
+  assert.equal(finalCalls, 1);
+  assert.equal(selected.messages.at(-1)?.text, "分段复盘。");
+  ids = ["one"];
+  assert.match((await run(required, "活动编号 two")).messages.at(-1)?.text ?? "", /没有找到所选活动编号/);
+  assert.deepEqual(reads, ["two"]);
 });

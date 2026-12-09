@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { AIMessage, type BaseMessage, isAIMessage, isHumanMessage, isToolMessage, ToolMessage } from "@langchain/core/messages";
+import { AIMessage, type BaseMessage, HumanMessage, isAIMessage, isHumanMessage, isToolMessage, ToolMessage } from "@langchain/core/messages";
 import { tool } from "@langchain/core/tools";
 import { Command, END, type GraphNode, getWriter } from "@langchain/langgraph";
 import { buildChatModel, getLogger } from "@stride/common";
@@ -58,7 +58,7 @@ function requireSkillEvidence(required: string[], setAnswerPhase: (open: boolean
 
       const current = request.messages.slice(request.messages.findLastIndex(isHumanMessage) + 1).filter(isToolMessage);
       if (needsDetail) {
-        const target = currentActivityDetail(request.messages);
+        const target = currentActivityDetail(request.state.messages);
         if (target.type === "stop") return new AIMessage(target.reply);
         if (target.type === "read")
           return new AIMessage({
@@ -67,9 +67,35 @@ function requireSkillEvidence(required: string[], setAnswerPhase: (open: boolean
           });
       }
       if (!missing.length) {
+        // The tool-capable round can emit prose before deciding to call a tool.
+        // Only the separate, tool-free final model call may stream reply text.
+        const optionalTools = request.tools.filter(
+          (candidate) => "name" in candidate && typeof candidate.name === "string" && !required.includes(candidate.name),
+        );
+        if (optionalTools.length && current.length < required.length + 6) {
+          const plan = await handler({
+            ...request,
+            tools: optionalTools,
+            messages: [
+              ...request.messages,
+              new HumanMessage("必需数据已取到。如果还需要参考资料或其他可选工具，现在调用。材料齐备时只回复“就绪”，正文在下一步生成。"),
+            ],
+          });
+          if (
+            isAIMessage(plan) &&
+            plan.tool_calls?.length &&
+            plan.tool_calls.every((call) => optionalTools.some((tool) => "name" in tool && tool.name === call.name))
+          )
+            return plan;
+        }
         setAnswerPhase(true);
         try {
-          return await handler(request);
+          return await handler({
+            ...request,
+            tools: [],
+            toolChoice: "none",
+            systemMessage: request.systemMessage.concat("现在使用已经取得的材料直接用中文回答用户。缺少的数据要如实说明。"),
+          });
         } finally {
           setAnswerPhase(false);
         }
@@ -80,13 +106,18 @@ function requireSkillEvidence(required: string[], setAnswerPhase: (open: boolean
       if (missing.includes("get_sync_coverage")) {
         return new AIMessage({ content: "", tool_calls: [{ id: randomUUID(), name: "get_sync_coverage", args: {}, type: "tool_call" }] });
       }
+      const evidenceTools = needsDetail ? request.tools.filter((tool) => !("name" in tool) || tool.name !== "get_activity_details") : request.tools;
       const response = await handler({
         ...request,
-        tools: needsDetail ? request.tools.filter((tool) => !("name" in tool) || tool.name !== "get_activity_details") : request.tools,
+        tools: evidenceTools,
         toolChoice: "required",
         systemMessage: request.systemMessage.concat(`当前步骤先取得本轮所缺的证据：${missing.join("、")}。需要参数时从当前日期、对话或其他已授权工具取值。`),
       });
-      if (!isAIMessage(response) || !response.tool_calls?.length) {
+      if (
+        !isAIMessage(response) ||
+        !response.tool_calls?.length ||
+        !response.tool_calls.every((call) => evidenceTools.some((tool) => "name" in tool && tool.name === call.name))
+      ) {
         return new AIMessage(`本轮缺少${missing.map((name) => toolLabels[name] ?? name).join("、")}，暂时无法据此判断。`);
       }
       return response;

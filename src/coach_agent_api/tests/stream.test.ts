@@ -687,12 +687,15 @@ test("only the skill answer model streams from the QA subgraph", async () => {
   const qa = { langgraph_node: "model_request", langgraph_checkpoint_ns: "qa:outer|model_request:inner" };
   const reply = qa;
   const events = eventsFrom([
-    msgChunk(ai("内部取证"), qa),
-    ["custom", {kind:"stride-coach-skill-reply",open:true}],
+    msgChunk(ai("我先查一下。"), qa),
+    msgChunk(ai("", [{ id: "ref", name: "read_skill_reference" }]), qa),
+    msgChunk(toolResult("ref"), qa),
+    msgChunk(ai("就绪"), qa),
+    ["custom", { kind: "stride-coach-skill-reply", open: true }],
     msgChunk(ai("其他节点"), { ...reply, langgraph_checkpoint_ns: "training:outer|model_request:inner" }),
     msgChunk(ai("恢复"), reply),
     msgChunk(ai("复核"), reply),
-    ["custom", {kind:"stride-coach-skill-reply",open:false}],
+    ["custom", { kind: "stride-coach-skill-reply", open: false }],
     msgChunk(ai("内部处理"), qa),
     valuesChunk({ messages: [ai("恢复复核")] }),
   ]);
