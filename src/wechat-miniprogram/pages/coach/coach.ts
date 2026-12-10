@@ -65,6 +65,7 @@ interface CoachMessage {
   card?: CoachCardView;
   // user 消息：本轮 client_turn_id（重试时复用）；failed 表示发送失败需重试。
   clientTurnId?: string;
+  turnTarget?: CoachSessionTarget;
   failed?: boolean;
   // 本地合成的赛季计划 job 卡（进度/结果/失败，非 checkpoint 消息；#1024
   // R3）。job 状态以 plan-jobs 轮询为真源，卡面由 components/plan-job-card
@@ -1951,8 +1952,12 @@ Page<CoachPageData, CoachPageHandlers>({
         wx.showToast({ title: '已有训练计划在生成中，请稍候', icon: 'none' });
         return;
       }
-      const idempotencyKey = randomRequestId('mp-plan-retry');
-      const res = await enqueueGenerateMasterPlan({ request: record.request, idempotencyKey });
+      const idempotencyKey = `coach-plan-retry-${jobId}`;
+      const res = await enqueueGenerateMasterPlan({
+        request: record.request,
+        idempotencyKey,
+        ...(probe?.status === 'failed' ? { retryOf: jobId } : {}),
+      });
       if (res.job_id !== jobId) {
         const localFormId = localPlanFormIds.get(jobId);
         if (localFormId !== undefined) {
@@ -2110,7 +2115,15 @@ Page<CoachPageData, CoachPageHandlers>({
 
     const clientTurnId = nextClientTurnId();
     // user 气泡先占位（无投影序号，流结束确认落库后由 finishStream 领号）。
-    const userMsg: CoachMessage = { id: ++seq, role: 'user', content: text, clientTurnId, ts: currentTimeHhmm() };
+    const target = this.currentSessionTarget();
+    const userMsg: CoachMessage = {
+      id: ++seq,
+      role: 'user',
+      content: text,
+      clientTurnId,
+      ...(target ? { turnTarget: { ...target } } : {}),
+      ts: currentTimeHhmm(),
+    };
     this.setData({
       messages: [...this.data.messages, userMsg],
       input: '',
@@ -2154,7 +2167,7 @@ Page<CoachPageData, CoachPageHandlers>({
       text,
       this.data.currentSessionId,
       clientTurnId,
-      this.currentSessionTarget(),
+      this.data.messages.find((message) => message.id === userMsgId)?.turnTarget,
       {
         onEvent: (ev) => this.handleStreamEvent(ev),
         onComplete: (done) => this.finishStream(done, userMsgId),
@@ -2207,7 +2220,8 @@ Page<CoachPageData, CoachPageHandlers>({
     let content = done.status === 'completed' ? done.message : interruptText(done.interrupt);
     // 本轮 intent 命中的结构化产物：翻译成通知卡片替代 markdown 气泡（保存由
     // 用户在报告页「应用」触发，不再生成即落库弹窗）。信封不认识时降级 markdown。
-    const card = buildCoachCard(done.card, this.currentSessionTarget());
+    const target = this.data.messages.find((message) => message.id === userMsgId)?.turnTarget;
+    const card = buildCoachCard(done.card, target);
     const userShareIndex = historySyncFailed ? undefined : projectionLength;
     if ((!content || !content.trim()) && !card) {
       if (done.status === 'completed') {

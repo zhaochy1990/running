@@ -29,6 +29,7 @@
     "@hono/swagger-ui": "^0.6.1",
     "@langchain/core": "^1.2.8",
     "@langchain/openai": "^1.5.8",
+    "@modelcontextprotocol/sdk": "1.32.2",
     "@stride/coach-agent": "workspace:*",
     "@stride/coach-agent-worker": "workspace:*",
     "@stride/common": "workspace:*",

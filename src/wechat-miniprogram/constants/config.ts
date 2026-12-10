@@ -22,7 +22,7 @@ const AUTH_BASE_URLS: Record<Env, string> = {
   [ENV.PROD]: 'https://api.stride-running.cn',
 };
 const COACH_BASE_URLS: Record<Env, string> = {
-  [ENV.DEV]: 'http://127.0.0.1:8889',
+  [ENV.DEV]: API_BASE_URLS[ENV.DEV],
   [ENV.STAGING]: 'http://127.0.0.1:8889',
   [ENV.PROD]: 'https://api.stride-running.cn',
 };

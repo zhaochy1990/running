@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"sort"
@@ -11,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/zhaochy1990/stride/internal/job"
+	"github.com/zhaochy1990/stride/internal/storage"
 )
 
 // Internal-only plan-job surface (ADR 0033): a create-without-publish endpoint
@@ -26,6 +28,7 @@ type createInternalJobRequest struct {
 	JobType        string `json:"job_type" binding:"required"`
 	InputJSON      string `json:"input_json"`
 	IdempotencyKey string `json:"idempotency_key"`
+	RetryOf        string `json:"retry_of"`
 }
 
 type createInternalJobResponse struct {
@@ -67,6 +70,12 @@ func (s *Service) createInternalJob(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, errorResponse{Error: "invalid job_id"})
 		return
 	}
+	if body.RetryOf != "" {
+		if _, err := uuid.Parse(body.RetryOf); err != nil {
+			c.JSON(http.StatusBadRequest, errorResponse{Error: "invalid retry_of"})
+			return
+		}
+	}
 	if reservedJobIdempotencyKey(body.IdempotencyKey) {
 		c.JSON(http.StatusBadRequest, errorResponse{Error: reservedIdempotencyKeyError})
 		return
@@ -95,7 +104,24 @@ func (s *Service) createInternalJob(c *gin.Context) {
 		CreatedAt:      now,
 		UpdatedAt:      now,
 	}
-	if err := s.jobsCreate.Create(ctx, j); err != nil {
+	var createErr error
+	if body.RetryOf != "" {
+		retries, ok := s.jobsCreate.(interface {
+			CreateRetry(context.Context, *job.Job, string) error
+		})
+		if !ok {
+			c.JSON(http.StatusServiceUnavailable, errorResponse{Error: "plan job retry unavailable"})
+			return
+		}
+		createErr = retries.CreateRetry(ctx, j, body.RetryOf)
+	} else {
+		createErr = s.jobsCreate.Create(ctx, j)
+	}
+	if err := createErr; err != nil {
+		if errors.Is(err, storage.ErrCoachJobRetry) {
+			c.JSON(http.StatusConflict, errorResponse{Error: "invalid_plan_job_retry"})
+			return
+		}
 		// A conflict is only replayable as an idempotent hit when a key was
 		// supplied: without one the clash is on job_id, and looking up an empty
 		// key would hand back some unrelated row for the caller to poll.

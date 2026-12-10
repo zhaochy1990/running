@@ -6,6 +6,7 @@ import type { ModelConfig } from "../../config/config.js";
 import type { DataProvider } from "../../data/dataProvider.js";
 import { createRaceStrategyContextTools, type RaceTargetBindingGateway } from "../../tools/raceStrategyContext.js";
 import { CoachContext } from "../context.js";
+import { type ManagedSkill, managedPrompt, managedTools, managedToolValidation } from "../managedSkills.js";
 import { createLoggingMiddleware } from "../middleware.js";
 import { RACE_STRATEGY_PROMPT } from "../prompts.js";
 import { loadSkillMarkdown, loadSkillReference } from "../skillLoader.js";
@@ -30,22 +31,27 @@ export function getRaceStrategyAgent(
   store: Pick<DataProvider, "getRaceCalendarContext" | "searchRaceCalendar">,
   config: ModelConfig,
   raceTargets?: RaceTargetBindingGateway,
+  skill?: ManagedSkill,
 ) {
   logger.info(`creating race_strategy agent with model ${config.name} (${config.model})`);
 
-  const tools: StructuredTool[] = [...createRaceStrategyContextTools(store, raceTargets ?? null), raceStrategyViewTool];
+  const tools: StructuredTool[] = managedTools(skill, [...createRaceStrategyContextTools(store, raceTargets ?? null), raceStrategyViewTool]);
 
   // 补给领域口径与补给品规格台账以内联技能文档附在系统提示末尾（与
   // generate-master-plan 同模式）：prompt 保留流程与输出契约，领域细节归 skill。
-  const systemPrompt = [RACE_STRATEGY_PROMPT, loadSkillMarkdown("race-strategy"), loadSkillReference("race-strategy", "fueling-products.md")].join("\n\n");
+  const systemPrompt = skill
+    ? [managedPrompt(skill), RACE_STRATEGY_PROMPT].join("\n\n")
+    : [RACE_STRATEGY_PROMPT, loadSkillMarkdown("race-strategy"), loadSkillReference("race-strategy", "fueling-products.md")].join("\n\n");
 
   return createAgent({
     model: buildModel(config),
     tools,
     systemPrompt,
     contextSchema: CoachContext,
+    ...(skill ? { checkpointer: false as const } : {}),
     responseFormat: ToolStrategy.fromSchema(RaceStrategyDirectResponseSchema),
     middleware: [
+      managedToolValidation([], [], Boolean(skill)),
       raceStrategyHandoffMiddleware,
       createTurnScopeMiddleware(),
       createRaceStrategyValidationMiddleware(),

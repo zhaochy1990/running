@@ -98,9 +98,10 @@ test("deleter escapes LIKE wildcards and returns per-table counts", async () => 
   } as unknown as Pool;
   const deleter = new MySqlCoachDataDeleter(pool);
   const counts = await deleter.deleteForUser("user_with%wild_");
-  assert.equal(Object.keys(counts).length, 5);
+  assert.equal(Object.keys(counts).length, 6);
+  assert.equal(counts.coach_skill_turns, 3);
   assert.equal(counts.checkpoints, 3);
-  const threadParams = executed.filter((e) => e.sql.includes("checkpoints") || e.sql.includes("checkpoint_writes") || e.sql.includes("receipts")).map((e) => e.params[0]);
+  const threadParams = executed.filter((e) => e.sql.includes("checkpoints") || e.sql.includes("checkpoint_writes") || e.sql.includes("receipts") || e.sql.includes("coach_skill_turns")).map((e) => e.params[0]);
   for (const param of threadParams) {
     assert.match(String(param), /^user\\_with\\%wild\\_:coach:%$/);
   }

@@ -95,6 +95,7 @@ type RunIdemLookup interface {
 
 // Config wires a Service.
 type Config struct {
+	CoachSkills    CoachSkillsConfig
 	Enqueuer       Enqueuer
 	Jobs           JobGetter
 	JobsIdem       JobIdemLookup
@@ -346,6 +347,7 @@ type Config struct {
 
 // Service holds the wired dependencies and builds the gin router.
 type Service struct {
+	coachSkills          CoachSkillsConfig
 	registrationReceipts RegistrationReceiptStore
 	friendInvitations    friendInvitationRoutes
 
@@ -444,6 +446,7 @@ func NewService(cfg Config) *Service {
 		}
 	}
 	return &Service{
+		coachSkills:             cfg.CoachSkills,
 		enq:                     cfg.Enqueuer,
 		jobs:                    cfg.Jobs,
 		jobsIdem:                cfg.JobsIdem,
@@ -552,6 +555,7 @@ func (s *Service) Router() *gin.Engine {
 	s.wxpay.registerNotify(r)
 
 	authenticated := r.Group("", limitAuthenticatedBody(), s.auth.middleware())
+	s.coachSkills.register(authenticated)
 	// Plan routes explicitly admit the separate admin JWT tier. The master-plan
 	// /me handler still rejects it; only the narrow Weekly/Master Plan import
 	// and update routes may mutate data outside the default-deny child group below.

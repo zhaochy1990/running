@@ -53,6 +53,7 @@ export type ListSessionsResolver = (userId: string, dateFrom: string, dateTo: st
 export interface WorkoutManageNodeDeps {
   model: WorkoutManageModel;
   listSessions: ListSessionsResolver;
+  guidance?: string;
 }
 
 /** 相对今天回看 7 天、前看 14 天的指认窗口（与 custom_workout reissue 注入窗口同宽）。 */
@@ -94,7 +95,7 @@ export function makeWorkoutManageNode(deps: WorkoutManageNodeDeps): GraphNode<ty
       const raw = await deps.model.invoke(
         [
           new SystemMessage(
-            `${WORKOUT_MANAGE_PROMPT}\n\n今天（Asia/Shanghai 日历日）是 ${asof}。\n\n已存课列表（${addDays(asof, -LOOKBACK_DAYS)} 至 ${addDays(asof, LOOKAHEAD_DAYS)}，含周计划课/自建课/手表课；只有 source=custom 的自建课可删除/改期）：\n${renderModelListing(rows)}`,
+            `${deps.guidance ? `${deps.guidance}\n\n` : ""}${WORKOUT_MANAGE_PROMPT}\n\n今天（Asia/Shanghai 日历日）是 ${asof}。\n\n已存课列表（${addDays(asof, -LOOKBACK_DAYS)} 至 ${addDays(asof, LOOKAHEAD_DAYS)}，含周计划课/自建课/手表课；只有 source=custom 的自建课可删除/改期）：\n${renderModelListing(rows)}`,
           ),
           ...state.messages,
         ],

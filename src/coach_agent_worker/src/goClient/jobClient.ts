@@ -41,12 +41,13 @@ export class GoJobClient implements PlanJobStore {
     private readonly fetchImpl: typeof fetch = fetch,
   ) {}
 
-  async create(job: PlanJob): Promise<{ jobId: string; created: boolean }> {
+  async create(job: PlanJob, retryOf?: string): Promise<{ jobId: string; created: boolean }> {
     const response = await this.call("POST", "/api/internal/jobs", {
       job_id: job.jobId,
       user_id: job.userId,
       job_type: job.jobType,
       input_json: job.inputJson,
+      ...(retryOf ? { retry_of: retryOf } : {}),
       ...(job.idempotencyKey !== null ? { idempotency_key: job.idempotencyKey } : {}),
     });
     // 201 = created; 200 = a repeated idempotency key resolved to the existing row.

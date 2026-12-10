@@ -10,6 +10,7 @@ export interface EnqueueSpec {
   inputJson: string;
   /** Dedupes client-driven enqueue: at most one job per (userId, key). */
   idempotencyKey?: string;
+  retryOf?: string;
 }
 
 export interface EnqueueResult {
@@ -51,7 +52,7 @@ export class PlanJobEnqueuer {
       updatedAt: now,
       completedAt: null,
     };
-    const created = await this.store.create(job);
+    const created = await (spec.retryOf ? this.store.create(job, spec.retryOf) : this.store.create(job));
     if (!created.created) {
       // A repeated idempotency key already has a row and, in the normal case, a
       // pointer in flight or done: publishing again would double-run the kernel.

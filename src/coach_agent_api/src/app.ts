@@ -11,6 +11,7 @@ import type { LotteryFunnelStore } from "./persistence/lotteryFunnel.js";
 import type { LotteryStaffStore } from "./persistence/lotteryStaff.js";
 import { registerAdminUserRoutes } from "./routes/adminUsers.js";
 import { registerChatRoutes } from "./routes/chat.js";
+import { type CoachManagementDeps, registerCoachManagementRoutes } from "./routes/coachManagement.js";
 import { registerHealthRoutes } from "./routes/health.js";
 import { registerHistoryRoutes, registerSessionListRoutes, type ThreadHistoryReader, type ThreadSessionReader } from "./routes/history.js";
 import {
@@ -34,6 +35,7 @@ import { createInMemoryTurnCoordinator } from "./turn/index.js";
 export interface AppDependencies {
   jwtVerifier: JwtVerifier;
   coachInvoker: CoachInvoker;
+  coachManagement?: CoachManagementDeps;
   turnCoordinator?: TurnCoordinator;
   /** When provided, chat turns fall back to the thread-persisted race target (#891). */
   threadRaceTargets?: RaceTargetBindingGateway;
@@ -91,6 +93,7 @@ export function createApp(dependencies: AppDependencies): Hono<AuthEnv> {
   const strengthReview = dependencies.strengthReviewRecords ? { strengthReviewRecords: dependencies.strengthReviewRecords } : {};
 
   registerHealthRoutes(app);
+  if (dependencies.coachManagement?.internalToken) registerCoachManagementRoutes(app, dependencies.coachManagement);
   registerSwaggerRoutes(app);
 
   // 公开分享读取（#715）：与 /health 同级注册在 auth 前缀之外，免登录。

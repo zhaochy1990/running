@@ -1,5 +1,8 @@
-import { buildModel, getLogger } from "@stride/common";
+import { randomUUID } from "node:crypto";
+import { AIMessage, isHumanMessage, isToolMessage } from "@langchain/core/messages";
+import { buildChatModel, buildModel, getLogger } from "@stride/common";
 import { createDeepAgent, FilesystemBackend } from "deepagents";
+import { createAgent, createMiddleware } from "langchain";
 import type { ModelConfig } from "../../config/config.js";
 import type { DataProvider } from "../../data/dataProvider.js";
 import { createActivitiesTools } from "../../tools/activities.js";
@@ -9,21 +12,30 @@ import { createRaceCalendarSearchTools } from "../../tools/raceCalendar.js";
 import { createRaceTools } from "../../tools/races.js";
 import { createRecoveryTools } from "../../tools/recovery.js";
 import { createRunningCalibrationTools } from "../../tools/runningCalibration.js";
-import { createStrengthReviewTool, STRENGTH_REVIEW_GUIDANCE } from "../../tools/strengthReview.js";
+import {
+  createStrengthReviewTool,
+  isStrengthReviewContinuationRequest,
+  STRENGTH_REVIEW_GUIDANCE,
+  STRENGTH_REVIEW_TOOL_NAME,
+  type StrengthReviewContinuation,
+} from "../../tools/strengthReview.js";
 import { createSyncCoverageTools } from "../../tools/syncCoverage.js";
 import { createTrainingLoadTools } from "../../tools/trainingLoad.js";
 import { CoachContext } from "../context.js";
+import { type ManagedSkill, managedPrompt, managedTools, managedToolValidation, requireManagedEvidence } from "../managedSkills.js";
 import { createLoggingMiddleware } from "../middleware.js";
 import { raceStrategyHandoffMiddleware, raceStrategyHandoffTool } from "../race_strategy/handoff.js";
 import { SKILLS_DIR } from "../skillLoader.js";
 import { refreshLegacyStrengthEvidence } from "../strengthReview.js";
+import type { RegisteredCoachTool } from "../toolContracts.js";
 import { createTurnScopeMiddleware } from "../turnScope.js";
+import { ACTIVITY_FEEL_QUESTION, type ActivityFeelCapture } from "./activityFeel.js";
 
 const logger = getLogger("coachAgent:qa");
 
 // TODO: 关于跑步知识需要外接知识库
 // 行动指令：基于数据给出明确的下一步训练指令是你的职责（「明天怎么办」必须有着落）；但结构化训练计划文档的修改和生成不归你——计划工具是只读的，你可以查看和解释计划内容，也不得建议运动员手动改动计划。
-const QA_SUBAGENT_PROMPT = `你是 STRIDE 跑步教练的训练问答专家，你可以回答用户关于训练的问题。包括下面几类：
+export const QA_SUBAGENT_PROMPT = `你是 STRIDE 跑步教练的训练问答专家，你可以回答用户关于训练的问题。包括下面几类：
 1. 复盘某次跑步，例如“今天跑的怎么样？”，必须使用 skill "analyze-activity"。复盘已完成的力量训练，使用 get_strength_training_review。
 2. 训练状态、疲劳与负荷（训练负荷、疲劳状态、恢复情况）
 3. 跑步知识（跑步技巧、训练方法、运动科学知识）
@@ -57,11 +69,11 @@ ${STRENGTH_REVIEW_GUIDANCE}
 `;
 
 /** qa 子代理使用的工具集（供测试复用）。feelWriter 缺省时不挂写工具（纯只读）。 */
-export function getQaTools(store: DataProvider, feelWriter?: ActivityFeelWriter) {
+export function getQaTools(store: DataProvider, feelWriter?: ActivityFeelWriter, strengthContinuation?: StrengthReviewContinuation) {
   return [
     ...createPlanTools(store),
     ...createActivitiesTools(store, { useStrengthReview: true }),
-    createStrengthReviewTool(store),
+    createStrengthReviewTool(store, strengthContinuation),
     ...(feelWriter ? createActivityFeelTools(feelWriter) : []),
     ...createTrainingLoadTools(store),
     ...createRaceTools(store),
@@ -89,5 +101,58 @@ export function getQaAgent(store: DataProvider, config: ModelConfig, feelWriter?
     middleware: [raceStrategyHandoffMiddleware, createTurnScopeMiddleware(), refreshLegacyStrengthEvidence, createLoggingMiddleware("agent:qa")],
     backend: new FilesystemBackend({ rootDir: SKILLS_DIR, virtualMode: true }),
     skills: ["/analyze-activity/", "/analyze-race/", "/analyze-body-status/"],
+  });
+}
+
+function readContinuedStrengthReview(continuation: StrengthReviewContinuation) {
+  return createMiddleware({
+    name: "ReadContinuedStrengthReview",
+    wrapModelCall: (request, handler) => {
+      const messages = request.state.messages;
+      const current = messages.slice(messages.findLastIndex(isHumanMessage) + 1);
+      if (
+        isStrengthReviewContinuationRequest(request.state, continuation) &&
+        !current.some((message) => isToolMessage(message) && message.name === STRENGTH_REVIEW_TOOL_NAME)
+      ) {
+        return new AIMessage({
+          content: "",
+          tool_calls: [{ id: randomUUID(), name: STRENGTH_REVIEW_TOOL_NAME, args: {}, type: "tool_call" }],
+        });
+      }
+      return handler(request);
+    },
+  });
+}
+
+export function getManagedQaAgent(
+  store: DataProvider,
+  config: ModelConfig,
+  skill: ManagedSkill,
+  setAnswerPhase: (open: boolean) => void,
+  feelWriter: ActivityFeelWriter | undefined,
+  registeredTools: RegisteredCoachTool[],
+  capture?: ActivityFeelCapture,
+  strengthContinuation?: StrengthReviewContinuation,
+) {
+  const selectedTools = registeredTools.filter(({ tool, version }) => skill.config.tool_versions[tool.name] === version);
+  return createAgent({
+    model: buildChatModel({ ...config, thinking: "disabled" }),
+    tools: managedTools(skill, [...getQaTools(store, feelWriter, strengthContinuation), ...selectedTools.map(({ tool }) => tool)]),
+    systemPrompt: [
+      managedPrompt(skill),
+      ...(skill.config.tools.includes(STRENGTH_REVIEW_TOOL_NAME) ? ["力量复盘返回 ambiguous 时，严格按工具返回的候选顺序编号，列出名称和开始录入时间。"] : []),
+      `询问单次跑步体感时，将这句话另起一行：「${ACTIVITY_FEEL_QUESTION}」。请把运动员本轮的完整回答原样传入 feelNote。遇到婉拒、改话题、只说不确定时，停止采集。`,
+    ].join("\n\n"),
+    contextSchema: CoachContext,
+    checkpointer: false,
+    middleware: [
+      raceStrategyHandoffMiddleware,
+      createTurnScopeMiddleware(),
+      refreshLegacyStrengthEvidence,
+      createLoggingMiddleware("agent:qa"),
+      managedToolValidation(selectedTools, skill.config.required_evidence, true, capture),
+      ...(strengthContinuation ? [readContinuedStrengthReview(strengthContinuation)] : []),
+      requireManagedEvidence(skill.config.required_evidence, setAnswerPhase, capture),
+    ],
   });
 }

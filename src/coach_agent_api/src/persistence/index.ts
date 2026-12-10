@@ -2,6 +2,7 @@ import type { Pool } from "mysql2/promise";
 import type { MySqlConfig } from "../dto/config.js";
 import { CoordinatedTurnRunner } from "../turn/coordinator.js";
 import { MySqlSaver } from "./checkpointer.js";
+import { MySqlCoachSkillTurns } from "./coachSkillTurns.js";
 import { MySqlLotteryStore } from "./lottery.js";
 import { MySqlLotteryFunnelStore } from "./lotteryFunnel.js";
 import { MySqlLotteryStaffStore } from "./lotteryStaff.js";
@@ -25,6 +26,7 @@ export interface Persistence {
   /** Per-thread race target binding (#891 chat-native race strategy). */
   threadRaceTargets: MySqlThreadRaceTargetStore;
   turnCoordinator: CoordinatedTurnRunner;
+  coachSkillTurns: MySqlCoachSkillTurns;
   pool: Pool;
   close(): Promise<void>;
 }
@@ -40,6 +42,7 @@ export async function createPersistence(config: MySqlConfig, options: { turnLock
     const lotteryStaff = new MySqlLotteryStaffStore(pool);
     const lotteryFunnel = new MySqlLotteryFunnelStore(pool);
     const threadRaceTargets = new MySqlThreadRaceTargetStore(pool);
+    const coachSkillTurns = new MySqlCoachSkillTurns(pool);
     const turnReceipts = new MySqlTurnReceiptStore(pool, checkpointer);
     await checkpointer.setup();
     await store.setup();
@@ -49,6 +52,7 @@ export async function createPersistence(config: MySqlConfig, options: { turnLock
     await lotteryFunnel.setup();
     await threadRaceTargets.setup();
     await turnReceipts.setup();
+    await coachSkillTurns.setup();
     return {
       checkpointer,
       store,
@@ -57,6 +61,7 @@ export async function createPersistence(config: MySqlConfig, options: { turnLock
       lotteryStaff,
       lotteryFunnel,
       threadRaceTargets,
+      coachSkillTurns,
       turnCoordinator: new CoordinatedTurnRunner(turnReceipts, new MySqlThreadLock(config, options.turnLockWaitSeconds)),
       pool,
       close: () => pool.end(),
