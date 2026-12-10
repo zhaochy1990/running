@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto";
+import { AIMessage, isHumanMessage, isToolMessage } from "@langchain/core/messages";
 import { buildChatModel, buildModel, getLogger } from "@stride/common";
 import { createDeepAgent, FilesystemBackend } from "deepagents";
-import { createAgent } from "langchain";
+import { createAgent, createMiddleware } from "langchain";
 import type { ModelConfig } from "../../config/config.js";
 import type { DataProvider } from "../../data/dataProvider.js";
 import { createActivitiesTools } from "../../tools/activities.js";
@@ -10,7 +12,13 @@ import { createRaceCalendarSearchTools } from "../../tools/raceCalendar.js";
 import { createRaceTools } from "../../tools/races.js";
 import { createRecoveryTools } from "../../tools/recovery.js";
 import { createRunningCalibrationTools } from "../../tools/runningCalibration.js";
-import { createStrengthReviewTool, STRENGTH_REVIEW_GUIDANCE } from "../../tools/strengthReview.js";
+import {
+  createStrengthReviewTool,
+  isStrengthReviewContinuationRequest,
+  STRENGTH_REVIEW_GUIDANCE,
+  STRENGTH_REVIEW_TOOL_NAME,
+  type StrengthReviewContinuation,
+} from "../../tools/strengthReview.js";
 import { createSyncCoverageTools } from "../../tools/syncCoverage.js";
 import { createTrainingLoadTools } from "../../tools/trainingLoad.js";
 import { CoachContext } from "../context.js";
@@ -61,11 +69,11 @@ ${STRENGTH_REVIEW_GUIDANCE}
 `;
 
 /** qa 子代理使用的工具集（供测试复用）。feelWriter 缺省时不挂写工具（纯只读）。 */
-export function getQaTools(store: DataProvider, feelWriter?: ActivityFeelWriter) {
+export function getQaTools(store: DataProvider, feelWriter?: ActivityFeelWriter, strengthContinuation?: StrengthReviewContinuation) {
   return [
     ...createPlanTools(store),
     ...createActivitiesTools(store, { useStrengthReview: true }),
-    createStrengthReviewTool(store),
+    createStrengthReviewTool(store, strengthContinuation),
     ...(feelWriter ? createActivityFeelTools(feelWriter) : []),
     ...createTrainingLoadTools(store),
     ...createRaceTools(store),
@@ -96,6 +104,26 @@ export function getQaAgent(store: DataProvider, config: ModelConfig, feelWriter?
   });
 }
 
+function readContinuedStrengthReview(continuation: StrengthReviewContinuation) {
+  return createMiddleware({
+    name: "ReadContinuedStrengthReview",
+    wrapModelCall: (request, handler) => {
+      const messages = request.state.messages;
+      const current = messages.slice(messages.findLastIndex(isHumanMessage) + 1);
+      if (
+        isStrengthReviewContinuationRequest(request.state, continuation) &&
+        !current.some((message) => isToolMessage(message) && message.name === STRENGTH_REVIEW_TOOL_NAME)
+      ) {
+        return new AIMessage({
+          content: "",
+          tool_calls: [{ id: randomUUID(), name: STRENGTH_REVIEW_TOOL_NAME, args: {}, type: "tool_call" }],
+        });
+      }
+      return handler(request);
+    },
+  });
+}
+
 export function getManagedQaAgent(
   store: DataProvider,
   config: ModelConfig,
@@ -104,12 +132,15 @@ export function getManagedQaAgent(
   feelWriter: ActivityFeelWriter | undefined,
   registeredTools: RegisteredCoachTool[],
   capture?: ActivityFeelCapture,
+  strengthContinuation?: StrengthReviewContinuation,
 ) {
+  const selectedTools = registeredTools.filter(({ tool, version }) => skill.config.tool_versions[tool.name] === version);
   return createAgent({
     model: buildChatModel({ ...config, thinking: "disabled" }),
-    tools: managedTools(skill, [...getQaTools(store, feelWriter), ...registeredTools.map(({ tool }) => tool)]),
+    tools: managedTools(skill, [...getQaTools(store, feelWriter, strengthContinuation), ...selectedTools.map(({ tool }) => tool)]),
     systemPrompt: [
       managedPrompt(skill),
+      ...(skill.config.tools.includes(STRENGTH_REVIEW_TOOL_NAME) ? ["力量复盘返回 ambiguous 时，严格按工具返回的候选顺序编号，列出名称和开始录入时间。"] : []),
       `询问单次跑步体感时，将这句话另起一行：「${ACTIVITY_FEEL_QUESTION}」。请把运动员本轮的完整回答原样传入 feelNote。遇到婉拒、改话题、只说不确定时，停止采集。`,
     ].join("\n\n"),
     contextSchema: CoachContext,
@@ -119,7 +150,8 @@ export function getManagedQaAgent(
       createTurnScopeMiddleware(),
       refreshLegacyStrengthEvidence,
       createLoggingMiddleware("agent:qa"),
-      managedToolValidation(registeredTools, skill.config.required_evidence, true, capture),
+      managedToolValidation(selectedTools, skill.config.required_evidence, true, capture),
+      ...(strengthContinuation ? [readContinuedStrengthReview(strengthContinuation)] : []),
       requireManagedEvidence(skill.config.required_evidence, setAnswerPhase, capture),
     ],
   });

@@ -5,6 +5,7 @@ import { type CoachAgentConfig, getAgentConfig } from "../config/config.js";
 import type { DataProvider } from "../data/dataProvider.js";
 import type { ActivityFeelWriter } from "../tools/feel.js";
 import type { RaceTargetBindingGateway } from "../tools/raceStrategyContext.js";
+import { priorStrengthReview, strengthReviewContinuationKey } from "../tools/strengthReview.js";
 import { getAgentNode, makeAgentNode } from "./agents.js";
 import { withLangfuseInvokeTracing } from "./langfuse.js";
 import { bindManagedSkills, type CoachEntry, type ManagedSkillSelection, type ManagedSkills } from "./managedSkills.js";
@@ -48,14 +49,17 @@ export async function createCoachAgent(dataProvider: DataProvider, config: Coach
   logger.info(`creating orchestrator with model ${orchestratorConfig.name} (${orchestratorConfig.model})`);
   const scopeDialogue = (node: GraphNode<typeof AgentsState>, entry?: CoachEntry): GraphNode<typeof AgentsState> => {
     if (!options.managedSkills) return node;
-    return (state, invocation) =>
-      node({
+    return (state, invocation) => {
+      const scopedState = {
         ...state,
+        [strengthReviewContinuationKey]: entry === "qa" ? priorStrengthReview(state.messages) : undefined,
         messages: skillConversation(state.messages, {
           keepRaceStrategyCardType: entry === "qa" || entry === "race_strategy",
           keepActivityFeelRequest: entry === "qa",
         }),
-      }, invocation);
+      };
+      return node(scopedState, invocation);
+    };
   };
 
   const bind = (entry: CoachEntry) =>

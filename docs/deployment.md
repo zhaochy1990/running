@@ -383,7 +383,7 @@ server 端没设 → route 返 401；两端都没设 → workflow step 静默跳
 
 ### 注册 MCP 工具
 
-Coach API 从 `COACH_MCP_TOOLS` 读取 JSON 数组，集群的可选 `coach-mcp-tools` Secret 可提供该变量。每项填写 `id`、`url`、远端 `name`、`owner`、`scope: "public"`、`effect: "read"`、`input_schema`、`output_schema` 和 `schema_sha256`。用 `mcpSchemaDigest` 对远端列出的输入及输出 Schema 计算摘要。需要认证时可声明 `token_env`，其名称为 `COACH_MCP_PUBLIC_<NAME>_TOKEN`，凭据放在 Secret。部署时固定契约，调用时重新核对远端名称、Schema 摘要和只读声明。入参的对象和数组元素使用封闭契约。工具契约版本由端点、工具名和 Schema 摘要共同决定。
+Coach API 从 `COACH_MCP_TOOLS` 读取 JSON 数组，集群的可选 `coach-mcp-tools` Secret 可提供该变量。每项填写 `id`、`url`、远端 `name`、`owner`、`scope: "public"`、`effect: "read"`、`input_schema`、`output_schema` 和 `schema_sha256`。用 `mcpSchemaDigest` 对远端列出的输入及输出 Schema 计算摘要。需要认证时可声明 `token_env`，其名称为 `COACH_MCP_PUBLIC_<NAME>_TOKEN`，凭据放在 Secret。部署时固定契约，调用时重新核对远端名称、Schema 摘要和只读声明。入参的对象和数组元素使用封闭契约。工具契约版本由端点、工具名和 Schema 摘要共同决定。同一工具 ID 可同时登记多个版本，管理端按版本展示和试调。升级工具时保留仍可重试的发布所引用的旧契约和其可调用端点，待重试窗口结束后再移除。
 
 技能包可保存 `SKILL.md`、`config.yaml`、参考资料和脚本文件。现有 Coach 入口均由已注册工具和业务代码执行。脚本文件随版本保存，脚本沙箱执行属于后续交付。
 

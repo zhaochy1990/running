@@ -1,4 +1,4 @@
-import { isAIMessage, isHumanMessage, isToolMessage } from "@langchain/core/messages";
+import { type BaseMessage, isAIMessage, isHumanMessage, isToolMessage } from "@langchain/core/messages";
 import { addDays, shanghaiDay, shanghaiIso } from "@stride/contract";
 import * as z from "zod";
 import type { CoachToolRuntime } from "../agents/coachAgent.js";
@@ -65,21 +65,34 @@ const ORDINAL = /第\s*([一二三四五六七八九十]|\d{1,2})\s*条/g;
 const CHANGE_RECORD = /另(?:外)?(?:一|那)(?:条|次|场)|换(?:一|另)?(?:条|次|场)|别的(?:一)?(?:条|次|场)|(?:other|another) (?:record|workout|session)/i;
 const NEGATED_SELECTION =
   /不要|不用|无需|不需要|不想|别(?:看|查|用|选|复盘|补|加|提|参考)|忽略|不看|不查|不参考|不是|以外|之外|不复盘|don['’]t|do not|without|ignore|skip|except/i;
+const recordIdSchema = z.string().min(1).max(191);
 const priorEvidenceSchema = z.object({
   status: z.enum(["found", "ambiguous"]),
   source: z.literal("manual"),
   scope: z.object({ startDay: z.iso.date(), endDay: z.iso.date() }),
-  record: z.object({ id: z.string() }).optional(),
-  candidates: z.array(z.object({ id: z.string() })).optional(),
+  record: z.object({ id: recordIdSchema }).optional(),
+  candidates: z.array(z.object({ id: recordIdSchema })).min(1).max(10).optional(),
 });
-type PriorEvidence = z.infer<typeof priorEvidenceSchema>;
-type ReviewScope = PriorEvidence["scope"];
+export type StrengthReviewContinuation = z.infer<typeof priorEvidenceSchema>;
+type ReviewScope = StrengthReviewContinuation["scope"];
+export const strengthReviewContinuationKey = Symbol("strengthReviewContinuation");
+
+function requestedOrdinal(clauses: string[]): number | undefined {
+  const choices = new Set(clauses.flatMap((clause) => [...clause.matchAll(ORDINAL)].map((match) => match[1] ?? "")));
+  if (choices.size !== 1) return undefined;
+  const ordinal = [...choices][0] ?? "";
+  return /^\d+$/.test(ordinal) ? Number(ordinal) - 1 : "一二三四五六七八九十".indexOf(ordinal);
+}
+
+function isStrengthReview(message: unknown) {
+  return isToolMessage(message) && message.name === STRENGTH_REVIEW_TOOL_NAME;
+}
 
 function choose<Record extends StrengthRecordSummary>(
   records: Record[],
   input: z.infer<typeof reviewSchema>,
   userText: string,
-  priorEvidence: PriorEvidence | undefined,
+  priorEvidence: StrengthReviewContinuation | undefined,
 ) {
   const recordId = input.recordId;
   if (recordId) {
@@ -95,12 +108,8 @@ function choose<Record extends StrengthRecordSummary>(
     if (records.length === 1) return selected;
     if (!priorEvidence) return undefined;
 
-    const choices = new Set(affirmative.flatMap((clause) => [...clause.matchAll(ORDINAL)].map((match) => match[1] ?? "")));
-    if (choices.size === 1 && priorEvidence.status === "ambiguous") {
-      const ordinal = [...choices][0] ?? "";
-      const index = /^\d+$/.test(ordinal) ? Number(ordinal) - 1 : "一二三四五六七八九十".indexOf(ordinal);
-      if (priorEvidence.candidates?.[index]?.id === recordId) return selected;
-    }
+    const index = requestedOrdinal(affirmative);
+    if (index !== undefined && priorEvidence.status === "ambiguous" && priorEvidence.candidates?.[index]?.id === recordId) return selected;
     if (sourceClauses.some((clause) => clause.search(ORDINAL) >= 0)) return undefined;
     return priorEvidence.status === "found" && priorEvidence.record?.id === recordId ? selected : undefined;
   }
@@ -116,7 +125,7 @@ function unresolved(records: StrengthRecordSummary[], scope: ReviewScope, record
   return { status: "ambiguous", source: "manual", scope, candidates: records.slice(-limit).map(candidate), truncated: records.length > limit };
 }
 
-function readEvidence(content: unknown): PriorEvidence | undefined {
+function readEvidence(content: unknown): StrengthReviewContinuation | undefined {
   if (typeof content !== "string") return undefined;
   try {
     const result = priorEvidenceSchema.safeParse(JSON.parse(content));
@@ -126,6 +135,33 @@ function readEvidence(content: unknown): PriorEvidence | undefined {
   }
 }
 
+export function priorStrengthReview(messages: BaseMessage[]): StrengthReviewContinuation | undefined {
+  const currentUser = messages.findLastIndex(isHumanMessage);
+  if (currentUser < 0) return undefined;
+  const previous = messages.slice(0, currentUser);
+  const previousUser = previous.findLastIndex(isHumanMessage);
+  const reply = previous.at(-1);
+  if (previousUser < 0 || !reply || !isAIMessage(reply) || reply.tool_calls?.length || !reply.text.trim()) return undefined;
+  const tool = previous.slice(previousUser + 1).findLast(isStrengthReview);
+  if (!tool || !isToolMessage(tool) || tool.status === "error") return undefined;
+  const evidence = readEvidence(tool.content);
+  if (!evidence || evidence.scope.startDay > evidence.scope.endDay) return undefined;
+  if (evidence.status === "ambiguous" && evidence.candidates) {
+    const { scope, candidates } = evidence;
+    if (new Set(candidates.map(({ id }) => id)).size !== candidates.length) return undefined;
+    return { status: "ambiguous", source: "manual", scope, candidates };
+  }
+  if (evidence.status === "found" && evidence.record) {
+    return { status: "found", source: "manual", scope: evidence.scope, record: evidence.record };
+  }
+  return undefined;
+}
+
+export function readStrengthReviewContinuation(state: object): StrengthReviewContinuation | undefined {
+  if (!(strengthReviewContinuationKey in state)) return undefined;
+  return priorEvidenceSchema.safeParse(state[strengthReviewContinuationKey]).data;
+}
+
 export function isFoundManualStrengthEvidence(content: unknown): boolean {
   const evidence = readEvidence(content);
   return evidence?.status === "found" && evidence.source === "manual" && evidence.record !== undefined;
@@ -133,7 +169,7 @@ export function isFoundManualStrengthEvidence(content: unknown): boolean {
 
 function readConversation(state: unknown): {
   userText: string;
-  priorEvidence?: PriorEvidence;
+  priorEvidence?: StrengthReviewContinuation;
   activeStrengthReview?: boolean;
   previousStrengthReview?: boolean;
 } {
@@ -143,7 +179,6 @@ function readConversation(state: unknown): {
   if (userIndex < 0) return { userText: "" };
   const previousTurn = messages.slice(0, userIndex);
   const previousUserIndex = previousTurn.findLastIndex(isHumanMessage);
-  const isStrengthReview = (message: unknown) => isToolMessage(message) && message.name === STRENGTH_REVIEW_TOOL_NAME;
   const previousReview = previousTurn.slice(previousUserIndex + 1).findLast(isStrengthReview);
   const currentTurn = messages.slice(userIndex + 1);
   const currentToolCalls = currentTurn.findLast(isAIMessage)?.tool_calls;
@@ -173,6 +208,8 @@ export function strengthReviewActivityScope(state: unknown): "all" | "non-streng
   return RUNNING_WORD.test(conversation.userText) ? "non-strength" : "none";
 }
 
+const STRENGTH_DETAILS = /心率|负重|重量|组数|几组|几次|几秒|几分钟|多久|休息|用时|时长|第[一二三四五六七八九十\d]+组|heart rate|duration|how long|rest time/i;
+
 function isStrengthReviewTurn({ userText, activeStrengthReview, previousStrengthReview }: ReturnType<typeof readConversation>): boolean {
   if (activeStrengthReview || /手录|自由力量|力量.*复盘|复盘.*力量|manual strength|review.*strength/i.test(userText)) return true;
   const changesTopic = /换个话题|另一个问题|\bnew topic\b/i.test(userText);
@@ -184,7 +221,7 @@ function isStrengthReviewTurn({ userText, activeStrengthReview, previousStrength
     previousStrengthReview === true &&
     !changesTopic &&
     !RUNNING_WORD.test(userText) &&
-    /心率|负重|重量|组数|几组|几次|几秒|几分钟|多久|休息|用时|时长|第[一二三四五六七八九十\d]+组|heart rate|duration|how long|rest time/i.test(userText)
+    STRENGTH_DETAILS.test(userText)
   );
 }
 
@@ -208,14 +245,10 @@ function mentionedDays(userText: string, asof: string): Set<string> {
   return days;
 }
 
+const DATE_RANGE = /(?:从|自).{1,24}(?:到|至)|到.{1,12}为止|截至|截止|(?:过去|最近|近)[零一二三四五六七八九十两\d]+天|(?:本|这|上)周(?![一二三四五六日天])|\bbetween\b|\bthrough\b|\bthis week\b|\blast week\b/i;
+
 function clearDay(userText: string, asof: string): string | undefined {
-  if (
-    /(?:从|自).{1,24}(?:到|至)|到.{1,12}为止|截至|截止|(?:过去|最近|近)[零一二三四五六七八九十两\d]+天|(?:本|这|上)周(?![一二三四五六日天])|\bbetween\b|\bthrough\b|\bthis week\b|\blast week\b/i.test(
-      userText,
-    )
-  ) {
-    return undefined;
-  }
+  if (DATE_RANGE.test(userText)) return undefined;
   const days = mentionedDays(userText, asof);
   return days.size === 1 ? [...days][0] : undefined;
 }
@@ -267,7 +300,24 @@ function reviewClauses(text: string): string[] {
   );
 }
 
-export function createStrengthReviewTool(store: DataProvider) {
+function ordinalSelection(userText: string, continuation?: StrengthReviewContinuation): { recordId: string | undefined } | undefined {
+  if (continuation?.status !== "ambiguous" || /换个话题|另一个问题|\bnew topic\b/i.test(userText) || RUNNING_WORD.test(userText)) return undefined;
+  const clauses = reviewClauses(userText).filter((clause) => !WATCH_WORD.test(clause));
+  if (!clauses.some((clause) => clause.search(ORDINAL) >= 0)) return undefined;
+  const index = requestedOrdinal(clauses.filter((clause) => !NEGATED_SELECTION.test(clause)));
+  return { recordId: index === undefined ? undefined : continuation.candidates?.[index]?.id };
+}
+
+export function isStrengthReviewContinuationRequest(state: unknown, continuation: StrengthReviewContinuation): boolean {
+  const conversation = readConversation(state);
+  const { userText } = conversation;
+  if (DATE_RANGE.test(userText) || mentionedDays(userText, continuation.scope.endDay).size || LATEST_REQUEST.test(userText)) return false;
+  return ordinalSelection(userText, continuation) !== undefined ||
+    (continuation.status === "found" && STRENGTH_DETAILS.test(userText) &&
+      !CHANGE_RECORD.test(userText) && isStrengthReviewTurn({ ...conversation, previousStrengthReview: true }));
+}
+
+export function createStrengthReviewTool(store: DataProvider, continuation?: StrengthReviewContinuation) {
   return defineCoachTool({
     name: STRENGTH_REVIEW_TOOL_NAME,
     description: "按上海日期范围读取本人已保存的手录力量训练、跑步计划、备赛目标、对应训练阶段与伤病背景。返回 ambiguous 时请用户选一条，不能猜。",
@@ -278,7 +328,9 @@ export function createStrengthReviewTool(store: DataProvider) {
 
       const asof = runtime.context.asof;
       if (!asof) throw new Error("get_strength_training_review: missing asof in runtime context");
-      const { userText, priorEvidence } = readConversation(runtime.state);
+      const conversation = readConversation(runtime.state);
+      const { userText } = conversation;
+      const priorEvidence = continuation ?? conversation.priorEvidence;
       if (runtime.context.strengthReviewRecordId) {
         const record = await store.getManualStrengthDetail(userId, runtime.context.strengthReviewRecordId);
         if (!record) return { status: "missing", source: "manual" };
@@ -287,7 +339,17 @@ export function createStrengthReviewTool(store: DataProvider) {
       }
       const namedDay = clearDay(userText, asof);
       if (input.latest && !LATEST_REQUEST.test(userText)) return { status: "scope_mismatch", ...(namedDay ? { expectedDay: namedDay } : {}) };
-      const inheritedScope = !namedDay && input.recordId && priorEvidence?.record?.id === input.recordId ? priorEvidence.scope : undefined;
+      const previousScope = continuation?.scope;
+      const usesPreviousScope = previousScope && !input.latest &&
+        (!namedDay || (previousScope.startDay === namedDay && previousScope.endDay === namedDay)) &&
+        (!input.startDay || input.startDay === previousScope.startDay) &&
+        (!input.endDay || input.endDay === previousScope.endDay);
+      const ordinal = usesPreviousScope ? ordinalSelection(userText, continuation) : undefined;
+      const rereadId = usesPreviousScope && continuation?.status === "found" &&
+        isStrengthReviewContinuationRequest(runtime.state, continuation) ? continuation.record?.id : undefined;
+      const recordId = ordinal ? ordinal.recordId : (input.recordId ?? rereadId);
+      const inheritedScope = (ordinal || rereadId) && usesPreviousScope ? previousScope :
+        (!namedDay && recordId && priorEvidence?.record?.id === recordId ? priorEvidence.scope : undefined);
       const endDay = input.endDay ?? namedDay ?? (input.latest ? asof : (inheritedScope?.endDay ?? input.startDay ?? asof));
       const startDay = input.startDay ?? namedDay ?? (input.latest ? "1000-01-01" : (inheritedScope?.startDay ?? endDay));
       if (namedDay && (startDay !== namedDay || endDay !== namedDay)) return { status: "scope_mismatch", expectedDay: namedDay };
@@ -295,10 +357,16 @@ export function createStrengthReviewTool(store: DataProvider) {
       const scope = { startDay, endDay };
       const inScopePrior = priorEvidence?.scope.startDay === startDay && priorEvidence.scope.endDay === endDay ? priorEvidence : undefined;
       const manual = await store.getManualStrengthSummaries(userId, startDay, endDay);
-      const selected = choose(manual, input, userText, inScopePrior);
-      if (!selected) return unresolved(manual, scope, input.recordId);
+      const selected = ordinal
+        ? (recordId ? choose(manual, { ...input, recordId }, userText, inScopePrior) : undefined)
+        : choose(manual, recordId ? { ...input, recordId } : input, userText, inScopePrior);
+      if (!selected) return unresolved(manual, scope, recordId);
       const detail = await store.getManualStrengthDetail(userId, selected.id);
-      return detail ? manualEvidence(store, userId, detail, scope, asof) : { status: "missing", source: "manual" };
+      if (detail?.id !== selected.id) return { status: "missing", source: "manual" };
+      const detailDay = shanghaiDay(detail.startedAt);
+      return detailDay >= startDay && detailDay <= endDay
+        ? manualEvidence(store, userId, detail, scope, asof)
+        : { status: "missing", source: "manual" };
     },
   });
 }

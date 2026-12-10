@@ -82,6 +82,10 @@ function toolSource(name: string) {
   return workflowOnly.has(name) ? "internal" : "database";
 }
 
+function toolKey(id: string, version: string): string {
+  return `${id}@${version}`;
+}
+
 const slug: Record<CoachEntry, string> = {
   qa: "qa",
   training: "training",
@@ -102,13 +106,6 @@ const skillDescriptions: Record<CoachEntry, string> = {
 export function createCoachCatalog(store: DataProvider, registered: RegisteredCoachTool[] = []) {
   const builtInQaTools: StructuredTool[] = getQaTools(store, emptyWriter);
   const qaTools = [...builtInQaTools, ...registered.map(({ tool }) => tool)];
-  const outputs = { ...outputSchemas, ...Object.fromEntries(registered.map(({ tool, outputSchema }) => [tool.name, outputSchema])) };
-  const sources = new Map(registered.map(({ tool, source }) => [tool.name, source]));
-  const versions = new Map(registered.map(({ tool, version }) => [tool.name, version]));
-  const owners = new Map(registered.map(({ tool, owner }) => [tool.name, owner]));
-  if (sources.size !== registered.length || registered.some(({ tool }) => Object.hasOwn(outputSchemas, tool.name))) {
-    throw new Error("Coach 工具编号重复");
-  }
   const raceTools = [...createRaceStrategyContextTools(store, trialRaceTargets), raceStrategyViewTool];
   const entryTools: Record<CoachEntry, StructuredTool[]> = {
     qa: qaTools,
@@ -118,26 +115,36 @@ export function createCoachCatalog(store: DataProvider, registered: RegisteredCo
     training: [],
     workout_manage: [],
   };
-  const toolsById = new Map<string, StructuredTool>([...qaTools, ...raceTools].map((tool) => [tool.name, tool]));
-  const tools = Array.from(toolsById, ([id, tool]) => ({
-    id,
-    title: toolTitles[id] ?? id,
+  const builtinTools = new Map<string, StructuredTool>([...builtInQaTools, ...raceTools].map((tool) => [tool.name, tool]));
+  const contracts = new Map(
+    [...builtinTools].map(([id, tool]) => [toolKey(id, "v1"), {
+      tool, outputSchema: outputSchemas[id], version: "v1", source: toolSource(id), owner: "STRIDE Coach",
+    }]),
+  );
+  for (const contract of registered) {
+    const key = toolKey(contract.tool.name, contract.version);
+    if (builtinTools.has(contract.tool.name) || contracts.has(key)) throw new Error("Coach 工具编号或版本重复");
+    contracts.set(key, { ...contract, owner: contract.owner ?? "STRIDE Coach" });
+  }
+  const tools = Array.from(contracts.values(), ({ tool, outputSchema, version, source, owner }) => ({
+    id: tool.name,
+    title: toolTitles[tool.name] ?? tool.name,
     description: tool.description,
-    source: sources.get(id) ?? toolSource(id),
-    owner: owners.get(id) ?? "STRIDE Coach",
-    effect: writeTools.has(id) ? "write" : "read",
-    version: versions.get(id) ?? "v1",
+    source,
+    owner,
+    effect: writeTools.has(tool.name) ? "write" : "read",
+    version,
     input_schema: inputJsonSchema(tool),
-    output_schema: outputs[id] ? z.toJSONSchema(outputs[id], { io: "output" }) : null,
+    output_schema: outputSchema ? z.toJSONSchema(outputSchema, { io: "output" }) : null,
     context_schema: z.toJSONSchema(contextSchema, { io: "input" }),
-    status: writeTools.has(id) || workflowOnly.has(id) ? "workflow_only" : outputs[id] ? "ready" : "missing_output",
+    status: writeTools.has(tool.name) || workflowOnly.has(tool.name) ? "workflow_only" : outputSchema ? "ready" : "missing_output",
   }));
 
   function skill(pkg: CoachSkillPackage) {
     const parsed = parseManagedSkill(pkg);
     const allow = new Set(entryTools[parsed.config.entry].map((tool) => tool.name));
     validateManagedSkill(parsed, allow, governedTools[parsed.config.entry] ?? []);
-    if (parsed.config.tools.some((id) => (parsed.config.tool_versions[id] ?? "v1") !== (versions.get(id) ?? "v1"))) {
+    if (parsed.config.tools.some((id) => !contracts.has(toolKey(id, parsed.config.tool_versions[id] ?? "v1")))) {
       throw new Error("工具版本不存在或未固定");
     }
     if (parsed.config.required_evidence.some((name) => writeTools.has(name) || workflowOnly.has(name))) {
@@ -244,9 +251,10 @@ export function createCoachCatalog(store: DataProvider, registered: RegisteredCo
   }
 
   async function trial(id: string, version: string, input: Record<string, unknown>, context: z.infer<typeof contextSchema>, signal?: AbortSignal) {
-    const tool = toolsById.get(id);
-    if (!tool || version !== (versions.get(id) ?? "v1")) throw new ToolTrialError("not_found");
-    if (writeTools.has(id) || workflowOnly.has(id) || !outputs[id]) throw new ToolTrialError("not_trialable");
+    const contract = contracts.get(toolKey(id, version));
+    if (!contract) throw new ToolTrialError("not_found");
+    const { tool, outputSchema } = contract;
+    if (writeTools.has(id) || workflowOnly.has(id) || !outputSchema) throw new ToolTrialError("not_trialable");
     const checkedContext = contextSchema.safeParse(context);
     const parsed = (tool.schema as z.ZodType).safeParse(input);
     if (!checkedContext.success || !parsed.success) throw new ToolTrialError("invalid_input");
@@ -256,7 +264,7 @@ export function createCoachCatalog(store: DataProvider, registered: RegisteredCo
     } catch {
       throw new ToolTrialError("invocation_failed");
     }
-    return parseOutput(outputs[id], output);
+    return parseOutput(outputSchema, output);
   }
 
   return { tools, seeds, resolve, skill, trial, registered };

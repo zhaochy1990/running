@@ -6,6 +6,7 @@ import { type CoachAgentConfig, getAgentConfig } from "../config/config.js";
 import type { DataProvider } from "../data/dataProvider.js";
 import type { ActivityFeelWriter } from "../tools/feel.js";
 import type { RaceTargetBindingGateway } from "../tools/raceStrategyContext.js";
+import { readStrengthReviewContinuation, STRENGTH_REVIEW_TOOL_NAME } from "../tools/strengthReview.js";
 import { getCustomWorkoutAgent } from "./custom_workout/agent.js";
 import { type CalibrationResolver, type ListCustomSessionsResolver, makeCustomWorkoutNode } from "./custom_workout/node.js";
 import { MANAGED_REPLY_EVENT, type ManagedSkill, managedPrompt } from "./managedSkills.js";
@@ -97,6 +98,7 @@ export function getAgentNode(
           feelWriter,
           registeredTools,
           capture,
+          skill.config.tools.includes(STRENGTH_REVIEW_TOOL_NAME) ? readStrengthReviewContinuation(state) : undefined,
         );
         const result = await agent.invoke({ messages: history }, invocation as never);
         const delta = result.messages.slice(history.length);

@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { AIMessage, type BaseMessage, HumanMessage, ToolMessage } from "@langchain/core/messages";
 import type { StructuredTool } from "@langchain/core/tools";
 import { ToolNode } from "@langchain/langgraph/prebuilt";
+import { createCoachAgent } from "../agents/coachAgent.js";
+import { createCoachCatalog } from "../agents/coachCatalog.js";
 import { getQaTools } from "../agents/qa/agent.js";
+import type { CoachAgentConfig } from "../config/config.js";
 import type { Activity, DataProvider, ManualStrengthRecord } from "../data/dataProvider.js";
 
 test("ordinary Coach uses hand-entered sets without reading overlapping watch data", async () => {
@@ -103,8 +107,10 @@ const run = { labelId: "morning-run", sport: "running", shanghaiDay: day, avgHr:
 
 function fixture(manualRecords: ManualStrengthRecord[], watches = [watchA, watchB]) {
   const detailReads: string[] = [];
+  const summaryReads: [string, string, string][] = [];
   const store = {
-    async getManualStrengthSummaries(owner: string) {
+    async getManualStrengthSummaries(owner: string, startDay: string, endDay: string) {
+      summaryReads.push([owner, startDay, endDay]);
       return owner === "athlete-a" ? manualRecords : [];
     },
     async getManualStrengthDetail(owner: string, id: string) {
@@ -171,7 +177,7 @@ function fixture(manualRecords: ManualStrengthRecord[], watches = [watchA, watch
     | "getRaceTarget"
     | "getPlanSessions"
   >;
-  return { store: store as unknown as DataProvider, detailReads };
+  return { store: store as unknown as DataProvider, detailReads, summaryReads };
 }
 
 async function execute(
@@ -288,6 +294,65 @@ test("a combined run and strength question can read the run, excluding watch str
   assert.equal(running.activity.durationS, 1800);
   assert.deepEqual(detailReads, [run.labelId, run.labelId]);
 });
+test("managed Coach resolves a numbered strength choice from the previously displayed candidates without exposing the previous tool output", async (t) => {
+  const key = "COACH_MANAGED_STRENGTH_SELECTION_KEY";
+  const previousKey = process.env[key];
+  process.env[key] = "self-contained";
+  t.after(() => {
+    if (previousKey === undefined) delete process.env[key];
+    else process.env[key] = previousKey;
+  });
+  const first = { ...manualRecord, id: "PRIVATE_UNSELECTED_CANDIDATE" };
+  const { store, detailReads, summaryReads } = fixture([first, secondManual]);
+  const catalog = createCoachCatalog(store);
+  const qa = catalog.seeds().find(({ id }) => id === "qa");
+  assert.ok(qa);
+  const config = {
+    agents: ["orchestrator", "qa"].map((name) => ({ name, model: "test" })),
+    models: [{ name: "test", model: "test", endpoint: "http://127.0.0.1:2", api_key_env: key, api_kind: "chat-completions", max_tokens: 500, timeout_s: 5 }],
+  } as CoachAgentConfig;
+  let turn = 1;
+  const secondTurnWire: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_: unknown, options?: RequestInit) => {
+    const wire = String(options?.body);
+    if (turn === 2) secondTurnWire.push(wire);
+    const request = JSON.parse(wire) as { messages: { role: string; content?: string }[]; tool_choice?: string };
+    const toolResult = request.messages.findLast(({ role }) => role === "tool");
+    const calling = turn === 1 && !toolResult && !wire.includes("json_object");
+    const content = wire.includes("json_object")
+      ? '{"intent":"training_question"}'
+      : request.tool_choice === "none"
+        ? (turn === 1 ? "1. 早间力量；2. 晚间力量。你想复盘哪条？" : "已查到晚间力量。")
+        : "就绪";
+    const message = calling
+      ? {
+          role: "assistant", content: "",
+          tool_calls: [{ id: randomUUID(), type: "function", function: { name: "get_strength_training_review", arguments: JSON.stringify({ startDay: day }) } }],
+        }
+      : { role: "assistant", content };
+    return Response.json({
+      id: randomUUID(), object: "chat.completion", created: 1, model: "test",
+      choices: [{ index: 0, finish_reason: calling ? "tool_calls" : "stop", message }],
+    });
+  });
+  const agent = await createCoachAgent(store, config, { managedSkills: { qa: [catalog.skill(qa)] } });
+  const invoke = (message: string, asof: string) => agent.invoke(
+    { userId: "athlete-a", messages: [new HumanMessage(JSON.stringify({ message }))] },
+    { configurable: { thread_id: "managed-strength-ordinal" }, context: { userId: "athlete-a", asof } },
+  );
+  const initial = await invoke("复盘 11 月 26 日的力量训练", day);
+  assert.match(initial.messages.at(-1)?.text ?? "", /2\. 晚间力量/);
+  assert.deepEqual(detailReads, []);
+  turn = 2;
+  const selected = await invoke("第二条", "2026-11-27");
+  assert.equal(selected.messages.at(-1)?.text, "已查到晚间力量。");
+  assert.deepEqual(summaryReads, [["athlete-a", day, day], ["athlete-a", day, day]]);
+  assert.deepEqual(detailReads, ["manual-b"]);
+  assert.ok(secondTurnWire.length > 1);
+  assert.doesNotMatch(secondTurnWire.join("\n"), /PRIVATE_UNSELECTED_CANDIDATE/);
+  assert.match(secondTurnWire.join("\n"), /manual-b/);
+});
+
 test("effective manual choice survives follow-up in the same scope and supports numbered clarification", async () => {
   const { store } = fixture([manualRecord, secondManual]);
   const first = await execute(store, "复盘今天的力量训练", { startDay: day });
@@ -358,7 +423,8 @@ test("the default date-based name does not select an ambiguous session", async (
 });
 
 test("a relative date used as a range endpoint does not narrow the review to one day", async () => {
-  const result = await execute(fixture([manualRecord]).store, "复盘截至昨天的本周力量训练", {
+  const yesterday = { ...manualRecord, startedAt: new Date("2026-11-25T01:00:00Z") };
+  const result = await execute(fixture([yesterday]).store, "复盘截至昨天的本周力量训练", {
     startDay: "2026-11-23",
     endDay: "2026-11-25",
   });

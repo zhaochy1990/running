@@ -156,6 +156,5 @@ export function createRegisteredMcpTools(): RegisteredCoachTool[] {
   const value = process.env.COACH_MCP_TOOLS;
   if (!value) return [];
   const registered = z.array(registration).max(12).parse(JSON.parse(value));
-  if (new Set(registered.map((entry) => entry.id)).size !== registered.length) throw new Error("Registered MCP tool IDs must be unique");
   return registered.map(createTool);
 }
