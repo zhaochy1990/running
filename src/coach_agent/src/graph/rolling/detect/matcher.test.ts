@@ -49,6 +49,7 @@ function act(day: string, opts: { km: number; pace?: number; cls?: string | null
     distanceKm: opts.km,
     durationS: Math.round(opts.km * (opts.pace ?? 300)),
     avgPaceSKm: opts.pace ?? null,
+    laps: opts.pace == null ? [] : [{ lapIndex: 1, lapType: "work", distanceM: (1200 * 1000) / opts.pace, durationS: 1200, avgPace: opts.pace }],
     sessionClass: opts.cls ?? null,
   };
 }
@@ -195,4 +196,27 @@ test("qualityBandMidpointSPerKm：多段质量刺激按时长加权；无 pace �
   };
   assert.equal(qualityBandMidpointSPerKm(openSpec), null);
   assert.equal(qualityBandMidpointSPerKm(null), null);
+});
+
+test("重复阈值课按工作段判断，并要求手表分段与处方对应", () => {
+  const workout = spec(TUE, "两组阈值", "T", { distanceM: 2000, pace: [236, 242] });
+  const work = workout.blocks[0]!.steps[0]!;
+  const recovery = { ...work, step_kind: "recovery" as const, duration: { kind: "time_s" as const, value: 120 } };
+  workout.blocks = [{ repeat: 2, steps: [work, recovery] }];
+  const planned = plannedRun(TUE, workout.name, { km: 4.8, spec: workout });
+  const run = act(TUE, { km: 4.8, pace: 267, cls: "quality" });
+  const laps = [0, 1].flatMap((i) => [
+    { lapIndex: 2 * i + 1, lapType: "work", durationS: 478, distanceM: 2000, avgPace: 239 },
+    { lapIndex: 2 * i + 2, lapType: "recovery", durationS: 120, distanceM: 400, avgPace: 300 },
+  ]);
+  const delta = (segments: NonNullable<ActivityRef["laps"]>) => matchWeekSessions([planned], [{ ...run, laps: segments }]).matches[0]?.paceDeltaPct;
+  assert.equal(delta(laps), 0);
+  const watch = laps.map((l) => ({ ...l, lapType: "type2" }));
+  assert.equal(delta(watch), 0);
+  assert.equal(delta([...watch, ...watch.map((l) => ({ ...l, lapType: "autoKm" }))]), 0);
+  assert.equal(delta(laps.map((l) => (l.lapType === "work" ? { ...l, avgPace: null, durationS: 520 } : l))), 8.8);
+  assert.equal(delta([watch[0]!, watch[1]!, watch[2]!]), null);
+  assert.equal(delta(watch.map((l) => ({ ...l, distanceM: 1000 }))), null);
+  assert.equal(delta(watch.map((l) => ({ ...l, lapType: "autoKm" }))), null);
+  assert.equal(delta([]), null);
 });

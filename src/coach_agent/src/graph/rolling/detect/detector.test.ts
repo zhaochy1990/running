@@ -171,6 +171,7 @@ function act(day: string, opts: { km: number; pace?: number; cls?: string | null
     distanceKm: opts.km,
     durationS: Math.round(opts.km * (opts.pace ?? 300)),
     avgPaceSKm: opts.pace ?? null,
+    laps: opts.pace == null ? [] : [{ lapIndex: 1, lapType: "work", distanceM: (1200 * 1000) / opts.pace, durationS: 1200, avgPace: opts.pace }],
     sessionClass: opts.cls ?? null,
   };
 }
@@ -210,6 +211,14 @@ test("质量课齐但配速慢 8% → poor_pace / pace_unmet", () => {
   assert.equal(deviation.preselect, "pace_unmet");
   assert.equal(deviation.severe, false);
   assert.match(deviation.evidence, /配速偏慢 8%/);
+});
+
+test("分段缺失时保留质量课出勤并注明配速证据不足", () => {
+  const activities = perfectActivities().map((activity) => ({ ...activity, laps: [] }));
+  const deviation = assessWeek({ weekDoc: weekDoc(standardRuns()), activities });
+  assert.equal(deviation.qualityDone, 2);
+  assert.equal(deviation.preselect, null);
+  assert.match(deviation.evidence, /2 节质量课缺少可对齐的工作段配速/);
 });
 
 test("质量课缺 1（无其它活动）+ 长跑在 → volume_short / no_time", () => {

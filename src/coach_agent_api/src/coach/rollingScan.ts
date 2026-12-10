@@ -32,6 +32,7 @@ import {
   isMaintenanceWeeklyDoc,
   type RollingWindow,
   storedWeeklyDocOf,
+  toScanActivityRefs,
 } from "@stride/coach-agent";
 import { type InjuryStateRow, rollingMasterIdOf, snapshotLastGeneratedWeek, type WeeklyPlanWeekRow, weeklyMaxWeek } from "@stride/coach-agent-worker";
 import { getLogger } from "@stride/common";
@@ -50,7 +51,7 @@ export interface ScanPlanRef {
 export interface RollingScanStore {
   listActiveMasterPlans(onInvalidContent?: (plan: { userId: string; planId: string }) => void): Promise<ScanPlanRef[]>;
   getWeeklyPlan(userId: string, weekStart: string): Promise<unknown | null>;
-  getActivitySummariesByDateRange(userId: string, startDay: string, endDay: string): Promise<Activity[]>;
+  getActivitiesByDateRange(userId: string, startDay: string, endDay: string): Promise<Activity[]>;
 }
 
 /** 单用户判定的只读取数（IO 由编排层完成，判定本身纯函数）。 */
@@ -255,19 +256,7 @@ export function judgeUserScan(args: { plan: ScanPlanRef; context: ScanUserContex
   };
 }
 
-/** 跑步过滤（test_deviation 同口径：sport 前缀 run 或 sportName 含 run）。 */
-export function toScanActivityRefs(activities: Activity[]): ActivityRef[] {
-  return activities
-    .filter((row) => row.sport?.toLowerCase().startsWith("run") === true || row.sportName?.toLowerCase().includes("run") === true)
-    .map((row) => ({
-      day: row.shanghaiDay,
-      name: row.name ?? "(未命名)",
-      distanceKm: Math.round(((row.distanceM ?? 0) / 1000) * 100) / 100,
-      durationS: row.durationS ?? 0,
-      avgPaceSKm: row.avgPaceSKm ?? null,
-      sessionClass: row.strideSessionClass ?? null,
-    }));
-}
+export { toScanActivityRefs } from "@stride/coach-agent";
 
 export interface RollingScanSummaryUser {
   user_id: string;
@@ -337,7 +326,7 @@ export function createRollingScanRunner(deps: {
           const rawDoc = await deps.store.getWeeklyPlan(plan.userId, eventWeek);
           // Go 落库剥掉 schema/week_name——storedWeeklyDocOf 按行身份回填后严格 parse。
           const eventWeekDoc = rawDoc === null ? null : storedWeeklyDocOf(rawDoc, eventWeek);
-          const activities = await deps.store.getActivitySummariesByDateRange(plan.userId, eventWeek, addDays(eventWeek, 6));
+          const activities = await deps.store.getActivitiesByDateRange(plan.userId, eventWeek, addDays(eventWeek, 6));
           // #858 PR-D 伤病前置取数：active 伤病态 + 当前周维持行标记（判定函数纯读）。
           const injury = await deps.weeklyPlans.getInjuryState(plan.userId);
           const currentWeekMaintenance =

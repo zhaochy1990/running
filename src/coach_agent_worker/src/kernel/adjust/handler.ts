@@ -1,18 +1,19 @@
 import {
   type ActiveMasterPlanMetadata,
-  type ActivityRef,
   type AdjustOutcome,
   type AskReason,
   assessWeek,
+  type DataProvider,
   fromStoredContent,
   type MasterPlanContextProvider,
   type MasterPlanLlmModels,
   type RollingDeps,
   runAdjustProjection,
   storedWeeklyDocOf,
+  toScanActivityRefs,
   type WeekDeviation,
 } from "@stride/coach-agent";
-import { AdjustJobRequest, type RollingMasterInput, shanghaiDay, type WeeklyPlan } from "@stride/contract";
+import { AdjustJobRequest, addDays, type RollingMasterInput, shanghaiDay, type WeeklyPlan } from "@stride/contract";
 import { AdjustmentEventClosedError, type RollingWeeklyChannel } from "../../goClient/weeklyPlanClient.js";
 import { ERROR_CODES, type Handler, newPermanentError } from "../../job/errors.js";
 import type { PlanJob } from "../../job/model.js";
@@ -43,6 +44,7 @@ async function weeklyDocOf(source: AdjustWeeklyDocSource, userId: string, weekSt
 export type AdjustProjection = (deps: RollingDeps, input: Parameters<typeof runAdjustProjection>[1]) => Promise<AdjustOutcome>;
 
 export interface AdjustHandlerDeps {
+  activities: Pick<DataProvider, "getActivitiesByDateRange">;
   contextProvider: MasterPlanContextProvider;
   models: Pick<MasterPlanLlmModels, "phasingModel" | "contentModel">;
   masterPlans: AdjustMasterPlanSource;
@@ -135,7 +137,8 @@ export function createAdjustJobHandler(deps: AdjustHandlerDeps): Handler {
     if (eventDoc === null) {
       throw newPermanentError("kernel_adjust_event_week_missing", new Error(`事件周 ${request.event_week_start} 无已落库周课`));
     }
-    const activityRefs = await loadWeekActivityRefs(deps, job.userId, request.event_week_start);
+    const activities = await deps.activities.getActivitiesByDateRange(job.userId, request.event_week_start, addDays(request.event_week_start, 6));
+    const activityRefs = toScanActivityRefs(activities);
     const deviation: WeekDeviation = assessWeek({ weekDoc: eventDoc, activities: activityRefs });
     if (deviation.class === "within_tolerance") {
       throw newPermanentError("kernel_adjust_no_deviation", new Error(`最新数据显示事件周已恢复正常（${deviation.evidence}），无需调整`));
@@ -257,26 +260,6 @@ export function createAdjustJobHandler(deps: AdjustHandlerDeps): Handler {
       }),
     };
   };
-}
-
-/** 事件周活动 → ActivityRef（detect 层输入；跑步行过滤同 test_deviation 口径）。 */
-async function loadWeekActivityRefs(deps: AdjustHandlerDeps, userId: string, weekStart: string): Promise<ActivityRef[]> {
-  const [year, month, day] = weekStart.split("-").map(Number);
-  const sunday = new Date(Date.UTC(year!, month! - 1, day! + 6)).toISOString().slice(0, 10);
-  const activities = await deps.contextProvider.loadActivities(userId, weekStart, sunday);
-  return activities
-    .filter((activity) => activity.distanceM != null && activity.distanceM > 2000)
-    .map((activity) => {
-      const km = (activity.distanceM ?? 0) / 1000;
-      return {
-        day: activity.shanghaiDay,
-        name: activity.name ?? "(未命名)",
-        distanceKm: Math.round(km * 100) / 100,
-        durationS: activity.durationS ?? 0,
-        avgPaceSKm: activity.durationS != null && km > 0 ? Math.round((activity.durationS / km) * 10) / 10 : null,
-        sessionClass: activity.strideSessionClass ?? null,
-      };
-    });
 }
 
 function weekNumberOf(planStartMonday: string, weekStart: string): number | null {

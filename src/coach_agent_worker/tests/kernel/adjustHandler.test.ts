@@ -6,6 +6,7 @@ import type { AdjustJobRequest, WeeklyPlan } from "@stride/contract";
 import { AdjustmentEventClosedError } from "../../src/goClient/weeklyPlanClient.js";
 import { asPermanent } from "../../src/job/errors.js";
 import { type AdjustHandlerDeps, createAdjustJobHandler } from "../../src/kernel/adjust/handler.js";
+import { createSnapshotRecords } from "../eval/fixtures.js";
 import { FakePlanJobStore } from "../job/fakes.js";
 
 /**
@@ -47,6 +48,7 @@ function fakeDeps(overrides: { outcome?: AdjustOutcome; pending?: object | null;
     ["2026-08-10", createTestWeeklyPlanDoc(1)],
   ]);
   return {
+    activities: { getActivitiesByDateRange: async () => [] },
     contextProvider: {
       // 事件周活动：空周（missed severe）——真实 assessWeek 分支
       loadActivities: async () => [],
@@ -173,9 +175,11 @@ test("事件周已恢复正常 = permanent（最新数据为准）", async () =>
   // 活动喂足：与计划周文档一一对应的完美执行 → within_tolerance
   const doc = createTestWeeklyPlanDoc(2);
   const run = doc.sessions.find((session) => session.kind === "run")!;
-  deps.contextProvider = {
-    loadActivities: async () => [
+  deps.activities = {
+    getActivitiesByDateRange: async () => [
       {
+        ...createSnapshotRecords().activities[0]!,
+        date: new Date(run.date),
         shanghaiDay: run.date,
         name: run.summary,
         sport: "run",
@@ -183,11 +187,9 @@ test("事件周已恢复正常 = permanent（最新数据为准）", async () =>
         distanceM: run.total_distance_m,
         strideSessionClass: "easy",
         durationS: run.total_duration_s,
+        laps: [],
       },
     ],
-    loadSnapshot: async () => {
-      throw new Error("unused");
-    },
   };
   await assert.rejects(
     createAdjustJobHandler(deps)(job(), async () => {}),

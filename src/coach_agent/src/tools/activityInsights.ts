@@ -57,6 +57,7 @@ interface LapPoint {
 
 /** Model-facing insight payload —— snake_case，逐字段可降级。 */
 export interface ActivityInsights {
+  activity: Activity;
   available: true;
   session: {
     label_id: string;
@@ -150,7 +151,7 @@ class ActivityInsightsToolImpl {
     if (!asof) {
       throw new Error("get_activity_insights: missing asof in runtime context");
     }
-    const activity = await this.store.getActivityDetail(userId, input.labelId, { includeKilometerSplits: false });
+    const activity = await this.store.getActivityDetail(userId, input.labelId);
     if (!activity) {
       return { available: false, reason: "activity_not_found", provenance: PROVENANCE };
     }
@@ -172,6 +173,7 @@ class ActivityInsightsToolImpl {
 
     return {
       available: true,
+      activity,
       session: {
         label_id: activity.labelId,
         day,

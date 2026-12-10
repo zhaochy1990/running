@@ -265,7 +265,7 @@ function fakeStore(
     async getWeeklyPlan(_userId: string, weekStart: string) {
       return weekStart === docWeek ? weeklyDoc : null;
     },
-    async getActivitySummariesByDateRange() {
+    async getActivitiesByDateRange() {
       return activities;
     },
   };

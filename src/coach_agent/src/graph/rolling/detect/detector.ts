@@ -127,6 +127,13 @@ export function assessWeek(args: { weekDoc: WeeklyPlan; activities: ActivityRef[
   // 一句话中文证据：质量课完成度、长跑、周量、（如有）配速偏慢与「跑了别的」里程。
   const parts: string[] = [];
   if (qualityPlanned > 0) parts.push(`计划 ${qualityPlanned} 节质量课完成 ${qualityDone}`);
+  const unverifiedPace = qualityMatches.filter(
+    (match) =>
+      match.activity &&
+      match.paceDeltaPct === null &&
+      match.planned.spec?.blocks.some((block) => block.steps.some((step) => step.step_kind === "work" && step.target.kind === "pace_s_km")),
+  ).length;
+  if (unverifiedPace > 0) parts.push(`${unverifiedPace} 节质量课缺少可对齐的工作段配速`);
   if (longRunDone !== null) parts.push(longRunDone ? "长跑完成" : "长跑未跑");
   if (plannedKm > 0) parts.push(`周量 ${r1(actualKm)}/${r1(plannedKm)}km（${Math.round(deliveryRatio * 100)}%）`);
   if (slowestPct >= PACE_SLOW_PCT) parts.push(`质量课配速偏慢 ${r1(slowestPct)}%`);

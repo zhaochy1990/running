@@ -52,6 +52,7 @@ export function createPlanJobHandlers(deps: PlanJobHandlerDeps): Map<PlanJobType
     [
       "generate_adjustment",
       createAdjustJobHandler({
+        activities: deps.dataProvider,
         contextProvider: deps.rolling.contextProvider,
         models: deps.rolling.models,
         masterPlans: deps.dataProvider,

@@ -131,7 +131,7 @@ async function dryRun(): Promise<void> {
     const rawDoc = await store.getWeeklyPlan(plan.userId, eventWeek);
     // Go 落库剥掉 schema/week_name——storedWeeklyDocOf 按行身份回填后严格 parse。
     const eventWeekDoc = rawDoc === null ? null : storedWeeklyDocOf(rawDoc, eventWeek);
-    const activities = await store.getActivitySummariesByDateRange(plan.userId, eventWeek, addDays(eventWeek, 6));
+    const activities = await store.getActivitiesByDateRange(plan.userId, eventWeek, addDays(eventWeek, 6));
     const context = { weeklyRows, eventWeekDoc, eventWeekActivities: toScanActivityRefs(activities) };
     const decision = judgeUserScan({ plan, context, asOf });
     assert.ok(
@@ -272,7 +272,7 @@ async function applyE2e(): Promise<void> {
   const weeklyRows = weeklyDocs.map((doc) => ({ week_start: doc.week_name.slice(0, 10), master_plan_id: masterPlanId, revision: 1 }));
   const eventWeek = addDays(mondayOnOrBefore(shanghaiDay(nowIso)), -7);
   const eventDoc = weeklyDocs.find((doc) => doc.week_name.slice(0, 10) === eventWeek) ?? null;
-  const summaries = await store.getActivitySummariesByDateRange(USER_ID, eventWeek, addDays(eventWeek, 6));
+  const summaries = await store.getActivitiesByDateRange(USER_ID, eventWeek, addDays(eventWeek, 6));
   const context = { weeklyRows, eventWeekDoc: eventDoc, eventWeekActivities: toScanActivityRefs(summaries) };
   const decision = judgeUserScan({ plan, context, asOf: nowIso });
   console.log(
@@ -302,6 +302,7 @@ async function applyE2e(): Promise<void> {
   // ── ④ generate_adjustment handler（create_pending 路径，fake channel 断言 upsert）──
   const upsertCalls: Array<{ userId: string; masterPlanId: string; eventWeekStart: string; reason: string; question: string; payload: string }> = [];
   const adjustDeps: AdjustHandlerDeps = {
+    activities: store,
     contextProvider: provider,
     models: llmModels,
     masterPlans: {
