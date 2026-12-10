@@ -1,5 +1,5 @@
 import { MySqlDataProvider } from "@stride/coach-agent-worker";
-import { assessWeek, assessWeeks, type ActivityRef } from "@stride/coach-agent";
+import { assessWeek, assessWeeks, toScanActivityRefs } from "@stride/coach-agent";
 import { addDays, mondayOnOrBefore, shanghaiDay, weekFolder, type WeeklyPlan, WeeklyPlanSchema, type RunWorkout } from "@stride/contract";
 import assert from "node:assert/strict";
 import { loadApiConfig } from "../src/config.js";
@@ -141,18 +141,8 @@ async function main() {
     // ── ① 最近 6 周真实活动（含进行中的当前周；当前周半程数据打印为准，夜检在周末跑）──
     const thisMonday = mondayOnOrBefore(shanghaiDay(new Date().toISOString()));
     const weekStarts = Array.from({ length: WEEKS }, (_, index) => addDays(thisMonday, (index - WEEKS + 1) * 7));
-    const summaries = await store.getActivitySummariesByDateRange(USER_ID, weekStarts[0]!, addDays(thisMonday, 6));
-    // 跑步行过滤（isRunLikeActivity 同口径；DB 行必带厂商 sport 信息，>2km 兜底分支不触发）。
-    const activities: ActivityRef[] = summaries
-      .filter((row) => row.sport?.toLowerCase().startsWith("run") === true || row.sportName?.toLowerCase().includes("run") === true)
-      .map((row) => ({
-        day: row.shanghaiDay,
-        name: row.name ?? "(未命名)",
-        distanceKm: Math.round(((row.distanceM ?? 0) / 1000) * 100) / 100,
-        durationS: row.durationS ?? 0,
-        avgPaceSKm: row.avgPaceSKm,
-        sessionClass: row.strideSessionClass,
-      }));
+    const summaries = await store.getActivitiesByDateRange(USER_ID, weekStarts[0]!, addDays(thisMonday, 6));
+    const activities = toScanActivityRefs(summaries);
     console.log(`[deviation] 活动 ${summaries.length} 行（跑步 ${activities.length} 行），窗口 ${weekStarts[0]} ~ ${addDays(thisMonday, 6)}`);
 
     // ── ② 模板计划 6 周（逐周过硬校验，构造即断言契约合法）──

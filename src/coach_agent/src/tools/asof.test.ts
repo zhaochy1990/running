@@ -37,16 +37,19 @@ test("date-range tools cap results and flag truncation", async () => {
     { labelId: "a", date: new Date("2026-05-01T01:00:00Z"), shanghaiDay: "2026-05-01", distanceM: 1 },
     { labelId: "b", date: new Date("2026-05-02T01:00:00Z"), shanghaiDay: "2026-05-02", distanceM: 2 },
     { labelId: "c", date: new Date("2026-05-03T01:00:00Z"), shanghaiDay: "2026-05-03", distanceM: 3 },
-  ] as never[];
+  ];
   const store = {
     async getActivitySummariesByDateRange() {
       return activities;
+    },
+    async getActivityDetail(_userId: string, labelId: string) {
+      return { labelId, laps: [{ avgPace: 239 }], kilometerSplits: [{ avgPace: 260 }] };
     },
   } as unknown as DataProvider;
   const [tool] = createActivitiesTools(store);
   assert.ok(tool);
   const config = { context: { userId: "athlete", asof: "2026-05-15" } };
-  type Result = { activities: Array<{ labelId: string }>; truncated: boolean };
+  type Result = { activities: Array<{ labelId: string; laps: unknown[]; kilometerSplits: unknown[] }>; truncated: boolean };
 
   // default: no truncation (only 3 activities)
   const defaultResult = (await tool.invoke({ startDay: "2026-05-01" }, config)) as Result;
@@ -56,6 +59,8 @@ test("date-range tools cap results and flag truncation", async () => {
   // limit=2 keeps the two newest (b, c) and flags truncation
   const limitedResult = (await tool.invoke({ startDay: "2026-05-01", limit: 2 }, config)) as Result;
   assert.equal(limitedResult.truncated, true);
+  assert.deepEqual(limitedResult.activities[0]?.laps, [{ avgPace: 239 }]);
+  assert.deepEqual(limitedResult.activities[0]?.kilometerSplits, [{ avgPace: 260 }]);
   assert.deepEqual(
     limitedResult.activities.map((a) => a.labelId),
     ["b", "c"],

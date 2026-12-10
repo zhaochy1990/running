@@ -10,11 +10,6 @@
  * `userId` is read from `runtime.context`, never a tool argument (see
  * src/coach_agent/AGENTS.md).
  *
- * Two tools by design:
- *   - `get_activities_by_date_range` — list of activities in a date range, each
- *     WITHOUT `laps`. Keeps the list light so it never blows up context.
- *   - `get_activity_details` — full detail (incl. `laps`) for ONE activity, keyed
- *     by `labelId`. Fetch this only when a lap/segment breakdown is actually needed.
  */
 
 import type { StructuredTool } from "@langchain/core/tools";
@@ -53,6 +48,7 @@ type GetActivityDetailInput = z.infer<typeof getActivityDetailSchema>;
 
 /** 未显式传 `limit` 时的默认值：足以覆盖一次训练问答，又不会撑爆上下文/触发落盘。 */
 const DEFAULT_ACTIVITIES_LIMIT = 30;
+const DETAIL_READ_CONCURRENCY = 4;
 const ACTIVITY_PROVENANCE = { source: "stride", vendor_derived: false } as const;
 const STRENGTH_REVIEW_ONLY = { reviewTool: "get_strength_training_review", provenance: ACTIVITY_PROVENANCE } as const;
 
@@ -77,13 +73,20 @@ class ActivitiesToolImpl {
     }
     const endDay = input.endDay ?? asof;
     const limit = input.limit ?? DEFAULT_ACTIVITIES_LIMIT;
-    // 列表走 summaries：SQL 层面就不碰 laps 表。要分段明细再去 get_activity_details。
     const all = await (scope === "non-strength"
       ? this.store.getActivitySummariesByDateRange(userId, input.startDay, endDay, { excludeStrength: true })
       : this.store.getActivitySummariesByDateRange(userId, input.startDay, endDay));
     const truncated = all.length > limit;
     // date 升序，取末尾若干条 = 区间内最近的运动。
-    const activities = truncated ? all.slice(-limit) : all;
+    const selected = truncated ? all.slice(-limit) : all;
+    const activities: Activity[] = [];
+    for (let start = 0; start < selected.length; start += DETAIL_READ_CONCURRENCY) {
+      const batch = selected.slice(start, start + DETAIL_READ_CONCURRENCY);
+      const details = await Promise.all(batch.map((row) => this.getActivityDetail({ labelId: row.labelId }, runtime)));
+      for (const { activity } of details) {
+        if (activity !== null) activities.push(activity);
+      }
+    }
     return {
       activities,
       provenance: ACTIVITY_PROVENANCE,
@@ -132,7 +135,7 @@ export function createActivitiesTools(store: DataProvider, options: { useStrengt
     {
       name: "get_activities_by_date_range",
       description:
-        "获取运动员在某个日期区间（Asia/Shanghai 日历日，含起止两端）的运动清单，按 date 升序返回。每条运动只含汇总字段、`laps` 为空 []；要看分段明细请用 get_activity_details(labelId)。" +
+        "获取运动员在某个日期区间（Asia/Shanghai 日历日，含起止两端）的运动清单，按 date 升序返回。每条运动包含详情、手表分段 laps 和可用的逐公里数据 kilometerSplits。按 ID 查看单条记录可用 get_activity_details。" +
         "默认最多返回最近 30 条（按 date 升序取末尾），超出则截断并置 truncated=true。startDay 必填；endDay 缺省为 runtime context 的 asof。" +
         strengthHint,
       schema: getActivitiesByDateRangeSchema,

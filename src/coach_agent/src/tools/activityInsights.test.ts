@@ -163,6 +163,7 @@ test("insights: baseline regression, thermal drift, plan deviation, load positio
 
   assert.equal(result.available, true);
   if (!result.available) return;
+  assert.deepEqual(result.activity.laps, activity.laps);
   assert.equal(result.session.day, "2026-10-09");
   assert.equal(result.session.is_quality, false);
   assert.deepEqual(result.session.weather, { feels_like_c: 32, humidity_pct: 70 });

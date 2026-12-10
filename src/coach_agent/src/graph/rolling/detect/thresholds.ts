@@ -43,3 +43,5 @@ export const MATCH_NULL_CLASS_SCORE = 0.4;
 
 /** 浮点边界容差（0.8/1.25 这类十进制阈值在二进制浮点下的相等判定）。 */
 export const RATIO_EPSILON = 1e-9;
+
+export const LAP_LENGTH_RELATIVE_TOLERANCE = 0.03;

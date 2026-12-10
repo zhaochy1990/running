@@ -16,8 +16,10 @@
  * 活动无 session_class（null）按通配弱分处理——可配但置信度只有 medium。
  */
 import type { RunWorkout } from "@stride/contract";
-import { normalizeSessionClass } from "../../../data/activityClassification.js";
+import { isRunningActivity, normalizeSessionClass } from "../../../data/activityClassification.js";
+import type { Activity, ActivityLap } from "../../../data/dataProvider.js";
 import {
+  LAP_LENGTH_RELATIVE_TOLERANCE,
   MATCH_ADJACENT_DAY_SCORE,
   MATCH_DATE_WINDOW_DAYS,
   MATCH_DISTANCE_TOLERANCE,
@@ -48,6 +50,19 @@ export interface ActivityRef {
   durationS: number;
   avgPaceSKm: number | null;
   sessionClass: string | null;
+  laps?: Pick<ActivityLap, "lapIndex" | "lapType" | "distanceM" | "durationS" | "avgPace">[];
+}
+
+export function toScanActivityRefs(activities: Activity[]): ActivityRef[] {
+  return activities.filter(isRunningActivity).map((row) => ({
+    day: row.shanghaiDay,
+    name: row.name ?? "(未命名)",
+    distanceKm: Math.round(((row.distanceM ?? 0) / 1000) * 100) / 100,
+    durationS: row.durationS ?? 0,
+    avgPaceSKm: row.avgPaceSKm ?? null,
+    sessionClass: row.strideSessionClass ?? null,
+    laps: row.laps,
+  }));
 }
 
 /** 一节计划课的匹配结果：activity=null 表示没对上任何活动。 */
@@ -128,6 +143,47 @@ export function qualityBandMidpointSPerKm(spec: RunWorkout | null): number | nul
   return weight > 0 ? weighted / weight : null;
 }
 
+type PaceLap = NonNullable<ActivityRef["laps"]>[number];
+
+function workPaceDeltaPct(spec: RunWorkout, laps: PaceLap[]): number | null {
+  const workLaps = laps.filter((lap) => lap.lapType === "work");
+  const labeled = workLaps.length > 0;
+  const segments = (labeled ? workLaps : laps.filter((lap) => lap.lapType === "type2")).sort((a, b) => a.lapIndex - b.lapIndex);
+  if (!segments.length || new Set(segments.map((lap) => lap.lapIndex)).size !== segments.length) return null;
+
+  let index = 0;
+  let actualSeconds = 0;
+  let expectedSeconds = 0;
+  for (const block of spec.blocks) {
+    for (let repetition = 0; repetition < block.repeat; repetition++) {
+      for (const step of block.steps) {
+        if (labeled && step.step_kind !== "work") continue;
+        const lap = segments[index++];
+        if (!lap || !lapMatchesLength(lap, step.duration)) return null;
+        if (step.step_kind === "work" && step.target.kind === "pace_s_km") {
+          const distance = lap.distanceM;
+          if (distance == null || !Number.isFinite(distance) || distance <= 0) return null;
+          const pace = lap.avgPace ?? ((lap.durationS ?? 0) * 1000) / distance;
+          if (!Number.isFinite(pace) || pace <= 0) return null;
+          actualSeconds += (distance / 1000) * pace;
+          expectedSeconds += (distance / 1000) * ((step.target.low + step.target.high) / 2);
+        }
+        if (!labeled && step.rest) {
+          const rest = segments[index++];
+          if (!rest || !lapMatchesLength(rest, step.rest)) return null;
+        }
+      }
+    }
+  }
+  if (index !== segments.length || expectedSeconds <= 0) return null;
+  return Math.round(((actualSeconds - expectedSeconds) / expectedSeconds) * 1000) / 10;
+}
+
+function lapMatchesLength(lap: PaceLap, prescription: { kind: string; value: number | null }): boolean {
+  const measured = prescription.kind === "distance_m" ? lap.distanceM : prescription.kind === "time_s" ? lap.durationS : null;
+  return measured != null && prescription.value != null && Math.abs(measured - prescription.value) <= prescription.value * LAP_LENGTH_RELATIVE_TOLERANCE;
+}
+
 /** 单个候选对的综合分（0~1，越高越先配）。 */
 interface Candidate {
   plannedIndex: number;
@@ -202,11 +258,7 @@ export function matchWeekSessions(planned: PlannedSessionRef[], activities: Acti
     const matched = activityOf.get(index);
     if (matched === undefined) return { planned: session, activity: null, confidence: "none", paceDeltaPct: null };
     // 配速练差只对质量课成立：E 课/LR 不算练差依据（票面拍板）。
-    const bandMid = plannedFamilyOf(session) === "quality" ? qualityBandMidpointSPerKm(session.spec) : null;
-    const paceDeltaPct =
-      bandMid != null && bandMid > 0 && matched.activity.avgPaceSKm != null
-        ? Math.round(((matched.activity.avgPaceSKm - bandMid) / bandMid) * 1000) / 10
-        : null;
+    const paceDeltaPct = plannedFamilyOf(session) === "quality" && session.spec ? workPaceDeltaPct(session.spec, matched.activity.laps ?? []) : null;
     return { planned: session, activity: matched.activity, confidence: matched.confidence, paceDeltaPct };
   });
 

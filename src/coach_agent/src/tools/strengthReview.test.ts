@@ -286,7 +286,7 @@ test("a combined run and strength question can read the run, excluding watch str
   assert.equal(strength.activity, null);
   const running = await execute(store, question, { labelId: run.labelId }, "athlete-a", "get_activity_details");
   assert.equal(running.activity.durationS, 1800);
-  assert.deepEqual(detailReads, [run.labelId]);
+  assert.deepEqual(detailReads, [run.labelId, run.labelId]);
 });
 test("effective manual choice survives follow-up in the same scope and supports numbered clarification", async () => {
   const { store } = fixture([manualRecord, secondManual]);
