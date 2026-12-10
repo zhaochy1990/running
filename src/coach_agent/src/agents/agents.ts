@@ -12,6 +12,7 @@ import { MANAGED_REPLY_EVENT, type ManagedSkill, managedPrompt } from "./managed
 import { normalizeMessageContent, skillConversation } from "./messages.js";
 import { getOrchestratorNode } from "./orchestrator.js";
 import { getOtherAgent } from "./other/agent.js";
+import { markActivityFeelQuestion, pendingActivityFeel } from "./qa/activityFeel.js";
 import { getManagedQaAgent, getQaAgent } from "./qa/agent.js";
 import { getRaceStrategyAgent } from "./race_strategy/agent.js";
 import { raceStrategyViewReply, readRaceStrategyHandoff } from "./race_strategy/handoff.js";
@@ -86,9 +87,21 @@ export function getAgentNode(
       return async (state, invocation) => {
         const writer = getWriter(invocation);
         const history = skillConversation(state.messages);
-        const agent = getManagedQaAgent(dataProvider, agentConfig, skill, (open) => writer?.({ kind: MANAGED_REPLY_EVENT, open }), feelWriter, registeredTools);
+        const collectFeel = feelWriter && skill.config.tools.includes("set_activity_feel") && skill.config.tools.includes("get_activity_details");
+        const capture = collectFeel ? pendingActivityFeel(state.messages) : undefined;
+        const agent = getManagedQaAgent(
+          dataProvider,
+          agentConfig,
+          skill,
+          (open) => writer?.({ kind: MANAGED_REPLY_EVENT, open }),
+          feelWriter,
+          registeredTools,
+          capture,
+        );
         const result = await agent.invoke({ messages: history }, invocation as never);
-        return projectQaReply(result.messages.slice(history.length).map(normalizeMessageContent), state.messages);
+        const delta = result.messages.slice(history.length);
+        const replies = collectFeel ? markActivityFeelQuestion(delta, state.messages) : delta;
+        return projectQaReply(replies.map(normalizeMessageContent), state.messages);
       };
     }
     const qaAgent = getQaAgent(dataProvider, agentConfig, feelWriter) as unknown as InnerAgent;
@@ -98,7 +111,7 @@ export function getAgentNode(
   if (agentName === "race_strategy") {
     const agentConfig = getAgentConfig(config, "race_strategy");
     const raceAgent = getRaceStrategyAgent(dataProvider, agentConfig, raceTargetGateway, skill);
-    return makeRaceStrategyNode(raceAgent, raceTargetGateway);
+    return makeRaceStrategyNode(raceAgent, raceTargetGateway, Boolean(skill));
   }
 
   if (agentName === "custom_workout") {

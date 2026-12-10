@@ -10,6 +10,7 @@ import type { ModelConfig } from "../config/config.js";
 import { defineCoachTool } from "../tools/common.js";
 import { normalizeMessageContent, skillConversation } from "./messages.js";
 import { currentActivityDetail } from "./qa/activityEvidence.js";
+import { type ActivityFeelCapture, canRecordActivityFeel } from "./qa/activityFeel.js";
 import type { AgentsState } from "./state.js";
 import { type RegisteredCoachTool, validToolMessage } from "./toolContracts.js";
 
@@ -50,6 +51,7 @@ const skillConfigSchema = z
     tool_versions: z.record(coachToolName, safeId).default({}),
     required_evidence: z.array(coachToolName).max(32).default([]),
     description: z.string().max(4000).optional(),
+    general_fallback: z.boolean().default(false),
   })
   .strict();
 
@@ -94,6 +96,7 @@ export function parseManagedSkill(input: CoachSkillPackage): ManagedSkill {
 export function validateManagedSkill(skill: ManagedSkill, allowed: ReadonlySet<string>, required: readonly string[]): void {
   if (skill.config.tools.some((name) => !allowed.has(name))) throw new Error("技能包含该入口不可用的工具");
   if (required.some((name) => !skill.config.tools.includes(name))) throw new Error("技能缺少该入口依赖的工具");
+  if (skill.config.general_fallback && skill.config.entry !== "qa") throw new Error("只有训练问答技能可声明通用问答范围");
   if (skill.config.entry !== "qa" && skill.config.required_evidence.length) {
     throw new Error("该入口的证据由其业务校验器处理");
   }
@@ -142,34 +145,19 @@ function toolFailure(name: string, callId?: string) {
   });
 }
 
-function confirmedActivityFeel(messages: Parameters<typeof skillConversation>[0], args: Record<string, unknown>): boolean {
-  const index = messages.findLastIndex(isHumanMessage);
-  const user = messages[index];
-  const detail = messages
-    .slice(index + 1)
-    .filter(isToolMessage)
-    .findLast((item) => item.name === "get_activity_details" && item.status !== "error");
-  if (!user || !detail || typeof args.feelNote !== "string" || !args.feelNote.trim()) return false;
-  try {
-    const input = z.object({ message: z.string() }).parse(JSON.parse(user.text));
-    const result = z.object({ activity: z.object({ labelId: z.string() }) }).parse(JSON.parse(detail.text));
-    return result.activity.labelId === args.labelId && input.message.includes(args.feelNote.trim());
-  } catch {
-    return false;
-  }
-}
-
-export function managedToolValidation(registered: RegisteredCoachTool[], required: string[] = [], enabled = true) {
-  const detailRequired = required.includes("get_activity_details") && required.includes("get_activities_by_date_range");
+export function managedToolValidation(registered: RegisteredCoachTool[], required: string[] = [], enabled = true, capture?: ActivityFeelCapture) {
+  const collectionLabel = capture?.labelId;
+  const detailRequired = !collectionLabel && required.includes("get_activity_details") && required.includes("get_activities_by_date_range");
   return createMiddleware({
     name: "ManagedToolValidation",
     wrapToolCall: async (request, handler) => {
       if (!enabled) return handler(request);
       const call = request.toolCall;
       try {
-        if (call.name === "set_activity_feel" && !confirmedActivityFeel(request.state.messages, call.args)) {
+        if (call.name === "set_activity_feel" && !canRecordActivityFeel(request.state.messages, call.args, capture)) {
           return toolFailure(call.name, call.id);
         }
+        if (collectionLabel && call.name === "get_activity_details" && call.args.labelId !== collectionLabel) return toolFailure(call.name, call.id);
         if (detailRequired && call.name === "get_activity_details") {
           const target = currentActivityDetail(request.state.messages);
           if (target.type !== "read" || target.id !== call.args.labelId) return toolFailure(call.name, call.id);
@@ -186,13 +174,23 @@ export function managedToolValidation(registered: RegisteredCoachTool[], require
   });
 }
 
-export function requireManagedEvidence(required: string[], setAnswerPhase: (open: boolean) => void) {
-  const detailRequired = required.includes("get_activity_details") && required.includes("get_activities_by_date_range");
+export function requireManagedEvidence(configured: string[], setAnswerPhase: (open: boolean) => void, capture?: ActivityFeelCapture) {
+  const collectionLabel = capture?.labelId;
+  const required = collectionLabel
+    ? [...new Set([...configured.filter((name) => name !== "get_activities_by_date_range"), "get_activity_details"])]
+    : configured;
+  const detailRequired = !collectionLabel && required.includes("get_activity_details") && required.includes("get_activities_by_date_range");
   return createMiddleware({
     name: "RequireManagedEvidence",
     wrapModelCall: async (request, handler) => {
       const current = request.state.messages.slice(request.state.messages.findLastIndex(isHumanMessage) + 1).filter(isToolMessage);
       const missing = required.filter((name) => !current.some((message) => message.name === name && message.status !== "error"));
+      if (collectionLabel && missing.includes("get_activity_details") && !current.some((message) => message.name === "get_activity_details")) {
+        return new AIMessage({
+          content: "",
+          tool_calls: [{ id: randomUUID(), name: "get_activity_details", args: { labelId: collectionLabel }, type: "tool_call" }],
+        });
+      }
       if (detailRequired) {
         const target = currentActivityDetail(request.state.messages);
         if (target.type === "stop") return new AIMessage(target.reply);
@@ -224,7 +222,19 @@ export function requireManagedEvidence(required: string[], setAnswerPhase: (open
           : new AIMessage("这次没能获取完整资料，请稍后再试。");
       }
 
-      const tools = request.tools.filter((tool) => !("name" in tool) || !required.includes(String(tool.name)));
+      if (collectionLabel && capture && !current.some((message) => message.name === "set_activity_feel")) {
+        const args = { labelId: collectionLabel, feelNote: capture.note };
+        if (canRecordActivityFeel(request.state.messages, args, capture)) {
+          return new AIMessage({
+            content: "",
+            tool_calls: [{ id: randomUUID(), name: "set_activity_feel", args, type: "tool_call" }],
+          });
+        }
+      }
+      const tools = request.tools.filter((tool) => {
+        if (!("name" in tool)) return true;
+        return !required.includes(String(tool.name)) && (tool.name !== "set_activity_feel" || capture !== undefined);
+      });
       const plan =
         tools.length && current.length < required.length + 8
           ? await handler({
@@ -261,18 +271,20 @@ export function bindManagedSkills(
   config: ModelConfig,
   makeNode: (skill?: ManagedSkill) => EntryNode,
   selection?: ManagedSkillSelection,
+  explicitlySelected = false,
 ): EntryNode {
   if (!skills) return makeNode();
   const nodes = skills.map((skill) => ({ skill, node: makeNode(skill) }));
   if (!nodes.length) return () => ({ messages: [new AIMessage("这个教练入口当前没有可用技能。")] });
   const defaultNode = nodes[0];
   if (!defaultNode) throw new Error("Invalid Coach entry");
-  if (nodes.length === 1) return defaultNode.node;
+  const entry = defaultNode.skill.config.entry;
+  const fallback = entry === "qa" ? nodes.find(({ skill }) => skill.config.general_fallback) : defaultNode;
+  if (nodes.length === 1 && (fallback || explicitlySelected)) return defaultNode.node;
 
   const selector = buildChatModel(config);
   const catalogue = JSON.stringify(nodes.map(({ skill }) => ({ id: skill.id, scope: skill.config.description ?? skill.description })));
   return async (state, invocation) => {
-    const entry = defaultNode.skill.config.entry;
     const threadId: unknown = invocation.configurable?.thread_id;
     const clientTurnId: unknown = invocation.configurable?.client_turn_id;
     const pinned =
@@ -283,23 +295,24 @@ export function bindManagedSkills(
       return await prior.node(state, invocation);
     }
     const history = skillConversation(state.messages);
-    let selected = defaultNode;
+    let selected = fallback;
     try {
       const response = await selector.invoke(
         [
           ...history.slice(-8).map(normalizeMessageContent),
           new SystemMessage(
-            `仅返回 JSON {"skill":"技能 ID"}。从下列技能中选择最适合本轮运动员意图的一项。常规任务超出专项范围时用默认第一项。技能：${catalogue}`,
+            `仅返回 JSON {"skill":"技能 ID"}，没有适用的技能时返回 {"skill":null}。从下列范围中选择最适合本轮问题的技能。多个同样适用时优先顺序靠前的一项。技能：${catalogue}`,
           ),
         ],
         { response_format: { type: "json_object" }, ...(invocation.signal ? { signal: invocation.signal } : {}) },
       );
-      const choice = z.object({ skill: safeId }).safeParse(JSON.parse(response.text));
-      if (choice.success) selected = nodes.find(({ skill }) => skill.id === choice.data.skill) ?? defaultNode;
+      const choice = z.object({ skill: safeId.nullable() }).safeParse(JSON.parse(response.text));
+      if (choice.success && choice.data.skill) selected = nodes.find(({ skill }) => skill.id === choice.data.skill) ?? fallback;
     } catch (error) {
       if (invocation.signal?.aborted) throw error;
       logger.warn({ entry: defaultNode.skill.config.entry }, "Coach skill selector returned no valid ID");
     }
+    if (!selected) return { messages: [new AIMessage("当前配置的训练问答技能没能匹配这个问题。可以补充你想了解的训练场景。")] };
     if (selection && typeof threadId === "string" && typeof clientTurnId === "string") {
       await selection.save(threadId, clientTurnId, entry, selected.skill.id);
     }

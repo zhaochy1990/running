@@ -11,7 +11,7 @@ export interface PlanJobStore {
    * (userId, idempotencyKey): a replayed key returns the existing row with
    * `created: false`, and the caller must not publish a second pointer.
    */
-  create(job: PlanJob): Promise<{ jobId: string; created: boolean }>;
+  create(job: PlanJob, retryOf?: string): Promise<{ jobId: string; created: boolean }>;
   get(jobId: string): Promise<PlanJob | null>;
   /**
    * Apply a compare-and-set state change and return the updated row. Throws

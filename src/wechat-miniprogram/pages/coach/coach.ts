@@ -1952,8 +1952,12 @@ Page<CoachPageData, CoachPageHandlers>({
         wx.showToast({ title: '已有训练计划在生成中，请稍候', icon: 'none' });
         return;
       }
-      const idempotencyKey = randomRequestId('mp-plan-retry');
-      const res = await enqueueGenerateMasterPlan({ request: record.request, idempotencyKey });
+      const idempotencyKey = `coach-plan-retry-${jobId}`;
+      const res = await enqueueGenerateMasterPlan({
+        request: record.request,
+        idempotencyKey,
+        ...(probe?.status === 'failed' ? { retryOf: jobId } : {}),
+      });
       if (res.job_id !== jobId) {
         const localFormId = localPlanFormIds.get(jobId);
         if (localFormId !== undefined) {
@@ -2216,7 +2220,8 @@ Page<CoachPageData, CoachPageHandlers>({
     let content = done.status === 'completed' ? done.message : interruptText(done.interrupt);
     // 本轮 intent 命中的结构化产物：翻译成通知卡片替代 markdown 气泡（保存由
     // 用户在报告页「应用」触发，不再生成即落库弹窗）。信封不认识时降级 markdown。
-    const card = buildCoachCard(done.card, this.currentSessionTarget());
+    const target = this.data.messages.find((message) => message.id === userMsgId)?.turnTarget;
+    const card = buildCoachCard(done.card, target);
     const userShareIndex = historySyncFailed ? undefined : projectionLength;
     if ((!content || !content.trim()) && !card) {
       if (done.status === 'completed') {

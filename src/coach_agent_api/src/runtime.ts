@@ -60,7 +60,7 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
     // 时落库——coach 侧计划写依赖清零。
     // #508：qa agent 的 set_activity_feel 走 Go API 写归一化 feel（fail-loud）。
     const generation = process.env.COACH_SKILLS_GENERATION?.trim() ?? "";
-    const catalog = createCoachCatalog(dataProvider, await createRegisteredMcpTools());
+    const catalog = createCoachCatalog(dataProvider, createRegisteredMcpTools());
     const trialUsers =
       process.env.COACH_SKILLS_TRIAL_ENV === "isolated"
         ? new Set(
@@ -69,9 +69,10 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
               .filter(Boolean),
           )
         : new Set<string>();
-    const coachInvoker = new CoachInvokerImpl(dataProvider, coachConfig, persistence, createActivityFeelWriter(apiConfig.goApi, fetch, Boolean(generation)), {
+    const coachInvoker = new CoachInvokerImpl(dataProvider, coachConfig, persistence, createActivityFeelWriter(apiConfig.goApi), {
       catalog,
       releases: new CoachReleaseSource(apiConfig.goApi, generation, persistence.coachSkillTurns),
+      activityFeelWriter: createActivityFeelWriter(apiConfig.goApi, fetch, true),
     });
     await coachInvoker.initialize();
 
@@ -83,13 +84,14 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
     planJobPublisher = await RabbitPublisher.create(planJobQueue, apiConfig.planJobs.queues);
     const planJobStore = new GoJobClient(apiConfig.goApi.baseUrl, apiConfig.goApi.internalToken);
     const enqueuer = new PlanJobEnqueuer(planJobStore, planJobPublisher);
-    const enqueuePlanJob = ({ userId, jobType, inputJson, idempotencyKey }: Parameters<PlanJobsService["enqueue"]>[0]) =>
+    const enqueuePlanJob = ({ userId, jobType, inputJson, idempotencyKey, retryOf }: Parameters<PlanJobsService["enqueue"]>[0]) =>
       enqueuer.enqueue(
         {
           jobType,
           userId,
           inputJson,
           ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+          ...(retryOf ? { retryOf } : {}),
         },
         PLAN_JOB_ESTIMATED_DURATIONS_SECONDS[jobType as PlanJobType],
       );

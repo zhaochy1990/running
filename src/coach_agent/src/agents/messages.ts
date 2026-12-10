@@ -1,5 +1,6 @@
 import type { BaseMessage } from "@langchain/core/messages";
 import { AIMessage, HumanMessage, isAIMessage, isHumanMessage } from "@langchain/core/messages";
+import { ACTIVITY_FEEL_REQUEST, readActivityFeelRequest } from "./qa/activityFeel.js";
 
 /**
  * devops#833：responses API 模型的回复 AIMessage content 是 content-parts 数组
@@ -34,20 +35,54 @@ export function normalizeMessageContent(message: BaseMessage): BaseMessage {
   return new Ctor({ ...fields, response_metadata: {}, content: message.text });
 }
 
-export function skillConversation(history: BaseMessage[]): BaseMessage[] {
+export function skillConversation(
+  history: BaseMessage[],
+  { keepRaceStrategyCardType = false, keepActivityFeelRequest = false }: { keepRaceStrategyCardType?: boolean; keepActivityFeelRequest?: boolean } = {},
+): BaseMessage[] {
   const conversation: BaseMessage[] = [];
+  const latestUser = history.findLastIndex(isHumanMessage);
+  const precedingUser = latestUser > 0 ? history.slice(0, latestUser).findLastIndex(isHumanMessage) : -1;
+  let user: HumanMessage | undefined;
   let reply: AIMessage | undefined;
-  for (const message of history) {
+  for (const [index, message] of history.entries()) {
     if (isHumanMessage(message)) {
-      if (reply) conversation.push(reply);
-      conversation.push(new HumanMessage({ content: message.content }));
+      if (reply) {
+        if (user) conversation.push(user);
+        conversation.push(reply);
+      }
+      user = new HumanMessage(message.text);
       reply = undefined;
-    } else if (isAIMessage(message) && !message.tool_calls?.length && message.text.trim()) {
-      reply = new AIMessage(message.text);
-    } else {
-      reply = undefined;
+      continue;
     }
+    if (!isAIMessage(message) || message.tool_calls?.length) {
+      reply = undefined;
+      continue;
+    }
+    const card = message.additional_kwargs.card;
+    const cardEnvelope = typeof card === "object" && card !== null && "$type" in card && typeof card.$type === "string" ? card : undefined;
+    const raceStrategyCard = keepRaceStrategyCardType && cardEnvelope?.$type === "race-strategy";
+    const publicCard = cardEnvelope && "data" in cardEnvelope && typeof cardEnvelope.data === "object" && cardEnvelope.data !== null;
+    const cardDisplay = publicCard
+      ? cardEnvelope?.$type === "race-strategy" ? "已显示比赛策略卡片。" : "已显示教练卡片。"
+      : undefined;
+    const text = message.text.trim() ? message.text : cardDisplay;
+    if (!text) {
+      reply = undefined;
+      continue;
+    }
+    const feelRequest = keepActivityFeelRequest ? readActivityFeelRequest(message) : undefined;
+    const acceptsFeelReply = feelRequest?.acceptsReply === true && index > precedingUser && index < latestUser;
+    reply = new AIMessage({
+      content: text,
+      additional_kwargs: {
+        ...(raceStrategyCard ? { card: { $type: "race-strategy" } } : {}),
+        ...(feelRequest ? {
+          [ACTIVITY_FEEL_REQUEST]: { ...feelRequest, acceptsReply: acceptsFeelReply },
+        } : {}),
+      },
+    });
   }
+  if (user) conversation.push(user);
   if (reply) conversation.push(reply);
   return conversation;
 }

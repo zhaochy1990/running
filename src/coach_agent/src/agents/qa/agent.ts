@@ -21,6 +21,7 @@ import { SKILLS_DIR } from "../skillLoader.js";
 import { refreshLegacyStrengthEvidence } from "../strengthReview.js";
 import type { RegisteredCoachTool } from "../toolContracts.js";
 import { createTurnScopeMiddleware } from "../turnScope.js";
+import { ACTIVITY_FEEL_QUESTION, type ActivityFeelCapture } from "./activityFeel.js";
 
 const logger = getLogger("coachAgent:qa");
 
@@ -102,11 +103,15 @@ export function getManagedQaAgent(
   setAnswerPhase: (open: boolean) => void,
   feelWriter: ActivityFeelWriter | undefined,
   registeredTools: RegisteredCoachTool[],
+  capture?: ActivityFeelCapture,
 ) {
   return createAgent({
     model: buildChatModel({ ...config, thinking: "disabled" }),
     tools: managedTools(skill, [...getQaTools(store, feelWriter), ...registeredTools.map(({ tool }) => tool)]),
-    systemPrompt: managedPrompt(skill),
+    systemPrompt: [
+      managedPrompt(skill),
+      `询问单次跑步体感时，将这句话另起一行：「${ACTIVITY_FEEL_QUESTION}」。请把运动员本轮的完整回答原样传入 feelNote。遇到婉拒、改话题、只说不确定时，停止采集。`,
+    ].join("\n\n"),
     contextSchema: CoachContext,
     checkpointer: false,
     middleware: [
@@ -114,8 +119,8 @@ export function getManagedQaAgent(
       createTurnScopeMiddleware(),
       refreshLegacyStrengthEvidence,
       createLoggingMiddleware("agent:qa"),
-      managedToolValidation(registeredTools, skill.config.required_evidence),
-      requireManagedEvidence(skill.config.required_evidence, setAnswerPhase),
+      managedToolValidation(registeredTools, skill.config.required_evidence, true, capture),
+      requireManagedEvidence(skill.config.required_evidence, setAnswerPhase, capture),
     ],
   });
 }

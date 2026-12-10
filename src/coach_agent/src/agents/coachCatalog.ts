@@ -105,6 +105,7 @@ export function createCoachCatalog(store: DataProvider, registered: RegisteredCo
   const outputs = { ...outputSchemas, ...Object.fromEntries(registered.map(({ tool, outputSchema }) => [tool.name, outputSchema])) };
   const sources = new Map(registered.map(({ tool, source }) => [tool.name, source]));
   const versions = new Map(registered.map(({ tool, version }) => [tool.name, version]));
+  const owners = new Map(registered.map(({ tool, owner }) => [tool.name, owner]));
   if (sources.size !== registered.length || registered.some(({ tool }) => Object.hasOwn(outputSchemas, tool.name))) {
     throw new Error("Coach 工具编号重复");
   }
@@ -123,6 +124,7 @@ export function createCoachCatalog(store: DataProvider, registered: RegisteredCo
     title: toolTitles[id] ?? id,
     description: tool.description,
     source: sources.get(id) ?? toolSource(id),
+    owner: owners.get(id) ?? "STRIDE Coach",
     effect: writeTools.has(id) ? "write" : "read",
     version: versions.get(id) ?? "v1",
     input_schema: inputJsonSchema(tool),
@@ -161,7 +163,10 @@ export function createCoachCatalog(store: DataProvider, registered: RegisteredCo
       description,
       files: {
         "SKILL.md": instructions,
-        "config.yaml": stringify({ entry, tools: toolNames, description, required_evidence: required }),
+        "config.yaml": stringify({
+          entry, tools: toolNames, description, required_evidence: required,
+          ...(entry === "qa" && id === "qa" ? { general_fallback: true } : {}),
+        }),
         ...references,
       },
     };
@@ -223,6 +228,9 @@ export function createCoachCatalog(store: DataProvider, registered: RegisteredCo
     const result: ManagedSkills = {};
     for (const entry of coachEntries) {
       const bindings = release.bindings[entry.id] ?? [];
+      if (!bindings.length || bindings.length > 16 || (entry.id !== "qa" && bindings.length !== 1)) {
+        throw new Error(`已发布的技能入口缺失或绑定数量无效：${entry.id}`);
+      }
       if (new Set(bindings.map((binding) => binding.skill_id)).size !== bindings.length) throw new Error("同一入口不能绑定同一技能的多个版本");
       result[entry.id] = bindings.map(({ skill_id, version }) => {
         const pkg = published.get(`${skill_id}@${version}`);

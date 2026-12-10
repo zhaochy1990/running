@@ -12,6 +12,7 @@ const descriptor = {
 test("a registered MCP tool uses streamable HTTP, validates output and detects contract changes", async (t) => {
   let input: unknown;
   let changeSchema = false;
+  let readOnly = true;
   let badOutput = false;
   let calls = 0;
   const server = createServer(async (req, res) => {
@@ -31,7 +32,7 @@ test("a registered MCP tool uses streamable HTTP, validates output and detects c
       result = { protocolVersion: request.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } };
     } else if (request.method === "tools/list") {
       const found = changeSchema ? { ...descriptor, outputSchema: { type: "object" } } : descriptor;
-      result = { tools: [found] };
+      result = { tools: [{ ...found, annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly } }] };
     } else {
       calls++;
       input = request.params.arguments;
@@ -54,19 +55,30 @@ test("a registered MCP tool uses streamable HTTP, validates output and detects c
   });
   process.env.COACH_SKILLS_TRIAL_ENV = "isolated";
   process.env.COACH_MCP_TOOLS = JSON.stringify([
-    { id: "mcp_course", name: "course", url: `http://127.0.0.1:${address.port}/mcp`, schema_sha256: mcpSchemaDigest(descriptor) },
+    {
+      id: "mcp_course", name: "course", owner: "Fixture", scope: "public", effect: "read", url: `http://127.0.0.1:${address.port}/mcp`,
+      schema_sha256: mcpSchemaDigest(descriptor), input_schema: descriptor.inputSchema, output_schema: descriptor.outputSchema,
+    },
   ]);
-  const [registered] = await createRegisteredMcpTools();
+  const [registered] = createRegisteredMcpTools();
   assert.ok(registered);
   assert.equal(registered.source, "mcp");
   const result = await registered.tool.invoke({ city: "上海" });
   assert.deepEqual(result, { matches: 1 });
   assert.deepEqual(input, { city: "上海" });
+  const otherRunner = await registered.tool.invoke({ city: "上海" }, { context: { userId: "runner-b" } });
+  assert.deepEqual(otherRunner, result);
+  assert.deepEqual(input, { city: "上海" });
+  await assert.rejects(registered.tool.invoke({ city: "上海", user_id: "runner-a" }, { context: { userId: "runner-b" } }));
+  readOnly = false;
+  await assert.rejects(registered.tool.invoke({ city: "上海" }), /read-only behavior/);
+  assert.equal(createRegisteredMcpTools().length, 1);
+  readOnly = true;
   badOutput = true;
   await assert.rejects(registered.tool.invoke({ city: "上海" }));
   changeSchema = true;
   await assert.rejects(registered.tool.invoke({ city: "上海" }), /schema does not match/);
-  assert.equal(calls, 2);
+  assert.equal(calls, 3);
   delete process.env.COACH_SKILLS_TRIAL_ENV;
-  await assert.rejects(createRegisteredMcpTools(), /approved HTTPS URL/);
+  assert.throws(() => createRegisteredMcpTools(), /approved HTTPS URL/);
 });

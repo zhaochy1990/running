@@ -172,7 +172,11 @@ func (r CoachSkillsConfig) tools(c *gin.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return gin.H{"tools": catalog.Tools, "entries": catalog.Entries, "generation": catalog.Generation, "trial_enabled": r.TrialEnvironment == "isolated" && len(r.TrialUsers) > 0}, nil
+	trialEnvironment := ""
+	if r.TrialEnvironment == "isolated" && len(r.TrialUsers) > 0 {
+		trialEnvironment = r.TrialEnvironment
+	}
+	return gin.H{"tools": catalog.Tools, "entries": catalog.Entries, "generation": catalog.Generation, "trial_enabled": trialEnvironment != "", "trial_environment": trialEnvironment}, nil
 }
 
 func (r CoachSkillsConfig) skills(c *gin.Context) (any, error) {
@@ -283,6 +287,9 @@ func (r CoachSkillsConfig) publish(c *gin.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if slices.ContainsFunc(catalog.Seeds, func(p storage.CoachSkillPackage) bool { return p.ID == d.ID && p.Version == in.Version }) {
+		return nil, coachAPIError{409, "coach_builtin_version", "该版本保留给内置技能初始化，请选择其他版本"}
+	}
 	validated, err := r.validate(ctx, d.Package(in.Version), catalog)
 	if err != nil {
 		return nil, err
@@ -363,8 +370,9 @@ func (r CoachSkillsConfig) checkBindings(ctx context.Context, bindings storage.C
 func (r CoachSkillsConfig) activate(rollback bool) coachHandler {
 	return func(c *gin.Context) (any, error) {
 		var in struct {
-			Expected json.RawMessage       `json:"expected_active_release_id"`
-			Bindings storage.CoachBindings `json:"bindings"`
+			Expected           json.RawMessage       `json:"expected_active_release_id"`
+			ExpectedGeneration string                `json:"expected_generation"`
+			Bindings           storage.CoachBindings `json:"bindings"`
 		}
 		if err := decodeCoach(c, &in); err != nil {
 			return nil, err
@@ -375,6 +383,9 @@ func (r CoachSkillsConfig) activate(rollback bool) coachHandler {
 		}
 		if err := r.readyStore(); err != nil {
 			return nil, err
+		}
+		if in.ExpectedGeneration != r.Generation {
+			return nil, coachAPIError{409, "coach_generation_mismatch", "部署版本已更新，请刷新后重试"}
 		}
 		ctx := c.Request.Context()
 		cat, err := r.catalog(ctx, true)

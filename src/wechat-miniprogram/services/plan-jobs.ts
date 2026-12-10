@@ -122,14 +122,16 @@ export interface MasterPlanJobRequest {
 export function enqueueGenerateMasterPlan(input: {
   request: MasterPlanJobRequest;
   idempotencyKey: string;
+  retryOf?: string;
 }): Promise<PlanJobEnqueueResponse> {
   return http.post<
     PlanJobEnqueueResponse,
-    { job_type: 'generate_master_plan'; request: MasterPlanJobRequest; idempotency_key: string }
+    { job_type: 'generate_master_plan'; request: MasterPlanJobRequest; idempotency_key: string; retry_of?: string }
   >(`${COACH_BASE_URL}/api/users/me/coach/plan-jobs`, {
     job_type: 'generate_master_plan',
     request: input.request,
     idempotency_key: input.idempotencyKey,
+    ...(input.retryOf ? { retry_of: input.retryOf } : {}),
   });
 }
 

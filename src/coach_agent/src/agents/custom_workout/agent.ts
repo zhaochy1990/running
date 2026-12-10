@@ -32,6 +32,7 @@ export function getCustomWorkoutAgent(store: DataProvider, config: ModelConfig, 
     tools,
     systemPrompt: skill ? `${managedPrompt(skill)}\n\n${CUSTOM_WORKOUT_PROMPT}` : CUSTOM_WORKOUT_PROMPT,
     contextSchema: CoachContext,
+    ...(skill ? { checkpointer: false as const } : {}),
     responseFormat: ToolStrategy.fromSchema(CustomWorkoutLenientDirectResponseSchema),
     middleware: [
       managedToolValidation([], [], Boolean(skill)),

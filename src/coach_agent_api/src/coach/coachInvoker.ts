@@ -1,4 +1,4 @@
-import { type ActivityFeelWriter, type CoachAgentConfig, type CoachCatalog, createCoachAgent, type DataProvider, getAgentConfig } from "@stride/coach-agent";
+import { type ActivityFeelWriter, type CoachAgentConfig, type CoachCatalog, type CoachRelease, createCoachAgent, type DataProvider, getAgentConfig } from "@stride/coach-agent";
 import type { Persistence } from "../persistence/index.js";
 import { warnOnDegradedReply } from "../publicResponse.js";
 import type { CoachReleaseSource, TurnIdentity } from "./releaseSource.js";
@@ -40,7 +40,7 @@ export class CoachInvokerImpl implements CoachInvoker {
     coachConfig: CoachAgentConfig,
     persistence: Persistence,
     activityFeelWriter?: ActivityFeelWriter,
-    private readonly managed?: { catalog: CoachCatalog; releases: CoachReleaseSource },
+    private readonly managed?: { catalog: CoachCatalog; releases: CoachReleaseSource; activityFeelWriter: ActivityFeelWriter },
   ) {
     this.dataProvider = dataProvider;
     this.coachConfig = coachConfig;
@@ -105,15 +105,20 @@ export class CoachInvokerImpl implements CoachInvoker {
       throw new Error("Coach turn identity is missing");
     }
     const continuedFrom = isRecord(input) && input.resume !== undefined ? await this.interruptedTurn(context.threadId) : undefined;
-    const release = await this.managed.releases.forTurn(
+    const { catalog, releases } = this.managed;
+    const graph = await releases.forTurn(
       { threadId: context.threadId, clientTurnId: context.clientTurnId, fingerprint },
       input === null,
+      (release) => this.graphForRelease(release, catalog),
       continuedFrom,
     );
-    if (!release) return this.agent;
+    return graph ?? this.agent;
+  }
+
+  private async graphForRelease(release: CoachRelease, catalog: CoachCatalog): Promise<CoachGraph> {
     const cached = this.releasedAgents.get(release.id);
     if (cached) return cached;
-    const version = this.makeGraph(this.managed.catalog.resolve(release));
+    const version = this.makeGraph(catalog.resolve(release));
     this.releasedAgents.set(release.id, version);
     if (this.releasedAgents.size > 8) {
       const oldest = this.releasedAgents.keys().next().value;
@@ -122,7 +127,7 @@ export class CoachInvokerImpl implements CoachInvoker {
     try {
       return await version;
     } catch (error) {
-      this.releasedAgents.delete(release.id);
+      if (this.releasedAgents.get(release.id) === version) this.releasedAgents.delete(release.id);
       throw error;
     }
   }
@@ -136,15 +141,12 @@ export class CoachInvokerImpl implements CoachInvoker {
   }
 
   private async makeGraph(managedSkills?: ReturnType<CoachCatalog["resolve"]>): Promise<CoachGraph> {
+    const feelWriter = managedSkills && this.managed ? this.managedActivityFeelWriter(this.managed.activityFeelWriter) : this.activityFeelWriter;
     const graph = await createCoachAgent(this.dataProvider, this.coachConfig, {
       checkpointer: this.persistence.checkpointer,
       store: this.persistence.store,
       raceTargetGateway: this.persistence.threadRaceTargets,
-      ...(this.activityFeelWriter
-        ? {
-            activityFeelWriter: managedSkills ? this.managedActivityFeelWriter(this.activityFeelWriter) : this.activityFeelWriter,
-          }
-        : {}),
+      ...(feelWriter ? { activityFeelWriter: feelWriter } : {}),
       ...(managedSkills ? { managedSkills, skillSelection: this.persistence.coachSkillTurns } : {}),
       ...(this.managed ? { registeredTools: this.managed.catalog.registered } : {}),
     });

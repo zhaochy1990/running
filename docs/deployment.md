@@ -375,6 +375,22 @@ server 端没设 → route 返 401；两端都没设 → workflow step 静默跳
 - **Storage**：Azure Files share `stride-data` on `authstorage2026`（RG `rg-common-prod`），挂到 `/app/data` —— 含 per-user SQLite databases / credentials / logs / training plans
 - **Auth**：Entra ID OIDC for deployment；独立 auth-service（见 [auth-wiring.md](./auth-wiring.md)）做 API-level authn/authz
 
+## Coach 工具与技能包迁移
+
+同一轮部署使用相同的 `COACH_SKILLS_GENERATION` 更新 Go API 和 TS Coach API，并更新 Admin Dashboard。Go API 启动时增加技能相关表。生产环境的新一代在管理员首次发布 Agent 配置前沿用现有 Coach 行为。在「Coach 管理」初始化内置技能，分配六个入口，再发布整套配置。已开始的对话和澄清续问沿用原版本。构建快照失败时，已加载过有效发布的服务实例继续使用同代最近一次可用的快照。
+
+工具试调由 Go 和 TS 两侧共同核对隔离环境及测试运动员。设置 `COACH_SKILLS_TRIAL_ENV=isolated`，并在两侧配置相同的 `COACH_SKILLS_TRIAL_USERS`。Dashboard 显示当前注册的工具版本和实际试调环境。后台计划继续使用独立的确定性 worker。任务保存在提交时的 Coach 发布记录，已确认失败的同输入重投继承原关联；这条关联供追溯聊天及任务版本。
+
+### 注册 MCP 工具
+
+Coach API 从 `COACH_MCP_TOOLS` 读取 JSON 数组，集群的可选 `coach-mcp-tools` Secret 可提供该变量。每项填写 `id`、`url`、远端 `name`、`owner`、`scope: "public"`、`effect: "read"`、`input_schema`、`output_schema` 和 `schema_sha256`。用 `mcpSchemaDigest` 对远端列出的输入及输出 Schema 计算摘要。需要认证时可声明 `token_env`，其名称为 `COACH_MCP_PUBLIC_<NAME>_TOKEN`，凭据放在 Secret。部署时固定契约，调用时重新核对远端名称、Schema 摘要和只读声明。入参的对象和数组元素使用封闭契约。工具契约版本由端点、工具名和 Schema 摘要共同决定。
+
+技能包可保存 `SKILL.md`、`config.yaml`、参考资料和脚本文件。现有 Coach 入口均由已注册工具和业务代码执行。脚本文件随版本保存，脚本沙箱执行属于后续交付。
+
+### 回退
+
+在部署前保存 Go、Coach API、Admin Dashboard 的镜像标签及小程序发布版本。回退时在部署配置中恢复这些标签并清空 `COACH_SKILLS_GENERATION`。使用新版部署脚本，它会先滚动更新并等待旧 Coach API 就绪，再部署旧 Go 和 Admin。小程序服务端协议保持向后兼容，可从微信发布管理恢复旧版本。留存新表和历史发布记录，不做逆向数据迁移。
+
 ## Build Commands
 
 ```bash

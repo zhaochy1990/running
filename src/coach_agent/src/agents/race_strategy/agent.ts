@@ -48,6 +48,7 @@ export function getRaceStrategyAgent(
     tools,
     systemPrompt,
     contextSchema: CoachContext,
+    ...(skill ? { checkpointer: false as const } : {}),
     responseFormat: ToolStrategy.fromSchema(RaceStrategyDirectResponseSchema),
     middleware: [
       managedToolValidation([], [], Boolean(skill)),

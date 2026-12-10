@@ -1,4 +1,4 @@
-import { END, InMemoryStore, MemorySaver, START, StateGraph } from "@langchain/langgraph";
+import { END, type GraphNode, InMemoryStore, MemorySaver, START, StateGraph } from "@langchain/langgraph";
 import type { BaseCheckpointSaver, BaseStore } from "@langchain/langgraph-checkpoint";
 import { getLogger } from "@stride/common";
 import { type CoachAgentConfig, getAgentConfig } from "../config/config.js";
@@ -8,6 +8,7 @@ import type { RaceTargetBindingGateway } from "../tools/raceStrategyContext.js";
 import { getAgentNode, makeAgentNode } from "./agents.js";
 import { withLangfuseInvokeTracing } from "./langfuse.js";
 import { bindManagedSkills, type CoachEntry, type ManagedSkillSelection, type ManagedSkills } from "./managedSkills.js";
+import { skillConversation } from "./messages.js";
 import { AgentsState } from "./state.js";
 import { getStrengthReviewAgent } from "./strengthReview.js";
 import type { RegisteredCoachTool } from "./toolContracts.js";
@@ -45,21 +46,36 @@ export interface CoachAgent {
 export async function createCoachAgent(dataProvider: DataProvider, config: CoachAgentConfig, options: CoachAgentOptions = {}) {
   const orchestratorConfig = getAgentConfig(config, "orchestrator");
   logger.info(`creating orchestrator with model ${orchestratorConfig.name} (${orchestratorConfig.model})`);
-  // training 节点在 turn 内同步跑 deepagent 版 generate-master-plan agent。
+  const scopeDialogue = (node: GraphNode<typeof AgentsState>, entry?: CoachEntry): GraphNode<typeof AgentsState> => {
+    if (!options.managedSkills) return node;
+    return (state, invocation) =>
+      node({
+        ...state,
+        messages: skillConversation(state.messages, {
+          keepRaceStrategyCardType: entry === "qa" || entry === "race_strategy",
+          keepActivityFeelRequest: entry === "qa",
+        }),
+      }, invocation);
+  };
+
   const bind = (entry: CoachEntry) =>
-    bindManagedSkills(
-      options.managedSkills?.[entry],
-      orchestratorConfig,
-      (skill) => {
-        if (entry === "training") return createTrainingNode(dataProvider, config, skill);
-        if (entry === "strength_review") return makeAgentNode(getStrengthReviewAgent(dataProvider, getAgentConfig(config, "qa"), skill));
-        return getAgentNode(entry, config, dataProvider, options.activityFeelWriter, options.raceTargetGateway, skill, options.registeredTools);
-      },
-      options.skillSelection,
+    scopeDialogue(
+      bindManagedSkills(
+        options.managedSkills ? (options.managedSkills[entry] ?? []) : undefined,
+        orchestratorConfig,
+        (skill) => {
+          if (entry === "training") return createTrainingNode(dataProvider, config, skill);
+          if (entry === "strength_review") return makeAgentNode(getStrengthReviewAgent(dataProvider, getAgentConfig(config, "qa"), skill));
+          return getAgentNode(entry, config, dataProvider, options.activityFeelWriter, options.raceTargetGateway, skill, options.registeredTools);
+        },
+        options.skillSelection,
+        options.trialEntry === entry,
+      ),
+      entry,
     );
 
   const graph = new StateGraph(AgentsState)
-    .addNode("orchestrator", getAgentNode("orchestrator", config, dataProvider), {
+    .addNode("orchestrator", scopeDialogue(getAgentNode("orchestrator", config, dataProvider)), {
       ends: ["qa", "training", "race_strategy", "custom_workout", "workout_manage"],
     })
     .addNode("qa", bind("qa"), { ends: ["race_strategy", END] })

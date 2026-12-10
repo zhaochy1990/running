@@ -15,7 +15,13 @@ export const outputSchemas: Record<string, z.ZodType> = {
   }),
   get_activities_by_date_range: z.looseObject({ activities: rows, truncated: z.boolean(), provenance }),
   get_activity_details: z.looseObject({ activity: nullableObject, provenance }),
-  get_strength_training_review: z.looseObject({ source: z.literal("manual"), status: z.string() }),
+  get_strength_training_review: z.discriminatedUnion("status", [
+    z.looseObject({ status: z.literal("found"), source: z.literal("manual") }),
+    z.looseObject({ status: z.literal("missing"), source: z.literal("manual") }),
+    z.looseObject({ status: z.literal("ambiguous"), source: z.literal("manual") }),
+    z.object({ status: z.literal("scope_mismatch"), expectedDay: z.iso.date().optional() }),
+    z.object({ status: z.literal("invalid_range") }),
+  ]),
   set_activity_feel: z.string().min(1),
   get_daily_training_load: z.looseObject({
     available: z.boolean(),
@@ -59,6 +65,7 @@ export interface RegisteredCoachTool {
   outputSchema: z.ZodType;
   source: "mcp";
   version: string;
+  owner?: string;
 }
 
 export function validToolMessage(name: string, content: unknown, text: string, extraTools: RegisteredCoachTool[]): boolean {

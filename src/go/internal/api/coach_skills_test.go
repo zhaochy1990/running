@@ -157,7 +157,7 @@ func TestCoachSkillsAdminPublishAndRuntimeAPI(t *testing.T) {
 		t.Fatal("trial changed draft")
 	}
 	bindings := storage.CoachBindings{"qa": []storage.CoachSkillRef{{SkillID: id, Version: "v1"}}}
-	publish := map[string]any{"expected_active_release_id": nil, "bindings": bindings}
+	publish := map[string]any{"expected_generation": gen, "expected_active_release_id": nil, "bindings": bindings}
 	first := do("POST", base+"releases", admin, publish, 200)["active_release_id"].(string)
 	if clash := do("POST", base+"releases", admin, publish, 409); clash["error"] != "coach_revision_conflict" {
 		t.Fatalf("stale activation error: %v", clash)
@@ -169,7 +169,7 @@ func TestCoachSkillsAdminPublishAndRuntimeAPI(t *testing.T) {
 	publish["expected_active_release_id"] = first
 	bindings["qa"][0].Version = "v2"
 	second := do("POST", base+"releases", admin, publish, 200)["active_release_id"].(string)
-	rollbackID := do("POST", base+"releases/"+first+"/rollback", admin, map[string]any{"expected_active_release_id": second}, 200)["active_release_id"]
+	rollbackID := do("POST", base+"releases/"+first+"/rollback", admin, map[string]any{"expected_generation": gen, "expected_active_release_id": second}, 200)["active_release_id"]
 	cat.Generation = gen + "-next"
 	do("POST", skills+"/publish", admin, map[string]any{"version": "v3", "revision": 2}, 409)
 	h.svc.coachSkills.Generation = cat.Generation
@@ -180,6 +180,10 @@ func TestCoachSkillsAdminPublishAndRuntimeAPI(t *testing.T) {
 	}
 	if next := do("GET", "/api/internal/coach/releases/active?generation="+cat.Generation, internalHdr(), nil, 200); next["release"] != nil {
 		t.Fatalf("new generation should start empty: %v", next)
+	}
+	publish["expected_active_release_id"] = nil
+	if stale := do("POST", base+"releases", admin, publish, 409); stale["error"] != "coach_generation_mismatch" {
+		t.Fatalf("stale generation error: %v", stale)
 	}
 	if byID := do("GET", "/api/internal/coach/releases/"+first, internalHdr(), nil, 200)["release"].(map[string]any); byID["id"] != first {
 		t.Fatal("pinned release lookup failed across rollout")

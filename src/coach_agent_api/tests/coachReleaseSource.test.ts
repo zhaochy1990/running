@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { CoachRelease } from "@stride/coach-agent";
 import { CoachReleaseSource } from "../src/coach/releaseSource.js";
 import { TurnConflictError } from "../src/turn/errors.js";
 
@@ -25,14 +26,15 @@ test("turn release pins survive runtime replacement and are unaffected by later 
     },
   };
   const connect = () => new CoachReleaseSource({ baseUrl: "http://go", internalToken: "internal" }, "current", pins);
+  const prepare = async (release: CoachRelease) => release;
   const original = { threadId: "thread", clientTurnId: "1", fingerprint: "fingerprint" };
-  assert.equal((await connect().forTurn(original, false))?.id, "one");
+  assert.equal((await connect().forTurn(original, false, prepare))?.id, "one");
   active = releases[1];
-  assert.equal((await connect().forTurn(original, true))?.id, "one");
-  assert.equal((await connect().forTurn({ ...original, clientTurnId: "2" }, false))?.id, "two");
-  assert.equal((await connect().forTurn({ ...original, clientTurnId: "resume" }, false, original))?.id, "one");
-  assert.equal(await connect().forTurn({ ...original, clientTurnId: "resume-old" }, false, { clientTurnId: "pre-migration", fingerprint: "old" }), null);
-  await assert.rejects(connect().forTurn({ ...original, fingerprint: "changed" }, false), TurnConflictError);
-  assert.equal(await connect().forTurn({ ...original, clientTurnId: "legacy" }, true), null);
+  assert.equal((await connect().forTurn(original, true, prepare))?.id, "one");
+  assert.equal((await connect().forTurn({ ...original, clientTurnId: "2" }, false, prepare))?.id, "two");
+  assert.equal((await connect().forTurn({ ...original, clientTurnId: "resume" }, false, prepare, original))?.id, "one");
+  assert.equal(await connect().forTurn({ ...original, clientTurnId: "resume-old" }, false, prepare, { clientTurnId: "pre-migration", fingerprint: "old" }), null);
+  await assert.rejects(connect().forTurn({ ...original, fingerprint: "changed" }, false, prepare), TurnConflictError);
+  assert.equal(await connect().forTurn({ ...original, clientTurnId: "legacy" }, true, prepare), null);
   assert.deepEqual(requests, ["/api/internal/coach/releases/active?generation=current", "/api/internal/coach/releases/one", "/api/internal/coach/releases/active?generation=current", "/api/internal/coach/releases/one"]);
 });

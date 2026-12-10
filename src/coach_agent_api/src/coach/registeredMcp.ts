@@ -10,11 +10,16 @@ const registration = z
     id: z.string().regex(/^mcp_[a-z][a-z0-9_]{0,58}$/),
     url: z.url(),
     name: z.string().min(1).max(128),
+    owner: z.string().trim().min(1).max(128),
+    scope: z.literal("public"),
+    effect: z.literal("read"),
     token_env: z
       .string()
-      .regex(/^[A-Z][A-Z0-9_]*$/)
+      .regex(/^COACH_MCP_PUBLIC_[A-Z0-9_]+_TOKEN$/)
       .optional(),
     schema_sha256: z.string().regex(/^[0-9a-f]{64}$/),
+    input_schema: z.object({ type: z.literal("object") }).passthrough(),
+    output_schema: z.object({ type: z.literal("object") }).passthrough(),
   })
   .strict();
 
@@ -74,6 +79,27 @@ async function withClient<T>(entry: Registration, operation: (client: Client) =>
   }
 }
 
+const publicInputTypes = new Set(["null", "boolean", "string", "integer", "number", "object", "array"]);
+const athleteIdentity = /^(?:(?:stride|target)?(?:athlete|runner|user|account)(?:id|uuid|openid|token)?|openid|unionid|sessionid)$/i;
+
+function isSchemaObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isClosedPublicInput(schema: unknown): boolean {
+  if (!isSchemaObject(schema)) return false;
+  const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+  if (!types.length || types.some((type) => typeof type !== "string" || !publicInputTypes.has(type))) return false;
+  if (types.includes("object")) {
+    const properties = schema.properties ?? {};
+    if (schema.additionalProperties !== false || !isSchemaObject(properties) || "patternProperties" in schema) return false;
+    for (const [property, child] of Object.entries(properties)) {
+      if (athleteIdentity.test(property.replace(/[^a-z0-9]/gi, "")) || !isClosedPublicInput(child)) return false;
+    }
+  }
+  return !types.includes("array") || (!("prefixItems" in schema) && isClosedPublicInput(schema.items));
+}
+
 async function findTool(client: Client, entry: Registration): Promise<RemoteTool> {
   let cursor: string | undefined;
   for (let page = 0; page < 6; page++) {
@@ -81,6 +107,12 @@ async function findTool(client: Client, entry: Registration): Promise<RemoteTool
     const target = result.tools.find((tool) => tool.name === entry.name);
     if (target) {
       if (!target.outputSchema || mcpSchemaDigest(target) !== entry.schema_sha256) throw new Error("Registered MCP tool schema does not match");
+      if (target.annotations?.readOnlyHint !== true || target.annotations.destructiveHint === true) {
+        throw new Error("Registered MCP tool must declare read-only behavior");
+      }
+      if (!isClosedPublicInput(target.inputSchema)) {
+        throw new Error("Public MCP tools require closed inputs without athlete identity fields");
+      }
       return target;
     }
     if (!result.nextCursor || result.nextCursor === cursor) break;
@@ -89,17 +121,23 @@ async function findTool(client: Client, entry: Registration): Promise<RemoteTool
   throw new Error("Registered MCP tool was not found");
 }
 
-async function createTool(entry: Registration): Promise<RegisteredCoachTool> {
-  const descriptor = await withClient(entry, (client) => findTool(client, entry));
-  const input = z.fromJSONSchema(descriptor.inputSchema as Parameters<typeof z.fromJSONSchema>[0]);
-  const outputSchema = z.fromJSONSchema((descriptor.outputSchema ?? {}) as Parameters<typeof z.fromJSONSchema>[0]);
+function createTool(entry: Registration): RegisteredCoachTool {
+  const { url } = connectionOptions(entry);
+  if (mcpSchemaDigest({ inputSchema: entry.input_schema, outputSchema: entry.output_schema }) !== entry.schema_sha256) {
+    throw new Error("Registered MCP configuration does not match the pinned schema");
+  }
+  if (!isClosedPublicInput(entry.input_schema)) {
+    throw new Error("Public MCP tools require closed inputs without athlete identity fields");
+  }
+  const input = z.fromJSONSchema(entry.input_schema as Parameters<typeof z.fromJSONSchema>[0]);
+  const outputSchema = z.fromJSONSchema(entry.output_schema as Parameters<typeof z.fromJSONSchema>[0]);
   if (!(input instanceof z.ZodObject) || !(outputSchema instanceof z.ZodObject)) {
     throw new Error("Registered MCP tools require object input and output schemas");
   }
   const tool = defineCoachTool({
     name: entry.id,
-    description: descriptor.description || descriptor.title || entry.name,
-    schema: input,
+    description: typeof entry.input_schema.description === "string" ? entry.input_schema.description : entry.name,
+    schema: input.strict(),
     handler: (args) =>
       withClient(entry, async (client) => {
         await findTool(client, entry);
@@ -108,13 +146,14 @@ async function createTool(entry: Registration): Promise<RegisteredCoachTool> {
         return outputSchema.parse(reply.structuredContent);
       }),
   });
-  return { tool, outputSchema, source: "mcp", version: "sha256-" + entry.schema_sha256 };
+  const version = createHash("sha256").update(stableJSON([url.href, entry.name, entry.schema_sha256])).digest("hex");
+  return { tool, outputSchema, source: "mcp", owner: entry.owner, version: `sha256-${version}` };
 }
 
-export async function createRegisteredMcpTools(): Promise<RegisteredCoachTool[]> {
+export function createRegisteredMcpTools(): RegisteredCoachTool[] {
   const value = process.env.COACH_MCP_TOOLS;
   if (!value) return [];
   const registered = z.array(registration).max(12).parse(JSON.parse(value));
   if (new Set(registered.map((entry) => entry.id)).size !== registered.length) throw new Error("Registered MCP tool IDs must be unique");
-  return Promise.all(registered.map(createTool));
+  return registered.map(createTool);
 }

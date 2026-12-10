@@ -14,11 +14,18 @@ export interface PlanJobsService {
     jobType: PlanJobType;
     inputJson: string;
     idempotencyKey?: string;
+    retryOf?: string;
   }): Promise<{ jobId: string; estimatedDurationSeconds: number }>;
   get(userId: string, jobId: string): Promise<PlanJob | null>;
 }
 
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const PLAN_JOB_SCHEMAS = {
+  generate_master_plan: MasterPlanGenerationRequest,
+  generate_adjustment: AdjustJobRequest,
+  generate_maintenance: MaintenanceJobRequest,
+  generate_rolling_block: RollingJobRequest,
+};
 
 export function registerPlanJobRoutes(app: Hono<AuthEnv>, dependencies: { planJobs: PlanJobsService; auth: MiddlewareHandler<AuthEnv> }): void {
   app.post("/api/users/me/coach/plan-jobs", dependencies.auth, async (context) => {
@@ -45,12 +52,22 @@ export function registerPlanJobRoutes(app: Hono<AuthEnv>, dependencies: { planJo
 async function enqueueFor(context: Context<AuthEnv>, planJobs: PlanJobsService, userId: string): Promise<Response> {
   const body = await readEnqueueRequest(context.req.raw);
   if (!body.ok) return context.json({ error: body.error }, 400);
-  const { jobType, inputJson, idempotencyKey } = body.value;
+  const { jobType, retryOf } = body.value;
+  let inputJson = body.value.inputJson;
+  if (retryOf) {
+    const prior = await planJobs.get(userId, retryOf);
+    if (prior?.status !== "failed" || prior.jobType !== jobType || !matchesPlanInput(jobType, prior.inputJson, inputJson)) {
+      return context.json({ error: "invalid_plan_job_retry" }, 409);
+    }
+    inputJson = prior.inputJson;
+  }
+  const idempotencyKey = retryOf ? `coach-plan-retry-${retryOf}` : body.value.idempotencyKey;
   const { jobId, estimatedDurationSeconds } = await planJobs.enqueue({
     userId,
     jobType,
     inputJson,
     ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+    ...(retryOf ? { retryOf } : {}),
   });
   return context.json({ job_id: jobId, job_type: jobType, estimated_duration_seconds: estimatedDurationSeconds }, 201);
 }
@@ -88,7 +105,7 @@ function draftIdOf(job: PlanJob): string | null {
 
 async function readEnqueueRequest(
   request: Request,
-): Promise<{ ok: true; value: { jobType: PlanJobType; inputJson: string; idempotencyKey?: string } } | { ok: false; error: string }> {
+): Promise<{ ok: true; value: { jobType: PlanJobType; inputJson: string; idempotencyKey?: string; retryOf?: string } } | { ok: false; error: string }> {
   let value: unknown;
   try {
     value = await request.json();
@@ -101,6 +118,10 @@ async function readEnqueueRequest(
   if (typeof jobType !== "string" || !(PLAN_JOB_TYPES as readonly string[]).includes(jobType)) {
     return { ok: false, error: "invalid_job_type" };
   }
+  const retryOf = value.retry_of;
+  if (retryOf !== undefined && (typeof retryOf !== "string" || !ID_RE.test(retryOf))) {
+    return { ok: false, error: "invalid_job_id" };
+  }
   const idempotencyKey = value.idempotency_key;
   if (idempotencyKey !== undefined && (typeof idempotencyKey !== "string" || idempotencyKey.length === 0 || idempotencyKey.length > 128)) {
     return { ok: false, error: "invalid_idempotency_key" };
@@ -111,14 +132,7 @@ async function readEnqueueRequest(
   // job against `RollingJobRequest` #858, a `generate_maintenance` job against
   // `MaintenanceJobRequest` #858 PR-D; the legacy `generate_weekly_plan` job type
   // is retired with its five-stage graph).
-  const schema =
-    jobType === "generate_master_plan"
-      ? MasterPlanGenerationRequest
-      : jobType === "generate_adjustment"
-        ? AdjustJobRequest
-        : jobType === "generate_maintenance"
-          ? MaintenanceJobRequest
-          : RollingJobRequest;
+  const schema = PLAN_JOB_SCHEMAS[jobType as PlanJobType];
   const parsed = schema.safeParse(value.request);
   if (!parsed.success) {
     const issues = parsed.error.issues;
@@ -131,8 +145,19 @@ async function readEnqueueRequest(
       jobType: jobType as PlanJobType,
       inputJson: JSON.stringify(parsed.data),
       ...(typeof idempotencyKey === "string" ? { idempotencyKey } : {}),
+      ...(typeof retryOf === "string" ? { retryOf } : {}),
     },
   };
+}
+
+function matchesPlanInput(jobType: PlanJobType, storedJson: string, currentJson: string): boolean {
+  if (storedJson === currentJson) return true;
+  try {
+    const parsed = PLAN_JOB_SCHEMAS[jobType].safeParse(JSON.parse(storedJson));
+    return parsed.success && JSON.stringify(parsed.data) === currentJson;
+  } catch {
+    return false;
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

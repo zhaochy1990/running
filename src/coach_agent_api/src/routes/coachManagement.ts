@@ -43,7 +43,6 @@ const skillTrialSchema = trialContextSchema
     package: coachSkillPackageSchema,
   })
   .strict();
-const validateSkillSchema = z.object({ id: z.string(), files: z.record(z.string(), z.string()) });
 
 function trialResult(traceId: string, started: number, status: string, output?: unknown) {
   const durationMs = Math.round(performance.now() - started);
@@ -68,8 +67,8 @@ export function registerCoachManagementRoutes(app: Hono<AuthEnv>, deps: CoachMan
 
   app.post(`${prefix}/validate-skill`, auth, sameGeneration, limit, async (context) => {
     try {
-      const body = validateSkillSchema.parse(await context.req.json());
-      const skill = deps.catalog.skill({ ...body, title: body.id, description: "", version: "draft" });
+      const pkg = coachSkillPackageSchema.parse(await context.req.json());
+      const skill = deps.catalog.skill(pkg);
       return context.json({ entry: skill.config.entry, tools: skill.config.tools });
     } catch {
       return context.json({ error: "invalid_skill_package" }, 422);

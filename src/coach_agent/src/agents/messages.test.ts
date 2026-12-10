@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AIMessage, type BaseMessage, ToolMessage } from "@langchain/core/messages";
-import { normalizeMessageContent } from "./messages.js";
+import { AIMessage, type BaseMessage, HumanMessage, ToolMessage } from "@langchain/core/messages";
+import { normalizeMessageContent, skillConversation } from "./messages.js";
 
 /**
  * devops#833：responses API 的 AIMessage content 是 content-parts 数组（含空
@@ -93,4 +93,24 @@ test("normalized messages stay flat across checkpointer serialize/revive cycles"
   const flat = JSON.stringify(normalized.lc_kwargs);
   assert.equal(JSON.stringify(twice.lc_kwargs), flat, "lc_kwargs must not grow or nest across revive cycles");
   assert.ok(!flat.includes("lc_kwargs"), "Serializable internals must not leak into the checkpointed kwargs");
+});
+
+test("skill history preserves public intro, card-only replies, and current input while dropping failed historical turns", () => {
+  const history = [
+    new AIMessage("欢迎"),
+    new HumanMessage("此前请求比赛策略"),
+    new AIMessage({ content: "", additional_kwargs: { card: { $type: "race-strategy", data: { internal: "from storage" } } } }),
+    new HumanMessage("没有答完的草稿"),
+    new ToolMessage({ content: "disabled", tool_call_id: "fail", status: "error" }),
+    new HumanMessage("这是当前请求"),
+  ];
+  const result = skillConversation(history, { keepRaceStrategyCardType: true });
+  assert.deepEqual(result.map((message) => message.text), ["欢迎", "此前请求比赛策略", "已显示比赛策略卡片。", "这是当前请求"]);
+  assert.deepEqual(result[2]?.additional_kwargs.card, { $type: "race-strategy" });
+  assert.doesNotMatch(JSON.stringify(result), /from storage|没有答完的草稿/);
+  assert.deepEqual(skillConversation(history.slice(1, -1)).map((message) => message.text), [
+    "此前请求比赛策略",
+    "已显示比赛策略卡片。",
+    "没有答完的草稿",
+  ]);
 });

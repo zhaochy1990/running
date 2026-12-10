@@ -3,7 +3,7 @@ import type { GraphNode } from "@langchain/langgraph";
 import { getLogger } from "@stride/common";
 import type { RaceStrategy } from "@stride/contract";
 import { type RaceTargetBindingGateway, raceStrategyMatchesCourse, resolveRaceStrategyTarget } from "../../tools/raceStrategyContext.js";
-import { normalizeMessageContent } from "../messages.js";
+import { normalizeMessageContent, skillConversation } from "../messages.js";
 import type { AgentsState } from "../state.js";
 import { RACE_STRATEGY_REQUEST, raceStrategyViewReply, readRaceStrategyHandoff } from "./handoff.js";
 import { extractRaceStrategyResult, parseRaceStrategyFromText, raceStrategyMessage } from "./render.js";
@@ -30,10 +30,15 @@ interface InnerRaceAgent {
  *   that skipped the ToolStrategy call and emitted the envelope as plain text
  *   is recovered here instead of leaking raw JSON to the athlete.
  */
-export function makeRaceStrategyNode(agent: InnerRaceAgent, raceTargets?: RaceTargetBindingGateway): GraphNode<typeof AgentsState> {
+export function makeRaceStrategyNode(
+  agent: InnerRaceAgent,
+  raceTargets?: RaceTargetBindingGateway,
+  managed = false,
+): GraphNode<typeof AgentsState> {
   return async (state, config) => {
-    const result = await agent.invoke({ messages: state.messages }, config);
-    const messages = result.messages.slice(state.messages.length);
+    const dialogue = managed ? skillConversation(state.messages) : state.messages;
+    const result = await agent.invoke({ messages: dialogue }, config);
+    const messages = result.messages.slice(dialogue.length);
     const handoff = readRaceStrategyHandoff(messages);
     if (handoff) return { messages: [raceStrategyViewReply(handoff, state.messages)], raceStrategy: null };
     const strategy = extractRaceStrategyResult(result) ?? leakedStrategyFromText(messages);

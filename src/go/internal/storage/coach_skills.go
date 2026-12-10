@@ -65,13 +65,14 @@ type CoachSkillRef struct {
 type CoachBindings map[string][]CoachSkillRef
 
 type CoachSkillRelease struct {
-	ID         string              `gorm:"primaryKey;type:char(36)" json:"id"`
-	Generation string              `gorm:"type:varbinary(80);not null;index" json:"generation"`
-	Bindings   CoachBindings       `gorm:"serializer:json;type:longtext;not null" json:"bindings"`
-	Skills     []CoachSkillPackage `gorm:"serializer:json;type:longtext;not null" json:"skills,omitempty"`
-	ActorID    string              `gorm:"size:128;not null" json:"actor_id"`
-	RollbackOf *string             `gorm:"type:char(36)" json:"rollback_of,omitempty"`
-	CreatedAt  time.Time           `gorm:"index" json:"created_at"`
+	ID                string              `gorm:"primaryKey;type:char(36)" json:"id"`
+	Generation        string              `gorm:"type:varbinary(80);not null;index" json:"generation"`
+	Bindings          CoachBindings       `gorm:"serializer:json;type:longtext;not null" json:"bindings"`
+	Skills            []CoachSkillPackage `gorm:"serializer:json;type:longtext;not null" json:"skills,omitempty"`
+	ActorID           string              `gorm:"size:128;not null" json:"actor_id"`
+	RollbackOf        *string             `gorm:"type:char(36)" json:"rollback_of,omitempty"`
+	PreviousReleaseID *string             `gorm:"type:char(36)" json:"previous_release_id"`
+	CreatedAt         time.Time           `gorm:"index" json:"created_at"`
 }
 
 type coachSkillActive struct {
@@ -215,12 +216,16 @@ func (s *Store) CoachRelease(ctx context.Context, id string) (*CoachSkillRelease
 }
 
 func (s *Store) ActiveCoachRelease(ctx context.Context, generation string) (*CoachSkillRelease, error) {
-	var row CoachSkillRelease
-	err := s.db.WithContext(ctx).Where("id = (?)", s.db.Model(&coachSkillActive{}).Select("release_id").Where("generation = ?", generation)).First(&row).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
+	var active coachSkillActive
+	err := s.db.WithContext(ctx).First(&active, "generation = ?", generation).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && active.ReleaseID == nil) {
 		return nil, nil
 	}
 	if err != nil {
+		return nil, err
+	}
+	var row CoachSkillRelease
+	if err := s.db.WithContext(ctx).First(&row, "id = ? AND generation = ?", *active.ReleaseID, generation).Error; err != nil {
 		return nil, err
 	}
 	return &row, nil
@@ -252,6 +257,7 @@ func (s *Store) ActivateCoachRelease(ctx context.Context, generation string, exp
 		if (active.ReleaseID == nil) != (expected == nil) || (expected != nil && *active.ReleaseID != *expected) {
 			return ErrCoachRevision
 		}
+		row.PreviousReleaseID = active.ReleaseID
 		if rollback != nil {
 			var previous CoachSkillRelease
 			if err := tx.First(&previous, "id = ? AND generation = ?", *rollback, generation).Error; err != nil {
