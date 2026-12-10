@@ -257,11 +257,20 @@ test("a lone specialty does not handle unmatched QA questions unless explicitly 
   });
   let calls = 0;
   let selected: string | null = null;
-  t.mock.method(globalThis, "fetch", async () => {
+  t.mock.method(globalThis, "fetch", async (_: unknown, options?: RequestInit) => {
     calls++;
+    const content = JSON.stringify({ skill: selected });
+    if (JSON.parse(String(options?.body)).stream) {
+      const frame = { id: randomUUID(), object: "chat.completion.chunk", created: 1, model: "test" };
+      return new Response(
+        `data: ${JSON.stringify({ ...frame, choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }] })}\n\n` +
+          `data: ${JSON.stringify({ ...frame, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    }
     return Response.json({
       id: randomUUID(), object: "chat.completion", created: 1, model: "test",
-      choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: JSON.stringify({ skill: selected }) } }],
+      choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content } }],
     });
   });
   const catalog = createCoachCatalog({} as DataProvider);
@@ -270,16 +279,22 @@ test("a lone specialty does not handle unmatched QA questions unless explicitly 
   const managed = catalog.skill(recovery);
   const model = { name: "test", model: "test", endpoint: "http://127.0.0.1:2", api_key_env: key, api_kind: "chat-completions", max_tokens: 100, timeout_s: 5 } as const;
   const makeNode = () => () => ({ messages: [new AIMessage("执行了恢复专项")] });
-  const run = (explicit: boolean) =>
+  const graph = (explicit: boolean) =>
     new StateGraph(AgentsState)
       .addNode("qa", bindManagedSkills([managed], model, makeNode, undefined, explicit))
       .addEdge(START, "qa")
       .addEdge("qa", END)
-      .compile()
-      .invoke({ userId: "athlete", messages: [new HumanMessage("想了解训练")] });
+      .compile();
+  const input = () => ({ userId: "athlete", messages: [new HumanMessage("想了解训练")] });
+  const run = (explicit: boolean) => graph(explicit).invoke(input());
   assert.match((await run(false)).messages.at(-1)?.text ?? "", /没能匹配/);
   selected = "recovery";
   assert.equal((await run(false)).messages.at(-1)?.text, "执行了恢复专项");
   assert.equal((await run(true)).messages.at(-1)?.text, "执行了恢复专项");
   assert.equal(calls, 2);
+  const updates = await graph(false).stream(input(), { streamMode: "messages" });
+  const texts: string[] = [];
+  for await (const [message] of updates) texts.push(message.text);
+  assert.deepEqual(texts, ["执行了恢复专项"]);
+  assert.equal(calls, 3);
 });

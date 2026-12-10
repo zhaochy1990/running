@@ -1,4 +1,12 @@
-import { type ActivityFeelWriter, type CoachAgentConfig, type CoachCatalog, type CoachRelease, createCoachAgent, type DataProvider, getAgentConfig } from "@stride/coach-agent";
+import {
+  type ActivityFeelWriter,
+  type CoachAgentConfig,
+  type CoachCatalog,
+  type CoachRelease,
+  createCoachAgent,
+  type DataProvider,
+  getAgentConfig,
+} from "@stride/coach-agent";
 import type { Persistence } from "../persistence/index.js";
 import { warnOnDegradedReply } from "../publicResponse.js";
 import type { CoachReleaseSource, TurnIdentity } from "./releaseSource.js";

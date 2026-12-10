@@ -304,7 +304,7 @@ export function bindManagedSkills(
             `仅返回 JSON {"skill":"技能 ID"}，没有适用的技能时返回 {"skill":null}。从下列范围中选择最适合本轮问题的技能。多个同样适用时优先顺序靠前的一项。技能：${catalogue}`,
           ),
         ],
-        { response_format: { type: "json_object" }, ...(invocation.signal ? { signal: invocation.signal } : {}) },
+        { tags: ["langsmith:nostream"], response_format: { type: "json_object" }, ...(invocation.signal ? { signal: invocation.signal } : {}) },
       );
       const choice = z.object({ skill: safeId.nullable() }).safeParse(JSON.parse(response.text));
       if (choice.success && choice.data.skill) selected = nodes.find(({ skill }) => skill.id === choice.data.skill) ?? fallback;

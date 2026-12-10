@@ -146,7 +146,9 @@ function createTool(entry: Registration): RegisteredCoachTool {
         return outputSchema.parse(reply.structuredContent);
       }),
   });
-  const version = createHash("sha256").update(stableJSON([url.href, entry.name, entry.schema_sha256])).digest("hex");
+  const version = createHash("sha256")
+    .update(stableJSON([url.href, entry.name, entry.schema_sha256]))
+    .digest("hex");
   return { tool, outputSchema, source: "mcp", owner: entry.owner, version: `sha256-${version}` };
 }
 
