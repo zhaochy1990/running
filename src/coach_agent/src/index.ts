@@ -25,7 +25,17 @@ export type {
   CoachToolRuntime,
 } from "./agents/coachAgent.js";
 export { CoachContext, createCoachAgent } from "./agents/coachAgent.js";
+export { type CoachCatalog, createCoachCatalog, ToolTrialError } from "./agents/coachCatalog.js";
 export { flushLangfuse, isLangfuseEnabled } from "./agents/langfuse.js";
+export {
+  type CoachRelease,
+  coachEntries,
+  coachReleaseSchema,
+  coachSkillPackageSchema,
+  MANAGED_REPLY_EVENT,
+  type ManagedSkillSelection,
+} from "./agents/managedSkills.js";
+export type { RegisteredCoachTool } from "./agents/toolContracts.js";
 export { assertWeeksLinkedToPhases, masterPlanToContent } from "./agents/training/content.js";
 export type { CoachTurnScopeValue } from "./agents/turnScope.js";
 export { CoachTurnScope } from "./agents/turnScope.js";
@@ -107,6 +117,7 @@ export {
 } from "./graph/rolling/index.js";
 export type { AskUserQuestionPayload } from "./tools/askUserQuestions.js";
 export { ASK_USER_QUESTION_KIND } from "./tools/askUserQuestions.js";
+export { defineCoachTool } from "./tools/common.js";
 export type { ActivityFeelWriter } from "./tools/feel.js";
 export type { CoachRaceTargetRef, RaceTargetBindingGateway, RaceTargetCandidate } from "./tools/raceStrategyContext.js";
 export { isFoundManualStrengthEvidence } from "./tools/strengthReview.js";

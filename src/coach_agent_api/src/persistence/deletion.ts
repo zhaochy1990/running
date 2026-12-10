@@ -38,6 +38,7 @@ export class MySqlCoachDataDeleter implements CoachDataDeleter {
     return {
       checkpoints: await this.delete("DELETE FROM checkpoints WHERE thread_id LIKE ?", [`${threadPrefix}%`]),
       checkpoint_writes: await this.delete("DELETE FROM checkpoint_writes WHERE thread_id LIKE ?", [`${threadPrefix}%`]),
+      coach_skill_turns: await this.delete("DELETE FROM coach_skill_turns WHERE thread_id LIKE ?", [`${threadPrefix}%`]),
       coach_turn_receipts: await this.delete("DELETE FROM coach_turn_receipts WHERE thread_id LIKE ?", [`${threadPrefix}%`]),
       // Long-term memory: the exact namespace plus any nested suffix namespaces.
       store: await this.delete("DELETE FROM store WHERE ns = ? OR ns LIKE ?", [memoryExact, `${memoryPrefix}${SEP}%`]),

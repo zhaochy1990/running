@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -68,6 +69,9 @@ func runAPI() error {
 	}
 	defer store.Close()
 	if err := store.AutoMigrate(ctx); err != nil {
+		return err
+	}
+	if err := store.AutoMigrateCoachSkills(ctx); err != nil {
 		return err
 	}
 	// Watch-domain tables include provider credentials and activity metadata read
@@ -316,11 +320,19 @@ func runAPI() error {
 		providerLogin.onboarding = onboardingSyncSvc
 	}
 
+	skillGeneration := os.Getenv("COACH_SKILLS_GENERATION")
 	svc := api.NewService(api.Config{
+		CoachSkills: api.CoachSkillsConfig{
+			Store:            store,
+			Runtime:          coachsvc.NewSkillsClient(os.Getenv("COACH_SKILLS_RUNTIME_URL"), cfg.API.InternalToken),
+			Generation:       skillGeneration,
+			TrialEnvironment: os.Getenv("COACH_SKILLS_TRIAL_ENV"),
+			TrialUsers:       toUserSet(strings.FieldsFunc(os.Getenv("COACH_SKILLS_TRIAL_USERS"), func(r rune) bool { return r == ',' || r == ' ' })),
+		},
 		Enqueuer:                enq,
 		Jobs:                    store.Jobs(),
 		JobsIdem:                store,
-		JobsCreate:              store.Jobs(),
+		JobsCreate:              store.InternalJobCreator(skillGeneration),
 		JobsTransition:          store,
 		JobsStale:               store,
 		JobsAdminList:           store,

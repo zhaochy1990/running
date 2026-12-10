@@ -1,5 +1,5 @@
 import type { BaseMessage } from "@langchain/core/messages";
-import { Command, END, type GraphNode } from "@langchain/langgraph";
+import { Command, END, type GraphNode, getWriter } from "@langchain/langgraph";
 import { buildChatModel } from "@stride/common";
 import { easyMidOfPaceZones } from "@stride/contract";
 import { type CoachAgentConfig, getAgentConfig } from "../config/config.js";
@@ -8,14 +8,16 @@ import type { ActivityFeelWriter } from "../tools/feel.js";
 import type { RaceTargetBindingGateway } from "../tools/raceStrategyContext.js";
 import { getCustomWorkoutAgent } from "./custom_workout/agent.js";
 import { type CalibrationResolver, type ListCustomSessionsResolver, makeCustomWorkoutNode } from "./custom_workout/node.js";
-import { normalizeMessageContent } from "./messages.js";
+import { MANAGED_REPLY_EVENT, type ManagedSkill, managedPrompt } from "./managedSkills.js";
+import { normalizeMessageContent, skillConversation } from "./messages.js";
 import { getOrchestratorNode } from "./orchestrator.js";
 import { getOtherAgent } from "./other/agent.js";
-import { getQaAgent } from "./qa/agent.js";
+import { getManagedQaAgent, getQaAgent } from "./qa/agent.js";
 import { getRaceStrategyAgent } from "./race_strategy/agent.js";
 import { raceStrategyViewReply, readRaceStrategyHandoff } from "./race_strategy/handoff.js";
 import { makeRaceStrategyNode } from "./race_strategy/node.js";
 import type { AgentsState } from "./state.js";
+import type { RegisteredCoachTool } from "./toolContracts.js";
 import { makeWorkoutManageNode } from "./workout_manage/node.js";
 
 /** Minimal surface of an inner `createAgent` agent that a node needs to run it. */
@@ -58,6 +60,8 @@ export function getAgentNode(
   dataProvider: DataProvider,
   feelWriter?: ActivityFeelWriter,
   raceTargetGateway?: RaceTargetBindingGateway,
+  skill?: ManagedSkill,
+  registeredTools: RegisteredCoachTool[] = [],
 ): GraphNode<typeof AgentsState> {
   if (agentName === "orchestrator") {
     const agentConfig = getAgentConfig(config, "orchestrator");
@@ -78,19 +82,28 @@ export function getAgentNode(
 
   if (agentName === "qa") {
     const agentConfig = getAgentConfig(config, "qa");
+    if (skill) {
+      return async (state, invocation) => {
+        const writer = getWriter(invocation);
+        const history = skillConversation(state.messages);
+        const agent = getManagedQaAgent(dataProvider, agentConfig, skill, (open) => writer?.({ kind: MANAGED_REPLY_EVENT, open }), feelWriter, registeredTools);
+        const result = await agent.invoke({ messages: history }, invocation as never);
+        return projectQaReply(result.messages.slice(history.length).map(normalizeMessageContent), state.messages);
+      };
+    }
     const qaAgent = getQaAgent(dataProvider, agentConfig, feelWriter) as unknown as InnerAgent;
     return makeAgentNode(qaAgent, projectQaReply);
   }
 
   if (agentName === "race_strategy") {
     const agentConfig = getAgentConfig(config, "race_strategy");
-    const raceAgent = getRaceStrategyAgent(dataProvider, agentConfig, raceTargetGateway);
+    const raceAgent = getRaceStrategyAgent(dataProvider, agentConfig, raceTargetGateway, skill);
     return makeRaceStrategyNode(raceAgent, raceTargetGateway);
   }
 
   if (agentName === "custom_workout") {
     const agentConfig = getAgentConfig(config, "custom_workout");
-    const workoutAgent = getCustomWorkoutAgent(dataProvider, agentConfig);
+    const workoutAgent = getCustomWorkoutAgent(dataProvider, agentConfig, skill);
     // dose 确定性计算的校准读取与工具同源（dataProvider，读不到→卡片 dose=null）；
     // easyPaceMidSPerKm 供契约⑨估距（devops#838）。
     const resolveCalibration: CalibrationResolver = async (userId, asof) => {
@@ -117,6 +130,7 @@ export function getAgentNode(
     // 角色 yaml 固定 api_kind=chat-completions（DeepSeek），JSON mode 走 ChatOpenAI。
     return makeWorkoutManageNode({
       model: buildChatModel(agentConfig),
+      ...(skill ? { guidance: managedPrompt(skill, true) } : {}),
       listSessions: (userId, dateFrom, dateTo) => dataProvider.getPlanSessions(userId, dateFrom, dateTo),
     });
   }

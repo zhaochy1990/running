@@ -1,5 +1,6 @@
-import { buildModel, getLogger } from "@stride/common";
+import { buildChatModel, buildModel, getLogger } from "@stride/common";
 import { createDeepAgent, FilesystemBackend } from "deepagents";
+import { createAgent } from "langchain";
 import type { ModelConfig } from "../../config/config.js";
 import type { DataProvider } from "../../data/dataProvider.js";
 import { createActivitiesTools } from "../../tools/activities.js";
@@ -13,17 +14,19 @@ import { createStrengthReviewTool, STRENGTH_REVIEW_GUIDANCE } from "../../tools/
 import { createSyncCoverageTools } from "../../tools/syncCoverage.js";
 import { createTrainingLoadTools } from "../../tools/trainingLoad.js";
 import { CoachContext } from "../context.js";
+import { type ManagedSkill, managedPrompt, managedTools, managedToolValidation, requireManagedEvidence } from "../managedSkills.js";
 import { createLoggingMiddleware } from "../middleware.js";
 import { raceStrategyHandoffMiddleware, raceStrategyHandoffTool } from "../race_strategy/handoff.js";
 import { SKILLS_DIR } from "../skillLoader.js";
 import { refreshLegacyStrengthEvidence } from "../strengthReview.js";
+import type { RegisteredCoachTool } from "../toolContracts.js";
 import { createTurnScopeMiddleware } from "../turnScope.js";
 
 const logger = getLogger("coachAgent:qa");
 
 // TODO: 关于跑步知识需要外接知识库
 // 行动指令：基于数据给出明确的下一步训练指令是你的职责（「明天怎么办」必须有着落）；但结构化训练计划文档的修改和生成不归你——计划工具是只读的，你可以查看和解释计划内容，也不得建议运动员手动改动计划。
-const QA_SUBAGENT_PROMPT = `你是 STRIDE 跑步教练的训练问答专家，你可以回答用户关于训练的问题。包括下面几类：
+export const QA_SUBAGENT_PROMPT = `你是 STRIDE 跑步教练的训练问答专家，你可以回答用户关于训练的问题。包括下面几类：
 1. 复盘某次跑步，例如“今天跑的怎么样？”，必须使用 skill "analyze-activity"。复盘已完成的力量训练，使用 get_strength_training_review。
 2. 训练状态、疲劳与负荷（训练负荷、疲劳状态、恢复情况）
 3. 跑步知识（跑步技巧、训练方法、运动科学知识）
@@ -89,5 +92,30 @@ export function getQaAgent(store: DataProvider, config: ModelConfig, feelWriter?
     middleware: [raceStrategyHandoffMiddleware, createTurnScopeMiddleware(), refreshLegacyStrengthEvidence, createLoggingMiddleware("agent:qa")],
     backend: new FilesystemBackend({ rootDir: SKILLS_DIR, virtualMode: true }),
     skills: ["/analyze-activity/", "/analyze-race/", "/analyze-body-status/"],
+  });
+}
+
+export function getManagedQaAgent(
+  store: DataProvider,
+  config: ModelConfig,
+  skill: ManagedSkill,
+  setAnswerPhase: (open: boolean) => void,
+  feelWriter: ActivityFeelWriter | undefined,
+  registeredTools: RegisteredCoachTool[],
+) {
+  return createAgent({
+    model: buildChatModel({ ...config, thinking: "disabled" }),
+    tools: managedTools(skill, [...getQaTools(store, feelWriter), ...registeredTools.map(({ tool }) => tool)]),
+    systemPrompt: managedPrompt(skill),
+    contextSchema: CoachContext,
+    checkpointer: false,
+    middleware: [
+      raceStrategyHandoffMiddleware,
+      createTurnScopeMiddleware(),
+      refreshLegacyStrengthEvidence,
+      createLoggingMiddleware("agent:qa"),
+      managedToolValidation(registeredTools, skill.config.required_evidence),
+      requireManagedEvidence(skill.config.required_evidence, setAnswerPhase),
+    ],
   });
 }

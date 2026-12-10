@@ -1,4 +1,4 @@
-import type { CoachAgentConfig } from "@stride/coach-agent";
+import { type CoachAgentConfig, createCoachCatalog } from "@stride/coach-agent";
 import {
   createStridePool,
   GoJobClient,
@@ -16,6 +16,8 @@ import { createActivityFeelWriter } from "./coach/activityFeelWriter.js";
 import { CoachInvokerImpl } from "./coach/coachInvoker.js";
 import { createAuthOpenidResolver } from "./coach/lotteryOpenid.js";
 import { createLotterySyncTrigger } from "./coach/lotterySyncTrigger.js";
+import { createRegisteredMcpTools } from "./coach/registeredMcp.js";
+import { CoachReleaseSource } from "./coach/releaseSource.js";
 import { createRollingScanRunner } from "./coach/rollingScan.js";
 import type { ApiConfig } from "./dto/config.js";
 import { MySqlCoachDataDeleter } from "./persistence/deletion.js";
@@ -57,7 +59,20 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
     // #585：master-plan 生成不落库，卡片带 content+apply_token 由用户「应用」
     // 时落库——coach 侧计划写依赖清零。
     // #508：qa agent 的 set_activity_feel 走 Go API 写归一化 feel（fail-loud）。
-    const coachInvoker = new CoachInvokerImpl(dataProvider, coachConfig, persistence, createActivityFeelWriter(apiConfig.goApi));
+    const generation = process.env.COACH_SKILLS_GENERATION?.trim() ?? "";
+    const catalog = createCoachCatalog(dataProvider, await createRegisteredMcpTools());
+    const trialUsers =
+      process.env.COACH_SKILLS_TRIAL_ENV === "isolated"
+        ? new Set(
+            process.env.COACH_SKILLS_TRIAL_USERS?.split(",")
+              .map((value) => value.trim())
+              .filter(Boolean),
+          )
+        : new Set<string>();
+    const coachInvoker = new CoachInvokerImpl(dataProvider, coachConfig, persistence, createActivityFeelWriter(apiConfig.goApi, fetch, Boolean(generation)), {
+      catalog,
+      releases: new CoachReleaseSource(apiConfig.goApi, generation, persistence.coachSkillTurns),
+    });
     await coachInvoker.initialize();
 
     // Deterministic plan-job enqueue (ADR 0030): store-first via the worker's
@@ -119,6 +134,8 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
         jwtVerifier,
         turnCoordinator: persistence.turnCoordinator,
         coachInvoker: coachInvoker,
+        coachManagement: { config: coachConfig, store: dataProvider, catalog, generation, trialUsers, internalToken: apiConfig.goApi.internalToken },
+
         checkpointer: persistence.checkpointer,
         strengthReviewRecords: dataProvider,
         // #891 聊天内绑赛：续轮从线程持久层回填 race target。

@@ -142,6 +142,19 @@ function safeParse(s: string): Record<string, unknown> {
   }
 }
 
+function readCoachDone(value: unknown, clientTurnId: string): CoachDone | undefined {
+  const wire = typeof value === 'string' ? safeParse(value) : value;
+  if (wire === null || typeof wire !== 'object' || Array.isArray(wire)) return undefined;
+  const result = wire as Record<string, unknown>;
+  const replyTurnId = result.turn_id ?? result.client_turn_id;
+  if (replyTurnId !== undefined && replyTurnId !== clientTurnId) return undefined;
+  if (result.status === 'needs_input' && result.interrupt != null) return result as CoachDone;
+  if (result.status !== undefined && result.status !== 'completed') return undefined;
+  const card = result.card as Record<string, unknown> | undefined;
+  if (typeof result.message !== 'string' && typeof card?.$type !== 'string') return undefined;
+  return { ...(result as CoachDone), status: 'completed' };
+}
+
 /**
  * 流式发送一轮 Coach 对话。回调式 API：onEvent（status 阶段 / text_delta 分段）、
  * onComplete（done，携带完整 message）、onError。返回 { abort } 句柄。
@@ -163,17 +176,26 @@ export function sendCoachChatStream(
   let retried = false;
   let terminalReached = false;
 
+  const complete = (value: unknown): void => {
+    if (disposed || terminalReached || !checkSession()) return;
+    const done = readCoachDone(value, clientTurnId);
+    if (!done) return;
+    terminalReached = true;
+    callbacks.onComplete?.(done);
+  };
+
   const dispatch = (ev: SseEvent): void => {
     if (disposed || terminalReached || !checkSession()) return;
+    const data = safeParse(ev.data);
+    if (data.turn_id !== undefined && data.turn_id !== clientTurnId) return;
     if (ev.event === 'done') {
-      terminalReached = true;
-      callbacks.onComplete?.(safeParse(ev.data) as unknown as CoachDone);
+      complete(data);
     } else if (ev.event === 'error') {
       terminalReached = true;
-      const e = safeParse(ev.data);
+      const e = data;
       callbacks.onError?.({ code: (e.code as string) ?? 'coach_turn_failed', message: (e.message as string) ?? 'coach turn failed' });
     } else if (ev.event === 'status') {
-      const d = safeParse(ev.data);
+      const d = data;
       callbacks.onEvent?.({
         kind: 'status',
         phase: d.phase as CoachPhase,
@@ -182,10 +204,10 @@ export function sendCoachChatStream(
         toolStatus: d.tool_status as string | undefined,
       });
     } else if (ev.event === 'narration') {
-      const d = safeParse(ev.data);
+      const d = data;
       callbacks.onEvent?.({ kind: 'narration', delta: typeof d.delta === 'string' ? d.delta : '' });
     } else if (ev.event === 'text_delta') {
-      const d = safeParse(ev.data);
+      const d = data;
       callbacks.onEvent?.({ kind: 'delta', delta: typeof d.delta === 'string' ? d.delta : '' });
     }
   };
@@ -271,13 +293,7 @@ export function sendCoachChatStream(
             const events = parser.feed(text);
             for (const ev of events) dispatch(ev);
           }
-          // 纯 JSON（非流式同步响应）：直接用其 message。
-          if (!terminalReached && checkSession()) {
-            terminalReached = true;
-            callbacks.onComplete?.(
-              (typeof res.data === 'string' ? (safeParse(res.data) as unknown as CoachDone) : res.data) as CoachDone,
-            );
-          }
+          complete(res.data);
         }
         // 兜底：2xx 到达却没解析出 done/error —— 先 flush 残余字节，恢复被截断的
         // done/error 事件；仍没有才算失败，避免页面一直停在流式状态。
@@ -285,7 +301,7 @@ export function sendCoachChatStream(
           const residual = parser.flush();
           for (const ev of residual) dispatch(ev);
         }
-        if (!terminalReached) failOnce('empty', '未收到回复');
+        if (!terminalReached) failOnce('empty', '连接已结束，本轮没有收到完整回复');
       },
       fail: (err) => {
         if (cancelled || disposed || !checkSession()) return;

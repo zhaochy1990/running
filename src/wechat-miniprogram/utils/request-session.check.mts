@@ -8,7 +8,7 @@ import * as requestService from '../services/request.ts';
 import { http } from '../services/request.ts';
 import { sendCoachChatStream } from '../services/coach.ts';
 
-type Pending = { url: string; success(response: { statusCode: number; data: object; header: object }): void };
+type Pending = { url: string; data?: unknown; success(response: { statusCode: number; data: unknown; header: object }): void };
 const storage = new Map<string, unknown>();
 const pending: Pending[] = [];
 let authenticated = false;
@@ -50,12 +50,13 @@ function login(accessToken = 'access') {
   storage.set(STORAGE_KEYS.REFRESH_TOKEN, 'refresh');
 }
 
-async function respond(url: RegExp, statusCode: number, data = {}) {
+async function respond(url: RegExp, statusCode: number, data: unknown = {}) {
   await new Promise<void>((resolve) => setImmediate(resolve));
   const request = pending.shift();
   assert.ok(request);
   assert.match(request.url, url);
   request.success({ statusCode, data, header: {} });
+  return request;
 }
 
 const activities = '/api/user/activities?include=manual_strength';
@@ -132,6 +133,29 @@ await respond(/coach\/chat/, 200, { status: 'completed', message: '旧账号私�
 assert.deepEqual(completedMessages, []);
 assert.deepEqual(streamErrors, ['session_changed', 'session_changed', 'session_changed']);
 assert.equal(storage.get(STORAGE_KEYS.TOKEN), 'new account');
+
+const migratedReplies: string[] = [];
+const migratedErrors: string[] = [];
+const raceTarget = { kind: 'race', race_event_id: 123, item_type: 'half' } as const;
+const callbacks = {
+  onComplete: (reply: { message?: string }) => migratedReplies.push(reply.message ?? ''),
+  onError: (error: { code: string }) => migratedErrors.push(error.code),
+};
+sendCoachChatStream('帮我复盘', 'existing-session', 'stable-turn', raceTarget, callbacks);
+const interrupted = await respond(/coach\/chat/, 200, 'event: text_delta\ndata: {"turn_id":"stable-turn","delta":"查到一条"}\n\n');
+assert.deepEqual(migratedErrors, ['empty']);
+assert.deepEqual(migratedReplies, []);
+sendCoachChatStream('帮我复盘', 'existing-session', 'stable-turn', raceTarget, callbacks);
+const retry = await respond(/coach\/chat/, 200, { status: 'completed', client_turn_id: 'stable-turn', message: '旧版回执' });
+assert.deepEqual(retry.data, interrupted.data);
+assert.deepEqual(migratedReplies, ['旧版回执']);
+sendCoachChatStream('还是这条', 'existing-session', 'next-turn', raceTarget, callbacks);
+await respond(/coach\/chat/, 200,
+  'event: done\ndata: {"turn_id":"stale-turn","status":"completed","message":"丢弃"}\n\n' +
+  'event: done\ndata: {"turn_id":"next-turn","status":"completed","message":"新版回执"}\n\n',
+);
+assert.deepEqual(migratedReplies, ['旧版回执', '新版回执']);
+assert.deepEqual(migratedErrors, ['empty']);
 
 function compiled(relative: string): string {
   const source = readFileSync(new URL(relative, import.meta.url), 'utf8');

@@ -14,6 +14,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strconv"
@@ -221,7 +222,26 @@ func (a *activityRoutes) updateFeelNote(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, errorResponse{Error: "feel_note must be 1–500 characters (non-blank)"})
 		return
 	}
-	found, err := a.store.SetActivityFeelNote(c.Request.Context(), user, c.Param("labelId"), note)
+	write := a.store.SetActivityFeelNote
+	if c.GetHeader("X-Coach-Feel-If-Empty") == "true" {
+		if callerFrom(c).Tier != TierInternal {
+			c.JSON(http.StatusForbidden, errorResponse{Error: "forbidden"})
+			return
+		}
+		coachStore, ok := a.store.(interface {
+			SetCoachActivityFeelNote(context.Context, string, string, string) (bool, error)
+		})
+		if !ok {
+			c.JSON(http.StatusServiceUnavailable, errorResponse{Error: "coach_feel_unavailable"})
+			return
+		}
+		write = coachStore.SetCoachActivityFeelNote
+	}
+	found, err := write(c.Request.Context(), user, c.Param("labelId"), note)
+	if errors.Is(err, storage.ErrActivityFeelAlreadySet) {
+		c.JSON(http.StatusConflict, errorResponse{Error: "activity_feel_already_set"})
+		return
+	}
 	if err != nil {
 		a.log.Error("set activity feel note failed", zapErr(err))
 		c.JSON(http.StatusInternalServerError, errorResponse{Error: "internal error"})

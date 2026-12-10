@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -136,5 +137,25 @@ func TestUpsertPreservesFeelNote(t *testing.T) {
 	}
 	if a.Feel == nil || *a.Feel != 4 {
 		t.Fatalf("vendor feel not applied: %v", a.Feel)
+	}
+}
+
+func TestSetCoachActivityFeelNotePreservesFirstWrite(t *testing.T) {
+	st := openWatchTestStore(t)
+	ctx := context.Background()
+	uid := uuid.NewString()
+	seedActivity(t, st, uid, &Activity{LabelID: "run-1", SportType: 100, Date: time.Now().UTC()}, nil, nil, nil)
+
+	if ok, err := st.SetCoachActivityFeelNote(ctx, uid, "run-1", "第一条"); err != nil || !ok {
+		t.Fatalf("first write: found=%v err=%v", ok, err)
+	}
+	if ok, err := st.SetCoachActivityFeelNote(ctx, uid, "run-1", "第一条"); err != nil || !ok {
+		t.Fatalf("retry: found=%v err=%v", ok, err)
+	}
+	if ok, err := st.SetCoachActivityFeelNote(ctx, uid, "run-1", "重复写"); ok || !errors.Is(err, ErrActivityFeelAlreadySet) {
+		t.Fatalf("conflicting retry: found=%v err=%v", ok, err)
+	}
+	if ok, err := st.SetCoachActivityFeelNote(ctx, uuid.NewString(), "run-1", "越权"); ok || err != nil {
+		t.Fatalf("wrong owner: found=%v err=%v", ok, err)
 	}
 }

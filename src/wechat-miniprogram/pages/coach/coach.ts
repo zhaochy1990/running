@@ -65,6 +65,7 @@ interface CoachMessage {
   card?: CoachCardView;
   // user 消息：本轮 client_turn_id（重试时复用）；failed 表示发送失败需重试。
   clientTurnId?: string;
+  turnTarget?: CoachSessionTarget;
   failed?: boolean;
   // 本地合成的赛季计划 job 卡（进度/结果/失败，非 checkpoint 消息；#1024
   // R3）。job 状态以 plan-jobs 轮询为真源，卡面由 components/plan-job-card
@@ -2110,7 +2111,15 @@ Page<CoachPageData, CoachPageHandlers>({
 
     const clientTurnId = nextClientTurnId();
     // user 气泡先占位（无投影序号，流结束确认落库后由 finishStream 领号）。
-    const userMsg: CoachMessage = { id: ++seq, role: 'user', content: text, clientTurnId, ts: currentTimeHhmm() };
+    const target = this.currentSessionTarget();
+    const userMsg: CoachMessage = {
+      id: ++seq,
+      role: 'user',
+      content: text,
+      clientTurnId,
+      ...(target ? { turnTarget: { ...target } } : {}),
+      ts: currentTimeHhmm(),
+    };
     this.setData({
       messages: [...this.data.messages, userMsg],
       input: '',
@@ -2154,7 +2163,7 @@ Page<CoachPageData, CoachPageHandlers>({
       text,
       this.data.currentSessionId,
       clientTurnId,
-      this.currentSessionTarget(),
+      this.data.messages.find((message) => message.id === userMsgId)?.turnTarget,
       {
         onEvent: (ev) => this.handleStreamEvent(ev),
         onComplete: (done) => this.finishStream(done, userMsgId),

@@ -13,7 +13,7 @@ const PATCH_TIMEOUT_MS = 10_000;
  * activities 的唯一写入方，与 GoJobClient 同一依赖形态，
  * X-Internal-Token）。失败直接抛错——落库失败必须让教练如实告诉运动员，不能假装成功。
  */
-export function createActivityFeelWriter(goApi: ApiConfig["goApi"], fetchImpl: typeof fetch = fetch): ActivityFeelWriter {
+export function createActivityFeelWriter(goApi: ApiConfig["goApi"], fetchImpl: typeof fetch = fetch, onlyWhenEmpty = false): ActivityFeelWriter {
   return {
     async setActivityFeelNote(userId, labelId, feelNote) {
       const response = await fetchImpl(`${goApi.baseUrl}/api/${encodeURIComponent(userId)}/activities/${encodeURIComponent(labelId)}`, {
@@ -21,6 +21,7 @@ export function createActivityFeelWriter(goApi: ApiConfig["goApi"], fetchImpl: t
         headers: {
           "content-type": "application/json",
           "x-internal-token": goApi.internalToken,
+          ...(onlyWhenEmpty ? { "x-coach-feel-if-empty": "true" } : {}),
         },
         body: JSON.stringify({ feel_note: feelNote }),
         signal: AbortSignal.timeout(PATCH_TIMEOUT_MS),
@@ -28,7 +29,7 @@ export function createActivityFeelWriter(goApi: ApiConfig["goApi"], fetchImpl: t
       if (!response.ok) {
         throw new Error(`set activity feel note failed (${response.status}): ${await response.text()}`);
       }
-      logger.info({ userId, labelId, feelNote }, "activity feel note persisted via Go API");
+      logger.info({ userId, labelId }, "activity feel note persisted via Go API");
     },
   };
 }

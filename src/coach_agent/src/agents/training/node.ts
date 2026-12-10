@@ -1,16 +1,10 @@
 import { AIMessage, type BaseMessage, SystemMessage } from "@langchain/core/messages";
 import type { GraphNode } from "@langchain/langgraph";
 import { getLogger } from "@stride/common";
-import {
-  MasterPlanFormCardSchema,
-  MasterPlanFormEnvelopeSchema,
-  type MasterPlanFormCard,
-  type MasterPlanFormEnvelope,
-  WEEKDAY_VALUES,
-} from "@stride/contract";
+import { type MasterPlanFormCard, MasterPlanFormCardSchema, type MasterPlanFormEnvelope, MasterPlanFormEnvelopeSchema, WEEKDAY_VALUES } from "@stride/contract";
 import { normalizeMessageContent } from "../messages.js";
-import type { AgentsState } from "../state.js";
 import { TRAINING_FORM_PROMPT } from "../prompts.js";
+import type { AgentsState } from "../state.js";
 
 const logger = getLogger("coachAgent:training");
 
@@ -42,7 +36,7 @@ export function makeTrainingNode(deps: TrainingNodeDeps): GraphNode<typeof Agent
     }
 
     const history = state.messages.slice(-12);
-    const messages: BaseMessage[] = [new SystemMessage(TRAINING_FORM_PROMPT), ...history];
+    const messages: BaseMessage[] = [new SystemMessage(deps.guidance ? `${deps.guidance}\n\n${TRAINING_FORM_PROMPT}` : TRAINING_FORM_PROMPT), ...history];
 
     let reply: BaseMessage;
     try {
@@ -78,8 +72,7 @@ export function makeTrainingNode(deps: TrainingNodeDeps): GraphNode<typeof Agent
     return {
       messages: [
         new AIMessage({
-          content:
-            "好，我们一起向目标出发。信息我按你的情况先填好了，你确认或改一改，然后点「生成我的训练计划」。",
+          content: "好，我们一起向目标出发。信息我按你的情况先填好了，你确认或改一改，然后点「生成我的训练计划」。",
           additional_kwargs: { card: { $type: "master-plan-form", data: form } },
         }),
       ],
@@ -94,6 +87,7 @@ const FORM_FALLBACK_ASK_COPY = "说说你的目标比赛（名称、日期、目
 export interface TrainingNodeDeps {
   llm: TrainingLlm;
   timeoutMs?: number;
+  guidance?: string;
 }
 
 /** Rejected by `withDeadline` when the budget runs out before the reply lands. */
@@ -136,7 +130,11 @@ function extractFormEnvelope(reply: BaseMessage): MasterPlanFormEnvelope | undef
 /** 防御性兜底：JSON 混在多段 AI 文本里时从后往前找形似信封的段。 */
 function envelopeFromText(reply: BaseMessage): MasterPlanFormEnvelope | undefined {
   for (const line of reply.text.split("\n").reverse()) {
-    const trimmed = line.trim().replace(/^```(?:json)?\s*\n?/, "").replace(/\n?```\s*$/, "").trim();
+    const trimmed = line
+      .trim()
+      .replace(/^```(?:json)?\s*\n?/, "")
+      .replace(/\n?```\s*$/, "")
+      .trim();
     if (!trimmed.startsWith("{")) continue;
     try {
       const parsed = MasterPlanFormEnvelopeSchema.safeParse(JSON.parse(trimmed));
@@ -145,17 +143,35 @@ function envelopeFromText(reply: BaseMessage): MasterPlanFormEnvelope | undefine
         return parsed.data;
       }
       return undefined;
-    } catch {
-      continue;
-    }
+    } catch {}
   }
   return undefined;
 }
 
 const WEEKDAY_ALIASES: Record<string, (typeof WEEKDAY_VALUES)[number]> = {
-  monday: "monday", tuesday: "tuesday", wednesday: "wednesday", thursday: "thursday", friday: "friday", saturday: "saturday", sunday: "sunday",
-  一: "monday", 二: "tuesday", 三: "wednesday", 四: "thursday", 五: "friday", 六: "saturday", 日: "sunday", 天: "sunday",
-  周一: "monday", 周二: "tuesday", 周三: "wednesday", 周四: "thursday", 周五: "friday", 周六: "saturday", 周日: "sunday", 周天: "sunday",
+  monday: "monday",
+  tuesday: "tuesday",
+  wednesday: "wednesday",
+  thursday: "thursday",
+  friday: "friday",
+  saturday: "saturday",
+  sunday: "sunday",
+  一: "monday",
+  二: "tuesday",
+  三: "wednesday",
+  四: "thursday",
+  五: "friday",
+  六: "saturday",
+  日: "sunday",
+  天: "sunday",
+  周一: "monday",
+  周二: "tuesday",
+  周三: "wednesday",
+  周四: "thursday",
+  周五: "friday",
+  周六: "saturday",
+  周日: "sunday",
+  周天: "sunday",
 };
 
 /** 中文/别名星期 → 枚举；未知的丢弃。 */

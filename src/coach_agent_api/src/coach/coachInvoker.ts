@@ -1,6 +1,7 @@
-import { type ActivityFeelWriter, type CoachAgentConfig, createCoachAgent, type DataProvider, getAgentConfig } from "@stride/coach-agent";
+import { type ActivityFeelWriter, type CoachAgentConfig, type CoachCatalog, createCoachAgent, type DataProvider, getAgentConfig } from "@stride/coach-agent";
 import type { Persistence } from "../persistence/index.js";
 import { warnOnDegradedReply } from "../publicResponse.js";
+import type { CoachReleaseSource, TurnIdentity } from "./releaseSource.js";
 
 /**
  * One LangGraph stream chunk: `[stream_mode, payload]`. The adapter requests
@@ -25,6 +26,7 @@ interface CoachGraph {
 
 export class CoachInvokerImpl implements CoachInvoker {
   private agent!: CoachGraph;
+  private readonly releasedAgents = new Map<string, Promise<CoachGraph>>();
   private readonly dataProvider: DataProvider;
   private readonly coachConfig: CoachAgentConfig;
   private readonly persistence: Persistence;
@@ -33,7 +35,13 @@ export class CoachInvokerImpl implements CoachInvoker {
   /** The qa role's output ceiling, i.e. the budget reasoning tokens also draw on. */
   private readonly maxOutputTokens: number;
 
-  constructor(dataProvider: DataProvider, coachConfig: CoachAgentConfig, persistence: Persistence, activityFeelWriter?: ActivityFeelWriter) {
+  constructor(
+    dataProvider: DataProvider,
+    coachConfig: CoachAgentConfig,
+    persistence: Persistence,
+    activityFeelWriter?: ActivityFeelWriter,
+    private readonly managed?: { catalog: CoachCatalog; releases: CoachReleaseSource },
+  ) {
     this.dataProvider = dataProvider;
     this.coachConfig = coachConfig;
     this.persistence = persistence;
@@ -42,13 +50,15 @@ export class CoachInvokerImpl implements CoachInvoker {
   }
 
   async invoke(input: unknown, invocationConfig: Record<string, unknown>) {
-    const result = await this.agent.invoke(input, invocationConfig);
+    const graph = await this.graphForTurn(input, invocationConfig);
+    const result = await graph.invoke(input, invocationConfig);
     warnOnDegradedReply(result, this.maxOutputTokens, this.turnContext(invocationConfig));
     return result;
   }
 
   async streamEvents(input: unknown, invocationConfig: Record<string, unknown>) {
-    const events = await this.agent.stream(input, { ...invocationConfig, streamMode: ["messages", "values"] });
+    const graph = await this.graphForTurn(input, invocationConfig);
+    const events = await graph.stream(input, { ...invocationConfig, streamMode: ["messages", "values", "custom"] });
     return { events: this.watchForDegradedReply(events, invocationConfig) };
   }
 
@@ -83,13 +93,74 @@ export class CoachInvokerImpl implements CoachInvoker {
   }
 
   public async initialize(): Promise<void> {
-    const coach = await createCoachAgent(this.dataProvider, this.coachConfig, {
+    this.agent = await this.makeGraph();
+  }
+
+  private async graphForTurn(input: unknown, invocation: Record<string, unknown>): Promise<CoachGraph> {
+    if (!this.managed) return this.agent;
+    const context = this.turnContext(invocation);
+    const meta = invocation.metadata;
+    const fingerprint = isRecord(meta) ? meta.turn_fingerprint : undefined;
+    if (typeof context.threadId !== "string" || typeof context.clientTurnId !== "string" || typeof fingerprint !== "string") {
+      throw new Error("Coach turn identity is missing");
+    }
+    const continuedFrom = isRecord(input) && input.resume !== undefined ? await this.interruptedTurn(context.threadId) : undefined;
+    const release = await this.managed.releases.forTurn(
+      { threadId: context.threadId, clientTurnId: context.clientTurnId, fingerprint },
+      input === null,
+      continuedFrom,
+    );
+    if (!release) return this.agent;
+    const cached = this.releasedAgents.get(release.id);
+    if (cached) return cached;
+    const version = this.makeGraph(this.managed.catalog.resolve(release));
+    this.releasedAgents.set(release.id, version);
+    if (this.releasedAgents.size > 8) {
+      const oldest = this.releasedAgents.keys().next().value;
+      if (oldest) this.releasedAgents.delete(oldest);
+    }
+    try {
+      return await version;
+    } catch (error) {
+      this.releasedAgents.delete(release.id);
+      throw error;
+    }
+  }
+
+  private async interruptedTurn(threadId: string): Promise<Pick<TurnIdentity, "clientTurnId" | "fingerprint"> | null> {
+    const checkpoint = await this.persistence.checkpointer.getTuple({ configurable: { thread_id: threadId } });
+    if (!checkpoint?.pendingWrites?.some(([, channel]) => channel === "__interrupt__")) return null;
+    const meta = checkpoint.metadata as Record<string, unknown>;
+    if (typeof meta?.client_turn_id !== "string" || typeof meta?.turn_fingerprint !== "string") return null;
+    return { clientTurnId: meta.client_turn_id, fingerprint: meta.turn_fingerprint };
+  }
+
+  private async makeGraph(managedSkills?: ReturnType<CoachCatalog["resolve"]>): Promise<CoachGraph> {
+    const graph = await createCoachAgent(this.dataProvider, this.coachConfig, {
       checkpointer: this.persistence.checkpointer,
       store: this.persistence.store,
       raceTargetGateway: this.persistence.threadRaceTargets,
-      ...(this.activityFeelWriter ? { activityFeelWriter: this.activityFeelWriter } : {}),
+      ...(this.activityFeelWriter
+        ? {
+            activityFeelWriter: managedSkills ? this.managedActivityFeelWriter(this.activityFeelWriter) : this.activityFeelWriter,
+          }
+        : {}),
+      ...(managedSkills ? { managedSkills, skillSelection: this.persistence.coachSkillTurns } : {}),
+      ...(this.managed ? { registeredTools: this.managed.catalog.registered } : {}),
     });
-    this.agent = coach as unknown as CoachGraph;
+    return graph as unknown as CoachGraph;
+  }
+
+  private managedActivityFeelWriter(writer: ActivityFeelWriter): ActivityFeelWriter {
+    return {
+      setActivityFeelNote: async (userId, labelId, note) => {
+        const activity = await this.dataProvider.getActivityDetail(userId, labelId, { excludeStrength: true });
+        if (!activity) throw new Error("找不到可登记的本人跑步记录");
+        if (activity.feelNote === note) return;
+        if (activity.feel != null || activity.feelNote != null) throw new Error("该活动已经记录体感");
+        return writer.setActivityFeelNote(userId, labelId, note);
+      },
+    };
   }
 }
 

@@ -6,6 +6,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 )
 
@@ -31,4 +32,30 @@ func (s *Store) SetActivityFeelNote(ctx context.Context, userID, labelID, note s
 		return false, fmt.Errorf("storage: set activity feel note: %w", err)
 	}
 	return true, nil
+}
+
+var ErrActivityFeelAlreadySet = errors.New("activity feel is already set")
+
+func (s *Store) SetCoachActivityFeelNote(ctx context.Context, userID, labelID, note string) (bool, error) {
+	uid, err := canonicalUserID(userID)
+	if err != nil {
+		return false, err
+	}
+	result := s.db.WithContext(ctx).Model(&Activity{}).
+		Where("user_id = ? AND label_id = ? AND feel IS NULL AND (feel_note IS NULL OR feel_note = '')", uid, labelID).
+		Update("feel_note", note)
+	if result.Error != nil {
+		return false, fmt.Errorf("storage: save Coach activity feel: %w", result.Error)
+	}
+	if result.RowsAffected > 0 {
+		return true, nil
+	}
+	current, err := s.ActivityByID(ctx, uid, labelID)
+	if err != nil || current == nil {
+		return false, err
+	}
+	if current.FeelNote != nil && *current.FeelNote == note {
+		return true, nil
+	}
+	return false, ErrActivityFeelAlreadySet
 }
