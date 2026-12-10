@@ -21,6 +21,7 @@ import { RUNNER_SNAPSHOT_SCHEMA_ID, RunnerSnapshotSchema } from "@stride/coach-a
 import { planningStartDate } from "@stride/contract";
 import mysql from "mysql2/promise";
 import { MySqlDataProvider } from "../dist/src/data/mysqlDataProvider.js";
+import { isCompleteRaceTarget } from "../dist/src/eval/raceTarget.js";
 
 const {
   values: { user, "as-of": asOfDay, event, "target-time": targetTime, "max-run-days": maxRunDays, out, username, "snapshot-id": snapshotId },
@@ -78,7 +79,7 @@ const records = JSON.parse(
   JSON.stringify({
     profile: profile ? { ...profile, userId: evalUserId, displayName: ref } : null,
     injuries,
-    race_target: raceTarget ? { ...raceTarget, user_id: evalUserId } : null,
+    race_target: isCompleteRaceTarget(raceTarget) ? { ...raceTarget, user_id: evalUserId } : null,
     personal_bests: pbs,
     running_calibration: calibration,
     race_history: races,
@@ -119,7 +120,7 @@ console.log(
       calibration_as_of: calibration?.asOfDate ?? null,
       // 当前态读面：请核对这两项的创建时间不晚于截止日。
       active_master_plan: activePlan ? { plan_id: activePlan.planId, status: activePlan.status } : null,
-      race_target: raceTarget ? { race_date: raceTarget.race_date, race_distance: raceTarget.race_distance } : null,
+      race_target: isCompleteRaceTarget(raceTarget) ? { race_date: raceTarget.race_date, race_distance: raceTarget.race_distance } : null,
     },
     null,
     2,
