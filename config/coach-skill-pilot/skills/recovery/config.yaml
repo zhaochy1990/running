@@ -1,0 +1,10 @@
+when: 结合近期训练负荷、HRV、静息心率了解疲劳或恢复，包括从一次跑步复盘转向整体恢复的追问。
+tools:
+  - get_sync_coverage
+  - get_recovery_status
+  - get_daily_training_load
+requiredEvidence:
+  - get_sync_coverage
+  - get_recovery_status
+  - get_daily_training_load
+references: [coverage.md]

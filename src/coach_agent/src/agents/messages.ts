@@ -1,4 +1,4 @@
-import type { BaseMessage } from "@langchain/core/messages";
+import { AIMessage, type BaseMessage, HumanMessage, isAIMessage, isHumanMessage } from "@langchain/core/messages";
 
 /**
  * devops#833：responses API 模型的回复 AIMessage content 是 content-parts 数组
@@ -31,4 +31,22 @@ export function normalizeMessageContent(message: BaseMessage): BaseMessage {
   // 去掉 response_metadata 重建一次。
   if (typeof rebuilt.content === "string") return rebuilt;
   return new Ctor({ ...fields, response_metadata: {}, content: message.text });
+}
+
+export function skillConversation(history: BaseMessage[]): BaseMessage[] {
+  const conversation: BaseMessage[] = [];
+  let reply: AIMessage | undefined;
+  for (const message of history) {
+    if (isHumanMessage(message)) {
+      if (reply) conversation.push(reply);
+      conversation.push(new HumanMessage({ content: message.content }));
+      reply = undefined;
+    } else if (isAIMessage(message) && !message.tool_calls?.length && message.text.trim()) {
+      reply = new AIMessage(message.text);
+    } else {
+      reply = undefined;
+    }
+  }
+  if (reply) conversation.push(reply);
+  return conversation;
 }

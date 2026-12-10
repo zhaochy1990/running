@@ -1,0 +1,10 @@
+when: 复盘一次已完成的跑步、间歇跑或其分段，以及承接该次复盘的追问。比赛复盘、力量训练、登记体感和制定计划交给原有流程。
+tools:
+  - get_sync_coverage
+  - get_activities_by_date_range
+  - get_activity_details
+requiredEvidence:
+  - get_sync_coverage
+  - get_activities_by_date_range
+  - get_activity_details
+references: [laps.md]

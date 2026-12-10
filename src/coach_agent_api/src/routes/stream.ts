@@ -23,7 +23,7 @@
  * a `values` chunk on the same stream, so the run must be drained to completion
  * before `done` is built — a partial snapshot has no reply message.
  */
-import { isFoundManualStrengthEvidence } from "@stride/coach-agent";
+import { isFoundManualStrengthEvidence, SKILL_REPLY_EVENT } from "@stride/coach-agent";
 import { getLogger } from "@stride/common";
 import type { CoachStreamSource } from "../coach/coachInvoker.js";
 import { toPublicResponse, tryToPublicResponse } from "../publicResponse.js";
@@ -71,12 +71,22 @@ export async function collectCoachStream(run: CoachStreamSource, emit: CoachStre
   const pendingTools = new Map<string, string>();
   const strengthReview = { evidenceReady: false };
   let output: unknown;
+  let skillAnswerOpen = false;
 
   try {
     for await (const chunk of run.events) {
       const [mode, payload] = chunk;
       if (mode === "messages") {
-        await handleMessage(payload, emit, phases, pendingTools, strengthReview);
+        await handleMessage(payload, emit, phases, pendingTools, strengthReview, skillAnswerOpen);
+      } else if (
+        mode === "custom" &&
+        typeof payload === "object" &&
+        payload !== null &&
+        "kind" in payload &&
+        payload.kind === SKILL_REPLY_EVENT &&
+        "open" in payload
+      ) {
+        skillAnswerOpen = payload.open === true;
       } else if (mode === "values") {
         output = payload;
       }
@@ -110,6 +120,7 @@ async function handleMessage(
   phases: StatusPhases,
   pendingTools: Map<string, string>,
   strengthReview: { evidenceReady: boolean },
+  skillAnswerOpen: boolean,
 ): Promise<void> {
   const [message, meta] = payload as [MessageLike, { langgraph_node?: string; langgraph_checkpoint_ns?: string } | undefined, ...unknown[]];
   const type = message?._getType?.();
@@ -147,8 +158,9 @@ async function handleMessage(
   // JSON 打进客户端打字机。与工具调用同条的进度说明句除外：作为 narration
   // 事件转发（是进度不是答案，与工具状态同理）。没有 langgraph_node 的分片
   // 保持放行：历史消息回放与部分适配路径不携带该字段。
+  const skillReply = meta?.langgraph_node === "model_request" && meta.langgraph_checkpoint_ns?.startsWith("qa:") && skillAnswerOpen;
   const strengthReviewReply = inStrengthReview && meta?.langgraph_node === "model_request" && strengthReview.evidenceReady;
-  if (type === "ai" && meta?.langgraph_node !== undefined && !REPLY_TEXT_NODES.has(meta.langgraph_node) && !strengthReviewReply) {
+  if (type === "ai" && meta?.langgraph_node !== undefined && !REPLY_TEXT_NODES.has(meta.langgraph_node) && !strengthReviewReply && !skillReply) {
     if (toolCalls.length > 0) {
       const narration = textContent(message?.content);
       if (narration.length > 0 && !isStructuredResponseEcho(narration)) await emit({ kind: "narration", delta: narration });

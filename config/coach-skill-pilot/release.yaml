@@ -1,0 +1,3 @@
+version: pilot-1
+agents:
+  qa: [run-review, recovery]

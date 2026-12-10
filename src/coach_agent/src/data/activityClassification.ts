@@ -25,7 +25,7 @@ export function normalizeSessionClass(value: string | null): string | null {
 }
 
 /** Shared classification for watch-synced running activities. */
-export function isRunningActivity(activity: ActivityClassificationInput): boolean {
+export function isRunningActivity(activity: Pick<ActivityClassificationInput, "sport" | "sportName">): boolean {
   return activity.sport?.toLowerCase().startsWith("run") === true || activity.sportName?.toLowerCase().includes("run") === true;
 }
 

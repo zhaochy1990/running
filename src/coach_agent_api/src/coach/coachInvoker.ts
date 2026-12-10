@@ -48,7 +48,7 @@ export class CoachInvokerImpl implements CoachInvoker {
   }
 
   async streamEvents(input: unknown, invocationConfig: Record<string, unknown>) {
-    const events = await this.agent.stream(input, { ...invocationConfig, streamMode: ["messages", "values"] });
+    const events = await this.agent.stream(input, { ...invocationConfig, streamMode: ["messages", "values", "custom"] });
     return { events: this.watchForDegradedReply(events, invocationConfig) };
   }
 
@@ -84,6 +84,7 @@ export class CoachInvokerImpl implements CoachInvoker {
 
   public async initialize(): Promise<void> {
     const coach = await createCoachAgent(this.dataProvider, this.coachConfig, {
+      ...(process.env.COACH_SKILL_PILOT_CATALOG ? { skillCatalogPath: process.env.COACH_SKILL_PILOT_CATALOG } : {}),
       checkpointer: this.persistence.checkpointer,
       store: this.persistence.store,
       raceTargetGateway: this.persistence.threadRaceTargets,

@@ -2,7 +2,8 @@ import { SystemMessage, ToolMessage } from "@langchain/core/messages";
 import { Command, END, type GraphNode } from "@langchain/langgraph";
 import { buildChatModel, getLogger } from "@stride/common";
 import type { ModelConfig } from "../config/config.js";
-import { normalizeMessageContent } from "./messages.js";
+import { normalizeMessageContent, skillConversation } from "./messages.js";
+import { type ActiveSkill, type ReadActiveSkills, skillSelectionPrompt } from "./qa/skillCatalog.js";
 import { RACE_STRATEGY_REQUEST } from "./race_strategy/handoff.js";
 import { type AgentsState, IntentClassificationSchema, type IntentLabel } from "./state.js";
 
@@ -59,7 +60,11 @@ export const ORCHESTRATOR_INTENT_PROMPT = `Analyze the user's utterance and clas
 Provide classification including intent. Respond with a single JSON object: {"intent": "<label>"}.
         `;
 
-export function getOrchestratorNode(modelConfig: ModelConfig, routes: Partial<Record<IntentLabel, string>> = {}): GraphNode<typeof AgentsState> {
+export function getOrchestratorNode(
+  modelConfig: ModelConfig,
+  routes: Partial<Record<IntentLabel, string>> = {},
+  readSkills?: ReadActiveSkills,
+): GraphNode<typeof AgentsState> {
   // 角色 yaml 固定 api_kind=chat-completions（DeepSeek），直接取 ChatOpenAI。
   const model = buildChatModel(modelConfig);
   // DeepSeek Chat Completions 两条结构化路都不可靠：response_format json_schema
@@ -73,7 +78,7 @@ export function getOrchestratorNode(modelConfig: ModelConfig, routes: Partial<Re
     const latest = state.messages.at(-1);
     if (latest?.getType() === "human" && isRaceStrategyRequest(latest.content)) {
       return new Command({
-        update: { intent: { intent: "race_strategy" }, raceStrategy: null },
+        update: { intent: { intent: "race_strategy" }, raceStrategy: null, activeSkill: null },
         goto: routes.race_strategy ?? routes.other ?? END,
       });
     }
@@ -82,6 +87,8 @@ export function getOrchestratorNode(modelConfig: ModelConfig, routes: Partial<Re
     // (追问延续的先验：上一轮已进入某任务的对话，本轮更可能是延续而非换题；
     // 首轮 intent 为 null 落 "other") instead of crashing the graph on the
     // strict `intent` channel.
+    const skills = readSkills ? await readSkills() : [];
+    let activeSkill: ActiveSkill | null = null;
     let parsed: ReturnType<typeof IntentClassificationSchema.safeParse> = { success: false, error: undefined as never };
     try {
       // devops#833：存量 checkpoint 里 responses API 落下的数组 content 消息会被
@@ -93,7 +100,8 @@ export function getOrchestratorNode(modelConfig: ModelConfig, routes: Partial<Re
       // E6 裁剪到最近 N 条（实证 in=4,128 tokens，全量 31k 省 87%）+ E5 分类指令
       // 移到消息序列末尾抗指令稀释——两臂在污染会话上各自实证 4/4 恢复，
       // 叠加形态 = 裁剪后的消息 + 末位 system。
-      let history = state.messages.slice(-INTENT_CONTEXT_MESSAGES).map(normalizeMessageContent);
+      const conversation = readSkills ? skillConversation(state.messages) : state.messages;
+      let history = conversation.slice(-INTENT_CONTEXT_MESSAGES).map(normalizeMessageContent);
       // 裁剪边界若切进上一轮工具块（AIMessage(tool_calls) 在窗外、其 ToolMessage
       // 成为窗口首条），孤儿 tool 消息会被 DeepSeek 400 拒收，分类挂 fallback 锁
       // 旧意图——恰是本票要修的症状。丢弃头部孤儿 ToolMessage；AIMessage(tool_calls)
@@ -101,15 +109,18 @@ export function getOrchestratorNode(modelConfig: ModelConfig, routes: Partial<Re
       while (history.length > 0 && history[0] instanceof ToolMessage) {
         history = history.slice(1);
       }
-      const raw = await model.invoke([...history, new SystemMessage(prompt)], {
+      const raw = await model.invoke([...history, new SystemMessage(skills.length ? `${prompt}\n${skillSelectionPrompt(skills)}` : prompt)], {
         response_format: { type: "json_object" },
       });
-      parsed = IntentClassificationSchema.safeParse(JSON.parse(raw.text));
+      const choice = JSON.parse(raw.text);
+      parsed = IntentClassificationSchema.safeParse(choice);
+      if (parsed.success && parsed.data.intent === "training_question") activeSkill = skills.find((item) => item.id === choice.skill) ?? null;
     } catch (error) {
       logger.warn({ error }, "orchestrator: intent decode failed");
     }
 
-    const classification = parsed.success ? parsed.data : (state.intent ?? { intent: "other" as const });
+    const fallback = readSkills ? null : state.intent;
+    const classification = parsed.success ? parsed.data : (fallback ?? { intent: "other" as const });
     if (!parsed.success) {
       logger.warn({ fallback: classification }, "orchestrator: intent classification failed; keeping previous intent");
     }
@@ -125,7 +136,7 @@ export function getOrchestratorNode(modelConfig: ModelConfig, routes: Partial<Re
     // checkpointed state (a later plain-text turn must not re-persist the old
     // draft over the runner's manual edits).
     return new Command({
-      update: { intent: classification, llmCalls: 1, raceStrategy: null },
+      update: { intent: classification, llmCalls: 1, raceStrategy: null, activeSkill },
       goto,
     });
   };

@@ -4,14 +4,15 @@ import { buildChatModel } from "@stride/common";
 import { easyMidOfPaceZones } from "@stride/contract";
 import { type CoachAgentConfig, getAgentConfig } from "../config/config.js";
 import type { DataProvider } from "../data/dataProvider.js";
-import type { ActivityFeelWriter } from "../tools/feel.js";
-import type { RaceTargetBindingGateway } from "../tools/raceStrategyContext.js";
+import type { CoachAgentOptions } from "./coachAgent.js";
 import { getCustomWorkoutAgent } from "./custom_workout/agent.js";
 import { type CalibrationResolver, type ListCustomSessionsResolver, makeCustomWorkoutNode } from "./custom_workout/node.js";
 import { normalizeMessageContent } from "./messages.js";
 import { getOrchestratorNode } from "./orchestrator.js";
 import { getOtherAgent } from "./other/agent.js";
 import { getQaAgent } from "./qa/agent.js";
+import { makeSkillQaNode } from "./qa/skillAgent.js";
+import type { ReadActiveSkills } from "./qa/skillCatalog.js";
 import { getRaceStrategyAgent } from "./race_strategy/agent.js";
 import { raceStrategyViewReply, readRaceStrategyHandoff } from "./race_strategy/handoff.js";
 import { makeRaceStrategyNode } from "./race_strategy/node.js";
@@ -56,8 +57,7 @@ export function getAgentNode(
   agentName: string,
   config: CoachAgentConfig,
   dataProvider: DataProvider,
-  feelWriter?: ActivityFeelWriter,
-  raceTargetGateway?: RaceTargetBindingGateway,
+  options: CoachAgentOptions & { readSkills?: ReadActiveSkills } = {},
 ): GraphNode<typeof AgentsState> {
   if (agentName === "orchestrator") {
     const agentConfig = getAgentConfig(config, "orchestrator");
@@ -73,19 +73,20 @@ export function getAgentNode(
       workout_manage: "workout_manage",
       other: "qa",
     };
-    return getOrchestratorNode(agentConfig, routes);
+    return getOrchestratorNode(agentConfig, routes, options.readSkills);
   }
 
   if (agentName === "qa") {
     const agentConfig = getAgentConfig(config, "qa");
-    const qaAgent = getQaAgent(dataProvider, agentConfig, feelWriter) as unknown as InnerAgent;
+    if (options.readSkills) return makeSkillQaNode(dataProvider, agentConfig);
+    const qaAgent = getQaAgent(dataProvider, agentConfig, options.activityFeelWriter) as unknown as InnerAgent;
     return makeAgentNode(qaAgent, projectQaReply);
   }
 
   if (agentName === "race_strategy") {
     const agentConfig = getAgentConfig(config, "race_strategy");
-    const raceAgent = getRaceStrategyAgent(dataProvider, agentConfig, raceTargetGateway);
-    return makeRaceStrategyNode(raceAgent, raceTargetGateway);
+    const raceAgent = getRaceStrategyAgent(dataProvider, agentConfig, options.raceTargetGateway);
+    return makeRaceStrategyNode(raceAgent, options.raceTargetGateway);
   }
 
   if (agentName === "custom_workout") {
