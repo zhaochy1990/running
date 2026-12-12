@@ -42,6 +42,7 @@ func (s *Service) Router(admin gin.HandlerFunc, adminID func(*gin.Context) strin
 		group.PUT(path+"/:id", func(c *gin.Context) { s.save(c, kind, adminID(c)) })
 		group.POST(path+"/:id/publish", func(c *gin.Context) { s.publish(c, kind, adminID(c)) })
 	}
+	group.POST("/tools/versions", s.toolVersions)
 	group.GET("/tool-templates", func(c *gin.Context) { c.JSON(200, ToolTemplates()) })
 	group.POST("/tool-trials", func(c *gin.Context) {
 		var req TrialRequest
@@ -140,6 +141,37 @@ func (s *Service) version(c *gin.Context, kind string) {
 		return
 	}
 	c.JSON(200, record)
+}
+
+func (s *Service) toolVersions(c *gin.Context) {
+	var versions []storage.GatewayToolVersion
+	if !readJSON(c, &versions) {
+		return
+	}
+	if versions == nil || len(versions) > maxSkillToolDependencies {
+		c.JSON(400, gin.H{"error": "invalid_tool_versions"})
+		return
+	}
+	for _, version := range versions {
+		if !idPattern.MatchString(version.ToolID) || version.Version == 0 || version.Version >= 1<<53 {
+			c.JSON(400, gin.H{"error": "invalid_tool_version"})
+			return
+		}
+	}
+	rows, err := s.store.GatewayPublishedToolVersions(c.Request.Context(), versions)
+	if err != nil {
+		writeStorageError(c, err)
+		return
+	}
+	type item struct {
+		storage.GatewayToolVersion
+		Config json.RawMessage `json:"config"`
+	}
+	items := make([]item, len(rows))
+	for i, row := range rows {
+		items[i] = item{GatewayToolVersion: versions[i], Config: row.Config}
+	}
+	c.JSON(200, items)
 }
 
 func (s *Service) save(c *gin.Context, kind, actor string) {

@@ -9,20 +9,23 @@ export async function runGatewaySkill({ skill, question, context: { user_id, as_
   const references = new Map(
     skill.references.filter((path) => path.startsWith("references/") && Object.hasOwn(skill.files, path)).map((path) => [path, skill.files[path]]),
   );
+  const versions = [];
+  for (const { available, tool_id, version, access } of skill.dependencies) {
+    if (!available) continue;
+    if (access !== "read") throw new Error(`Skill tool ${tool_id}@${version} is not read-only`);
+    versions.push({ tool_id, version });
+  }
+  const contracts = versions.length ? await gateway("/tools/versions", versions) : [];
+  if (!Array.isArray(contracts) || contracts.length !== versions.length) throw new Error("Unexpected published tool contracts");
   const tools = new Map(
-    await Promise.all(
-      skill.dependencies
-        .filter(({ available }) => available)
-        .map(async ({ tool_id, version, access }) => {
-          if (access !== "read") throw new Error(`Skill tool ${tool_id}@${version} is not read-only`);
-          const record = await gateway(`/tools/${tool_id}/versions/${version}`);
-          const config = record.config;
-          if (!record.published_at || record.revision !== version || config?.access !== "read" || config.input_schema?.type !== "object") {
-            throw new Error(`Unexpected published tool contract for ${tool_id}@${version}`);
-          }
-          return [tool_id, { version, config }];
-        }),
-    ),
+    versions.map(({ tool_id, version }, index) => {
+      const contract = contracts[index];
+      const config = contract?.config;
+      if (contract?.tool_id !== tool_id || contract.version !== version || config?.access !== "read" || config.input_schema?.type !== "object") {
+        throw new Error(`Unexpected published tool contract for ${tool_id}@${version}`);
+      }
+      return [tool_id, { version, config }];
+    }),
   );
   const toolDefinitions = Array.from(tools, ([name, { config }]) => ({
     type: "function",

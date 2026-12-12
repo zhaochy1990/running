@@ -102,6 +102,40 @@ func (s *Store) GatewayConfig(ctx context.Context, kind, id string, revision uin
 	return result, gatewayLookupError(err)
 }
 
+type GatewayToolVersion struct {
+	ToolID  string `json:"tool_id"`
+	Version uint64 `json:"version"`
+}
+
+func (s *Store) GatewayPublishedToolVersions(ctx context.Context, versions []GatewayToolVersion) ([]GatewayRevision, error) {
+	results := make([]GatewayRevision, len(versions))
+	if len(versions) == 0 {
+		return results, nil
+	}
+	pairs := make([][]any, 0, len(versions))
+	for _, version := range versions {
+		pairs = append(pairs, []any{version.ToolID, version.Version})
+	}
+	var rows []GatewayRevision
+	if err := s.db.WithContext(ctx).Select("id", "revision", "config").
+		Where("kind = ? AND published_at IS NOT NULL AND (id, revision) IN ?", "tool", pairs).
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	byVersion := make(map[GatewayToolVersion]GatewayRevision, len(rows))
+	for _, row := range rows {
+		byVersion[GatewayToolVersion{ToolID: row.ID, Version: row.Revision}] = row
+	}
+	for i, version := range versions {
+		row, found := byVersion[version]
+		if !found {
+			return nil, ErrGatewayNotFound
+		}
+		results[i] = row
+	}
+	return results, nil
+}
+
 func gatewayLookupError(err error) error {
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return ErrGatewayNotFound
