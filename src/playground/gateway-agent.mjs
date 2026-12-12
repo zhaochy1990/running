@@ -1,3 +1,4 @@
+import { existsSync, realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { runGatewaySkill } from "./run-gateway-skill.mjs";
 
@@ -134,7 +135,8 @@ const username = "";
 const password = "";
 const question = "我上周日跑的怎么样？";
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+const entry = process.argv[1];
+if (entry && existsSync(entry) && import.meta.url === pathToFileURL(realpathSync(entry)).href) {
   const {
     STRIDE_ADMIN_ORIGIN = "https://admin.stride-running.cn",
     STRIDE_ADMIN_CLIENT_ID = "app_34d7a7c6b07f418b90734beb",
