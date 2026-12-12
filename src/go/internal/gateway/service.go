@@ -98,6 +98,8 @@ type execution struct {
 	TrialRequest
 	actor, turnID, entryPoint, asof string
 	sourceVersion                   uint64
+	skillID                         string
+	skillVersion                    uint64
 }
 
 func (s *Service) execute(ctx context.Context, request execution) (result, int) {
@@ -105,6 +107,7 @@ func (s *Service) execute(ctx context.Context, request execution) (result, int) 
 		ID: uuid.NewString(), ToolID: request.ToolID, ToolVersion: request.ToolVersion,
 		DraftRevision: request.DraftRevision, DataSourceID: request.DataSourceID,
 		EntryPoint: request.entryPoint, ActorID: request.actor, TurnID: request.turnID,
+		SkillID: request.skillID, SkillVersion: request.skillVersion,
 		StartedAt: time.Now().UTC(), Outcome: "started", Validation: "not_checked",
 	}
 	if err := s.store.StartGatewayCall(ctx, call); err != nil {

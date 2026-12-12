@@ -65,7 +65,7 @@ test("authenticated skill trial isolates references and gates a reply on validat
       calls += 1;
       assert.equal(url, `http://stride-gateway:8080/internal/coach/skill-trials/${trial.trial_id}/tool-calls`);
       assert.equal(new Headers(init?.headers).get("x-skill-trial-token"), trial.tool_token);
-      assert.deepEqual(JSON.parse(String(init?.body)), { tool_id: "get_daily_recovery", tool_version: 2, input: {} });
+      assert.deepEqual(JSON.parse(String(init?.body)), { skill_id: "recovery", skill_version: 0, tool_id: "get_daily_recovery", tool_version: 2, input: {} });
       return Response.json({
         call_id: `call-${calls}`, tool_id: "get_daily_recovery", tool_version: 2,
         outcome, output_validation: outcome === "empty" ? "valid" : "not_checked", output: [],
@@ -84,13 +84,176 @@ test("authenticated skill trial isolates references and gates a reply on validat
   const success = await response.json() as SkillTrialReply;
   assert.equal(success.outcome, "ok");
   assert.equal(success.reply, "该测试日没有恢复数据。");
-  assert.deepEqual(success.evidence, [{ tool_id: "get_daily_recovery", version: 2, status: "satisfied", call_id: "call-1" }]);
+  assert.deepEqual(success.packs, [
+    { skill_id: "recovery", draft_revision: 1, evidence: [{ tool_id: "get_daily_recovery", version: 2, status: "satisfied", call_id: "call-1" }] },
+  ]);
 
   outcome = "upstream_error";
   const failed = await (await request()).json() as SkillTrialReply;
   assert.equal(failed.outcome, "evidence_incomplete");
   assert.notEqual(failed.reply, success.reply);
-  assert.equal(failed.evidence[0]?.status, "failed");
+  assert.equal(failed.packs[0]?.evidence[0]?.status, "failed");
   assert.equal(failed.trace[0]?.call_id, "call-2");
+  assert.equal(failed.trace[0]?.skill_id, "recovery");
+  assert.equal(failed.trace[0]?.skill_version, 0);
   assert.equal(calls, 2);
+});
+
+test("nested skill trial executes sub packs on demand and aggregates their evidence", async () => {
+  const recoveryTool = {
+    tool_id: "get_daily_recovery", version: 2, description: "恢复日序列", input_schema: { type: "object", properties: {} },
+  };
+  const activityTool = {
+    tool_id: "get_activity_details", version: 1, description: "活动详情", input_schema: { type: "object", properties: {} },
+  };
+  const digestOf = (skillId: string) => String(skillId.length % 10).repeat(64);
+  const snapshotOf = (skillId: string, name: string, markdown: string, extra: Record<string, unknown> = {}) => ({
+    skill_id: skillId, version: 1, digest: digestOf(skillId), name, summary: `${name}摘要`,
+    files: { "SKILL.md": markdown }, references: [], required_evidence: [], dependencies: [], ...extra,
+  });
+  const parent = snapshotOf("training-week", "训练周复盘", "# 训练周复盘", {
+    skill_dependencies: [{ skill_id: "run-review", version: 1, digest: digestOf("run-review") }],
+  });
+  const runReview = snapshotOf("run-review", "跑步复盘", "# 跑步复盘", {
+    required_evidence: ["get_activity_details"],
+    dependencies: [{ tool_id: "get_activity_details", version: 1, required: true, available: true, access: "read" }],
+    skill_dependencies: [{ skill_id: "recovery", version: 1, digest: digestOf("recovery") }],
+  });
+  const recovery = snapshotOf("recovery", "恢复分析", "# 恢复分析", {
+    required_evidence: ["get_daily_recovery"],
+    dependencies: [{ tool_id: "get_daily_recovery", version: 2, required: true, available: true, access: "read" }],
+  });
+  const trial = {
+    trial_id: "ea887cbc-173b-495c-877b-bbf60916c756",
+    tool_token: "c".repeat(64),
+    question: "这周训练和恢复怎么样？",
+    context: { user_id: "ddda710b-51b0-4d93-bc91-3090bf59c99f", as_of: "2026-12-10" },
+    snapshot: parent,
+    tools: [],
+    sub_skills: [
+      { snapshot: runReview, tools: [activityTool] },
+      { snapshot: recovery, tools: [recoveryTool] },
+    ],
+  };
+
+  const script: Record<string, { name: string; args: Record<string, unknown> }[]> = {
+    "训练周复盘": [
+      { name: "run-review", args: { question: "复盘最近的跑步" } },
+    ],
+    "跑步复盘": [
+      { name: "recovery", args: { question: "恢复情况如何" } },
+      { name: "get_activity_details", args: { labelId: "run-1" } },
+    ],
+    "恢复分析": [
+      { name: "get_daily_recovery", args: {} },
+    ],
+  };
+  const replies: Record<string, string> = {
+    "训练周复盘": "本周训练质量稳定，恢复情况正常。",
+    "跑步复盘": "最近一次跑步完成质量良好。",
+    "恢复分析": "恢复数据正常。",
+  };
+  const model = new ChatOpenAI({
+    model: "trial-test", apiKey: "fixture", maxRetries: 0,
+    configuration: {
+      fetch: async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as {
+          messages: { role: string; content: string }[];
+          tools: { function: { name: string } }[];
+        };
+        const system = body.messages.find((message) => message.role === "system")?.content ?? "";
+        const pack = Object.keys(script).find((name) => system.includes(`# ${name}`)) ?? "";
+        const toolMessages = body.messages.filter((message) => message.role === "tool");
+        if (pack === "跑步复盘") {
+          assert.deepEqual(body.tools.map(({ function: tool }) => tool.name), ["get_activity_details", "recovery"]);
+        } else if (pack === "训练周复盘") {
+          assert.deepEqual(body.tools.map(({ function: tool }) => tool.name), ["run-review"]);
+        }
+        const next = script[pack]?.[toolMessages.length];
+        const message = next
+          ? {
+              role: "assistant", content: null,
+              tool_calls: [{ id: `${pack}-${toolMessages.length}`, type: "function", function: { name: next.name, arguments: JSON.stringify(next.args) } }],
+            }
+          : { role: "assistant", content: replies[pack] };
+        return Response.json({
+          id: "completion", object: "chat.completion", created: 1, model: "trial-test",
+          choices: [{ index: 0, message, finish_reason: next ? "tool_calls" : "stop" }],
+        });
+      },
+    },
+  });
+
+  const toolCalls: { skillId: string; skillVersion: number; toolId: string; toolVersion: number }[] = [];
+  let activityOutcome = "ok";
+  const app = new Hono<AuthEnv>();
+  registerSkillTrialRoutes(app, {
+    token: "trial-secret",
+    gatewayUrl: "http://stride-gateway:8080",
+    run: createSkillTrialRunner(model),
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      toolCalls.push({ skillId: String(body.skill_id), skillVersion: Number(body.skill_version), toolId: String(body.tool_id), toolVersion: Number(body.tool_version) });
+      assert.equal(url, "http://stride-gateway:8080/internal/coach/skill-trials/ea887cbc-173b-495c-877b-bbf60916c756/tool-calls");
+      assert.equal(new Headers(init?.headers).get("x-skill-trial-token"), trial.tool_token);
+      if (body.tool_id === "get_activity_details" && activityOutcome !== "ok") {
+        return Response.json({ error: "upstream_error" }, { status: 502 });
+      }
+      return Response.json({
+        call_id: `call-${toolCalls.length}`, tool_id: body.tool_id, tool_version: body.tool_version,
+        outcome: "ok", output_validation: "valid", output: { labelId: "run-1" },
+      });
+    },
+  });
+  const request = () =>
+    app.request("/api/internal/coach/skill-trials", {
+      method: "POST", headers: { "content-type": "application/json", "x-internal-token": "trial-secret" }, body: JSON.stringify(trial),
+    });
+
+  const response = await request();
+  assert.equal(response.status, 200);
+  const success = await response.json() as SkillTrialReply;
+  assert.equal(success.outcome, "ok");
+  assert.equal(success.reply, "本周训练质量稳定，恢复情况正常。");
+  assert.deepEqual(toolCalls, [
+    { skillId: "recovery", skillVersion: 1, toolId: "get_daily_recovery", toolVersion: 2 },
+    { skillId: "run-review", skillVersion: 1, toolId: "get_activity_details", toolVersion: 1 },
+  ]);
+  assert.deepEqual(success.packs, [
+    { skill_id: "training-week", version: 1, evidence: [] },
+    { skill_id: "run-review", version: 1, evidence: [{ tool_id: "get_activity_details", version: 1, status: "satisfied", call_id: "call-2" }] },
+    { skill_id: "recovery", version: 1, evidence: [{ tool_id: "get_daily_recovery", version: 2, status: "satisfied", call_id: "call-1" }] },
+  ]);
+  assert.deepEqual(success.trace.map((entry) => [entry.skill_id, entry.skill_version, entry.tool_id]), [
+    ["recovery", 1, "get_daily_recovery"],
+    ["run-review", 1, "get_activity_details"],
+  ]);
+
+  activityOutcome = "upstream_error";
+  const failed = await (await request()).json() as SkillTrialReply;
+  assert.equal(failed.outcome, "evidence_incomplete");
+  assert.equal(failed.reply, "本轮缺少必需证据，无法完成此回答。请查看证据状态和工具调用记录。");
+  assert.equal(failed.packs.find((pack) => pack.skill_id === "run-review")?.evidence[0]?.status, "failed");
+});
+
+test("nested skill trial rejects envelopes whose skill dependencies do not resolve", async () => {
+  const parent = {
+    skill_id: "training-week", version: 1, digest: "d".repeat(64), name: "训练周复盘", summary: "汇总",
+    files: { "SKILL.md": "# 训练周" }, references: [], required_evidence: [], dependencies: [],
+    skill_dependencies: [{ skill_id: "ghost", version: 1, digest: "e".repeat(64) }],
+  };
+  const trial = {
+    trial_id: "ea887cbc-173b-495c-877b-bbf60916c756", tool_token: "c".repeat(64),
+    question: "这周怎么样？", context: { user_id: "ddda710b-51b0-4d93-bc91-3090bf59c99f", as_of: "2026-12-10" },
+    snapshot: parent, tools: [], sub_skills: [],
+  };
+  const model = new ChatOpenAI({ model: "trial-test", apiKey: "fixture", maxRetries: 0 });
+  const app = new Hono<AuthEnv>();
+  registerSkillTrialRoutes(app, {
+    token: "trial-secret", gatewayUrl: "http://stride-gateway:8080", run: createSkillTrialRunner(model),
+  });
+  const response = await app.request("/api/internal/coach/skill-trials", {
+    method: "POST", headers: { "content-type": "application/json", "x-internal-token": "trial-secret" }, body: JSON.stringify(trial),
+  });
+  assert.equal(response.status, 400);
 });
