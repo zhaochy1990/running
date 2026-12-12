@@ -3,6 +3,7 @@ import type { BaseCheckpointSaver, BaseStore } from "@langchain/langgraph-checkp
 import { getLogger } from "@stride/common";
 import { type CoachAgentConfig, getAgentConfig } from "../config/config.js";
 import type { DataProvider } from "../data/dataProvider.js";
+import type { SkillPackReader } from "../skills-runtime/activePack.js";
 import type { ActivityFeelWriter } from "../tools/feel.js";
 import type { RaceTargetBindingGateway } from "../tools/raceStrategyContext.js";
 import { getAgentNode, makeAgentNode } from "./agents.js";
@@ -24,6 +25,7 @@ export interface CoachAgentOptions {
   activityFeelWriter?: ActivityFeelWriter;
   /** #891 聊天内绑赛的 per-thread race target 持久化 seam；缺省时 bind_race_target 不可用。 */
   raceTargetGateway?: RaceTargetBindingGateway;
+  skillPacks?: SkillPackReader;
 }
 
 export interface CoachAgent {
@@ -44,10 +46,10 @@ export async function createCoachAgent(dataProvider: DataProvider, config: Coach
   const strengthReview = getStrengthReviewAgent(dataProvider, getAgentConfig(config, "qa"));
 
   const graph = new StateGraph(AgentsState)
-    .addNode("orchestrator", getAgentNode("orchestrator", config, dataProvider), {
+    .addNode("orchestrator", getAgentNode("orchestrator", config, dataProvider, undefined, undefined, options.skillPacks), {
       ends: ["qa", "training", "race_strategy", "custom_workout", "workout_manage"],
     })
-    .addNode("qa", getAgentNode("qa", config, dataProvider, options.activityFeelWriter), { ends: ["race_strategy", END] })
+    .addNode("qa", getAgentNode("qa", config, dataProvider, options.activityFeelWriter, undefined, options.skillPacks), { ends: ["race_strategy", END] })
     .addNode("training", trainingNode)
     .addNode("race_strategy", getAgentNode("race_strategy", config, dataProvider, undefined, options.raceTargetGateway))
     .addNode("custom_workout", getAgentNode("custom_workout", config, dataProvider))

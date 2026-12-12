@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { CoordinatedTurnRunner } from "../src/turn/coordinator.js";
 import { TurnConflictError } from "../src/turn/errors.js";
+import type { SkillBinding } from "@stride/coach-agent";
 import type { TurnReceipt } from "../src/turn/receipt.js";
 import type { ThreadLock, TurnReceiptStore, TurnRecovery } from "../src/turn/receiptStore.js";
 
@@ -74,6 +75,39 @@ test("fingerprints are stable across object key order", () => {
     target: { folder: "W1", kind: "week" },
   });
   assert.equal(left, right);
+});
+
+test("a new turn pins the effective skill binding, a resumed turn reuses the pinned one and a replay resolves nothing", async () => {
+  const receipts = new MemoryReceipts();
+  const first = { version: "a".repeat(64), skills: [{ id: "run-review", version: 1 }] };
+  const resumed = { version: "c".repeat(64), skills: [{ id: "run-review", version: 1 }, { id: "training-status", version: 2 }] };
+  let current = first;
+  let resolutions = 0;
+  const runner = new CoordinatedTurnRunner(receipts, new MemoryThreadLock(), {
+    resolve: async () => {
+      resolutions += 1;
+      return current;
+    },
+  });
+  const seen: Array<SkillBinding | undefined> = [];
+  await runner.run({ threadId: "thread", clientTurnId: "first", fingerprint: "a" }, async (_resume, turn) => {
+    seen.push(turn.binding);
+    return { answer: 1 };
+  });
+  current = { version: "b".repeat(64), skills: [{ id: "run-review", version: 2 }] };
+  receipts.recovery = { kind: "incomplete", fingerprint: "b", binding: resumed };
+  let resumedFromCheckpoint = false;
+  await runner.run({ threadId: "thread", clientTurnId: "second", fingerprint: "b" }, async (resume, turn) => {
+    resumedFromCheckpoint = resume;
+    seen.push(turn.binding);
+    return { answer: 2 };
+  });
+  await runner.run({ threadId: "thread", clientTurnId: "first", fingerprint: "a" }, async () => {
+    throw new Error("a replay must not invoke the coach");
+  });
+  assert.deepEqual(seen, [first, resumed]);
+  assert.equal(resumedFromCheckpoint, true);
+  assert.equal(resolutions, 1);
 });
 
 class MemoryThreadLock implements ThreadLock {

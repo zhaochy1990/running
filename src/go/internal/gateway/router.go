@@ -97,12 +97,17 @@ func (s *Service) callFromCoach(c *gin.Context) {
 			return
 		}
 	}
+	if (req.SkillID == "") != (req.SkillVersion == 0) || (req.SkillID != "" && !idPattern.MatchString(req.SkillID)) {
+		c.JSON(400, gin.H{"error": "invalid_coach_request"})
+		return
+	}
 	trial := TrialRequest{
 		DataSourceID: s.config.CoachSource, ToolID: req.ToolID, ToolVersion: req.ToolVersion,
 		Context: map[string]any{"user_id": req.ContextRef.UserID}, Input: req.Input,
 	}
 	out, status := s.execute(c.Request.Context(), execution{
 		TrialRequest: trial, actor: req.ContextRef.UserID, turnID: req.TurnID, entryPoint: "coach", asof: req.ContextRef.AsOf,
+		skillID: req.SkillID, skillVersion: req.SkillVersion,
 	})
 	c.JSON(status, out)
 }

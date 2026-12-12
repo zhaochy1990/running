@@ -1,6 +1,7 @@
 import type { Pool } from "mysql2/promise";
 import type { MySqlConfig } from "../dto/config.js";
 import { CoordinatedTurnRunner } from "../turn/coordinator.js";
+import type { TurnBindingSource } from "../turn/receiptStore.js";
 import { MySqlSaver } from "./checkpointer.js";
 import { MySqlLotteryStore } from "./lottery.js";
 import { MySqlLotteryFunnelStore } from "./lotteryFunnel.js";
@@ -29,7 +30,10 @@ export interface Persistence {
   close(): Promise<void>;
 }
 
-export async function createPersistence(config: MySqlConfig, options: { turnLockWaitSeconds: number }): Promise<Persistence> {
+export async function createPersistence(
+  config: MySqlConfig,
+  options: { turnLockWaitSeconds: number; skillBindings?: TurnBindingSource },
+): Promise<Persistence> {
   await ensureDatabase(config);
   const pool = createPool(config);
   try {
@@ -57,7 +61,7 @@ export async function createPersistence(config: MySqlConfig, options: { turnLock
       lotteryStaff,
       lotteryFunnel,
       threadRaceTargets,
-      turnCoordinator: new CoordinatedTurnRunner(turnReceipts, new MySqlThreadLock(config, options.turnLockWaitSeconds)),
+      turnCoordinator: new CoordinatedTurnRunner(turnReceipts, new MySqlThreadLock(config, options.turnLockWaitSeconds), options.skillBindings),
       pool,
       close: () => pool.end(),
     };

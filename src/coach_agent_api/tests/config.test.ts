@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -253,6 +254,47 @@ test("rejects more than one JWT key source", () => {
       );
     },
   );
+});
+
+test("QA skill versions name the published packs a chat turn may load, keyed by a digest of the assignment", () => {
+  withConfigRepo({ "coach-api.yaml": BASE_YAML }, (root) => {
+    const env = (versions: string) => ({
+      STRIDE_COACH_ENV: "dev",
+      STRIDE_COACH_TOOL_GATEWAY_URL: "http://stride-gateway:8080",
+      STRIDE_COACH_TOOL_GATEWAY_TOKEN: "fixture",
+      STRIDE_COACH_QA_SKILL_VERSIONS: versions,
+    });
+    const config = loadApiConfig({ configFiles: apiConfigFiles(root, "dev"), env: env('{"training-status":1,"run-review":2}') });
+    assert.deepEqual(config.qaSkills, {
+      version: createHash("sha256").update(JSON.stringify([{ id: "run-review", version: 2 }, { id: "training-status", version: 1 }])).digest("hex"),
+      skills: [
+        { id: "run-review", version: 2 },
+        { id: "training-status", version: 1 },
+      ],
+    });
+    const reordered = loadApiConfig({ configFiles: apiConfigFiles(root, "dev"), env: env('{"run-review":2, "training-status": 1}') });
+    assert.equal(reordered.qaSkills?.version, config.qaSkills?.version);
+    const nextRelease = loadApiConfig({ configFiles: apiConfigFiles(root, "dev"), env: env('{"training-status":1,"run-review":3}') });
+    assert.notEqual(nextRelease.qaSkills?.version, config.qaSkills?.version);
+    assert.equal(loadApiConfig({ configFiles: apiConfigFiles(root, "dev"), env: { STRIDE_COACH_ENV: "dev" } }).qaSkills, undefined);
+  });
+});
+
+test("QA skill versions must name at least one published pack and require the Gateway", () => {
+  withConfigRepo({ "coach-api.yaml": BASE_YAML }, (root) => {
+    const gateway = { STRIDE_COACH_TOOL_GATEWAY_URL: "http://stride-gateway:8080", STRIDE_COACH_TOOL_GATEWAY_TOKEN: "fixture" };
+    for (const invalid of ["{", "[]", "{}", '{"run-review":0}', '{"run-review":"2"}', '{"Run-Review":2}']) {
+      assert.throws(
+        () => loadApiConfig({ configFiles: apiConfigFiles(root, "dev"), env: { STRIDE_COACH_ENV: "dev", ...gateway, STRIDE_COACH_QA_SKILL_VERSIONS: invalid } }),
+        /qa_skills\.versions must be a non-empty JSON object/,
+        invalid,
+      );
+    }
+    assert.throws(
+      () => loadApiConfig({ configFiles: apiConfigFiles(root, "dev"), env: { STRIDE_COACH_ENV: "dev", STRIDE_COACH_QA_SKILL_VERSIONS: '{"run-review":2}' } }),
+      /qa_skills\.versions requires tool_gateway/,
+    );
+  });
 });
 
 function withConfigRepo(files: Record<string, string>, run: (root: string) => void): void {

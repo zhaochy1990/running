@@ -1,6 +1,11 @@
+import type { SkillBinding } from "@stride/coach-agent";
 import type { TurnReceipt } from "./receipt.js";
 
-export type TurnRecovery = { kind: "complete"; receipt: TurnReceipt } | { kind: "incomplete"; fingerprint: string };
+export type TurnRecovery = { kind: "complete"; receipt: TurnReceipt } | { kind: "incomplete"; fingerprint: string; binding?: SkillBinding };
+
+export interface TurnBindingSource {
+  resolve(): Promise<SkillBinding | undefined>;
+}
 
 export interface TurnReceiptStore {
   get(threadId: string, clientTurnId: string): Promise<TurnReceipt | undefined>;
