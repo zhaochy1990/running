@@ -40,6 +40,8 @@ type GatewayCall struct {
 	DataSourceID  string    `json:"data_source_id" gorm:"size:64;not null"`
 	SourceVersion uint64    `json:"data_source_version,omitempty" gorm:"not null"`
 	EntryPoint    string    `json:"entry_point" gorm:"size:16;not null"`
+	SkillID       string    `json:"skill_id,omitempty" gorm:"size:64"`
+	SkillVersion  uint64    `json:"skill_version,omitempty" gorm:"not null;default:0"`
 	ActorID       string    `json:"actor_id,omitempty" gorm:"size:191;not null"`
 	TurnID        string    `json:"turn_id,omitempty" gorm:"size:191;index;not null"`
 	StartedAt     time.Time `json:"started_at" gorm:"index;not null"`

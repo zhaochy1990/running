@@ -107,10 +107,13 @@ export {
 } from "./graph/rolling/index.js";
 export {
   createSkillTrialRunner,
+  type SkillPackExecution,
   type SkillSnapshot,
   type SkillTrialEnvelope,
+  type SkillTrialEvidence,
   type SkillTrialReply,
   type SkillTrialRunner,
+  type SkillTrialTool,
   type SkillTrialToolResult,
   skillSnapshotSchema,
   skillTrialEnvelopeSchema,

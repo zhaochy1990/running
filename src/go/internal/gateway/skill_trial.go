@@ -21,7 +21,7 @@ import (
 )
 
 const skillTrialSource = "testing"
-const maxSkillTrialCalls = 24
+const maxSkillTrialCalls = 48
 const maxSkillTrialEnvelope = 2 << 20
 
 type skillTrialContext struct {
@@ -44,13 +44,41 @@ type skillTrialTool struct {
 	InputSchema json.RawMessage `json:"input_schema"`
 }
 
+type skillSubSkillDelegate struct {
+	Snapshot skillSnapshot    `json:"snapshot"`
+	Tools    []skillTrialTool `json:"tools"`
+}
+
 type skillTrialDelegate struct {
-	TrialID   string            `json:"trial_id"`
-	ToolToken string            `json:"tool_token"`
-	Snapshot  skillSnapshot     `json:"snapshot"`
-	Question  string            `json:"question"`
-	Context   skillTrialContext `json:"context"`
-	Tools     []skillTrialTool  `json:"tools"`
+	TrialID   string                  `json:"trial_id"`
+	ToolToken string                  `json:"tool_token"`
+	Snapshot  skillSnapshot           `json:"snapshot"`
+	Question  string                  `json:"question"`
+	Context   skillTrialContext       `json:"context"`
+	Tools     []skillTrialTool        `json:"tools"`
+	SubSkills []skillSubSkillDelegate `json:"sub_skills"`
+}
+
+type skillToolPin struct {
+	ToolID  string `json:"tool_id"`
+	Version uint64 `json:"version"`
+}
+
+type skillRefPin struct {
+	SkillID       string `json:"skill_id"`
+	Version       uint64 `json:"version,omitempty"`
+	DraftRevision uint64 `json:"draft_revision,omitempty"`
+}
+
+func (pin skillRefPin) key() string {
+	if pin.Version > 0 {
+		return fmt.Sprintf("%s@%d", pin.SkillID, pin.Version)
+	}
+	return fmt.Sprintf("%s@draft-%d", pin.SkillID, pin.DraftRevision)
+}
+
+func skillSnapshotRefKey(snapshot skillSnapshot) string {
+	return skillRefPin{SkillID: snapshot.SkillID, Version: snapshot.Version, DraftRevision: snapshot.DraftRevision}.key()
 }
 
 type skillEvidence struct {
@@ -58,6 +86,21 @@ type skillEvidence struct {
 	Version uint64 `json:"version"`
 	Status  string `json:"status"`
 	CallID  string `json:"call_id,omitempty"`
+}
+
+type skillPackReport struct {
+	SkillID       string          `json:"skill_id"`
+	Version       uint64          `json:"version,omitempty"`
+	DraftRevision uint64          `json:"draft_revision,omitempty"`
+	Evidence      []skillEvidence `json:"evidence"`
+}
+
+type skillPackRun struct {
+	SkillID       string          `json:"skill_id"`
+	Version       uint64          `json:"version,omitempty"`
+	DraftRevision uint64          `json:"draft_revision,omitempty"`
+	Digest        string          `json:"digest"`
+	Evidence      []skillEvidence `json:"evidence"`
 }
 
 type skillTrialResult struct {
@@ -72,7 +115,7 @@ type skillTrialResult struct {
 	Outcome       string                `json:"outcome"`
 	Error         string                `json:"error,omitempty"`
 	DurationMS    int64                 `json:"duration_ms"`
-	Evidence      []skillEvidence       `json:"evidence"`
+	Packs         []skillPackRun        `json:"packs"`
 	Trace         []storage.GatewayCall `json:"trace"`
 	Issues        []skillIssue          `json:"issues"`
 }
@@ -124,7 +167,12 @@ func (s *Service) startSkillTrial(c *gin.Context, actor string) {
 			return
 		}
 	}
-	tools, pins, scopeIssues, err := s.skillTrialTools(ctx, snapshot, actor, athlete.String())
+	chain, err := s.resolveSkillTrialChain(ctx, snapshot)
+	if err != nil {
+		writeStorageError(c, err)
+		return
+	}
+	tools, subSkills, toolPins, scopeIssues, err := s.skillTrialPackTools(ctx, chain, actor, athlete.String())
 	if err != nil {
 		writeStorageError(c, err)
 		return
@@ -152,10 +200,24 @@ func (s *Service) startSkillTrial(c *gin.Context, actor string) {
 		return
 	}
 	token := hex.EncodeToString(tokenBytes)
-	delegate := skillTrialDelegate{uuid.NewString(), token, snapshot, question, request.Context, tools}
+	refPins := make([]skillRefPin, 0, len(chain))
+	for _, pack := range chain {
+		refPins = append(refPins, skillRefPin{SkillID: pack.SkillID, Version: pack.Version, DraftRevision: pack.DraftRevision})
+	}
+	delegate := skillTrialDelegate{uuid.NewString(), token, snapshot, question, request.Context, tools, subSkills}
 	raw, err := json.Marshal(delegate)
 	if err != nil || len(raw) > maxSkillTrialEnvelope {
 		c.JSON(422, gin.H{"error": "skill_trial_too_large", "detail": "试跑包与工具定义合计不能超过 2 MiB"})
+		return
+	}
+	pins, err := json.Marshal(toolPins)
+	if err != nil {
+		writeStorageError(c, err)
+		return
+	}
+	refs, err := json.Marshal(refPins)
+	if err != nil {
+		writeStorageError(c, err)
 		return
 	}
 	now := time.Now().UTC()
@@ -163,13 +225,13 @@ func (s *Service) startSkillTrial(c *gin.Context, actor string) {
 		ID: delegate.TrialID, TokenDigest: skillTrialTokenDigest(token), ActorID: actor, AthleteID: athlete.String(),
 		AsOf: request.Context.AsOf, SkillID: snapshot.SkillID, SkillVersion: snapshot.Version,
 		DraftRevision: snapshot.DraftRevision, Digest: snapshot.Digest, SourceVersion: sourceRecord.Revision,
-		ToolVersions: pins, StartedAt: now, ExpiresAt: now.Add(75 * time.Second),
+		ToolVersions: pins, SkillRefs: refs, StartedAt: now, ExpiresAt: now.Add(75 * time.Second),
 	}
 	if err := s.store.StartGatewaySkillTrial(ctx, trial); err != nil {
 		writeStorageError(c, err)
 		return
 	}
-	reply, outcome := s.delegateSkillTrial(ctx, trial.ID, raw)
+	reply, outcome, packs := s.delegateSkillTrial(ctx, trial.ID, raw)
 	closed, cancel := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
 	defer cancel()
 	if err := s.store.FinishGatewaySkillTrial(closed, trial.ID); err != nil {
@@ -178,16 +240,24 @@ func (s *Service) startSkillTrial(c *gin.Context, actor string) {
 	trace, err := s.store.GatewaySkillTrialCalls(closed, trial.ID)
 	if err != nil {
 		slog.Error("could not read skill trial trace", "trial_id", trial.ID, "error", err)
-		reply, outcome = "", "audit_unavailable"
+		reply, outcome, packs = "", "audit_unavailable", nil
 	}
-	evidence, satisfied := skillTrialEvidence(snapshot, trace)
-	if (outcome == "ok" || outcome == "evidence_incomplete") && !satisfied {
-		reply, outcome = "本轮缺少必需证据，无法完成此回答。请查看证据状态和工具调用记录。", "evidence_incomplete"
+	if outcome == "ok" || outcome == "evidence_incomplete" {
+		if !validSkillPackReports(chain, packs) {
+			reply, outcome, packs = "", "invalid_coach_response", nil
+		}
+	}
+	runs, satisfied := []skillPackRun{}, false
+	if outcome == "ok" || outcome == "evidence_incomplete" {
+		runs, satisfied = skillTrialPackEvidence(chain, packs, trace)
+		if !satisfied {
+			reply, outcome = "本轮缺少必需证据，无法完成此回答。请查看证据状态和工具调用记录。", "evidence_incomplete"
+		}
 	}
 	res := skillTrialResult{
 		TrialID: trial.ID, SkillID: trial.SkillID, SkillVersion: trial.SkillVersion, DraftRevision: trial.DraftRevision,
 		Digest: trial.Digest, DataSourceID: skillTrialSource, SourceVersion: trial.SourceVersion,
-		Reply: reply, Outcome: outcome, DurationMS: time.Since(now).Milliseconds(), Evidence: evidence, Trace: trace, Issues: issues,
+		Reply: reply, Outcome: outcome, DurationMS: time.Since(now).Milliseconds(), Packs: runs, Trace: trace, Issues: issues,
 	}
 	if outcome != "ok" && outcome != "evidence_incomplete" {
 		res.Error = outcome
@@ -197,98 +267,183 @@ func (s *Service) startSkillTrial(c *gin.Context, actor string) {
 	c.JSON(200, res)
 }
 
-func (s *Service) skillTrialTools(ctx context.Context, snapshot skillSnapshot, actor, athlete string) ([]skillTrialTool, json.RawMessage, []skillIssue, error) {
-	tools := []skillTrialTool{}
-	pins := make(map[string]uint64)
-	issues := []skillIssue{}
-	for _, dep := range snapshot.Dependencies {
-		if !dep.Available {
-			continue
-		}
-		if !s.config.adminAllows(actor, skillTrialSource, dep.Access, athlete) {
-			severity := "warning"
-			if dep.Required {
-				severity = "error"
-			}
-			issues = append(issues, skillIssue{
-				"config.yaml", "trial_access_forbidden", "当前管理员没有测试工具权限: " + dep.ToolID, severity,
-			})
-			continue
-		}
-		record, err := s.store.GatewayConfig(ctx, toolKind, dep.ToolID, dep.Version, true)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		var contract Tool
-		if err := decodeJSON(bytes.NewReader(record.Config), &contract); err != nil {
-			return nil, nil, nil, err
-		}
-		if contract.Access != dep.Access {
-			return nil, nil, nil, fmt.Errorf("skill trial dependency access does not match published contract")
-		}
-		tools = append(tools, skillTrialTool{dep.ToolID, dep.Version, contract.Description, contract.InputSchema})
-		pins[dep.ToolID] = dep.Version
-	}
-	raw, err := json.Marshal(pins)
-	return tools, raw, issues, err
-}
-
-func skillTrialEvidence(snapshot skillSnapshot, trace []storage.GatewayCall) ([]skillEvidence, bool) {
-	pins := make(map[string]uint64)
-	for _, dep := range snapshot.Dependencies {
-		pins[dep.ToolID] = dep.Version
-	}
-	items := make([]skillEvidence, 0, len(snapshot.RequiredEvidence))
-	satisfied := true
-	for _, id := range snapshot.RequiredEvidence {
-		item := skillEvidence{ToolID: id, Version: pins[id], Status: "missing"}
-		for _, call := range trace {
-			if call.ToolID != item.ToolID || call.ToolVersion != item.Version {
+func (s *Service) resolveSkillTrialChain(ctx context.Context, parent skillSnapshot) ([]skillSnapshot, error) {
+	chain := []skillSnapshot{parent}
+	seen := map[skillPackRef]bool{}
+	var resolve func(snapshot skillSnapshot) error
+	resolve = func(snapshot skillSnapshot) error {
+		for _, ref := range snapshot.SkillDependencies {
+			if seen[ref] {
 				continue
 			}
-			if call.Validation == "valid" && (call.Outcome == "ok" || call.Outcome == "empty") {
-				item.Status, item.CallID = "satisfied", call.ID
-				break
+			seen[ref] = true
+			sub, err := s.readPublishedSkill(ctx, ref.SkillID, ref.Version)
+			if err != nil {
+				return err
 			}
-			item.Status, item.CallID = "failed", call.ID
+			if sub.Digest != ref.Digest {
+				return fmt.Errorf("published skill dependency digest mismatch: %s v%d", ref.SkillID, ref.Version)
+			}
+			chain = append(chain, sub)
+			if err := resolve(sub); err != nil {
+				return err
+			}
 		}
-		if item.Status != "satisfied" {
-			satisfied = false
-		}
-		items = append(items, item)
+		return nil
 	}
-	return items, satisfied
+	if err := resolve(parent); err != nil {
+		return nil, err
+	}
+	return chain, nil
 }
 
-func (s *Service) delegateSkillTrial(ctx context.Context, trialID string, raw []byte) (string, string) {
+func (s *Service) skillTrialPackTools(ctx context.Context, chain []skillSnapshot, actor, athlete string) ([]skillTrialTool, []skillSubSkillDelegate, []skillToolPin, []skillIssue, error) {
+	parentTools := []skillTrialTool{}
+	subSkills := []skillSubSkillDelegate{}
+	pins := []skillToolPin{}
+	issues := []skillIssue{}
+	pinned := map[skillToolPin]bool{}
+	for index, snapshot := range chain {
+		location := "config.yaml"
+		packTools := []skillTrialTool{}
+		if index > 0 {
+			location = fmt.Sprintf("%s v%d: config.yaml", snapshot.SkillID, snapshot.Version)
+		}
+		for _, dep := range snapshot.Dependencies {
+			if !dep.Available {
+				continue
+			}
+			if !s.config.adminAllows(actor, skillTrialSource, dep.Access, athlete) {
+				severity := "warning"
+				if dep.Required {
+					severity = "error"
+				}
+				issues = append(issues, skillIssue{
+					location, "trial_access_forbidden", "当前管理员没有测试工具权限: " + dep.ToolID, severity,
+				})
+				continue
+			}
+			record, err := s.store.GatewayConfig(ctx, toolKind, dep.ToolID, dep.Version, true)
+			if err != nil {
+				return nil, nil, nil, nil, err
+			}
+			var contract Tool
+			if err := decodeJSON(bytes.NewReader(record.Config), &contract); err != nil {
+				return nil, nil, nil, nil, err
+			}
+			if contract.Access != dep.Access {
+				return nil, nil, nil, nil, fmt.Errorf("skill trial dependency access does not match published contract")
+			}
+			packTools = append(packTools, skillTrialTool{dep.ToolID, dep.Version, contract.Description, contract.InputSchema})
+			if pin := (skillToolPin{dep.ToolID, dep.Version}); !pinned[pin] {
+				pinned[pin] = true
+				pins = append(pins, pin)
+			}
+		}
+		if index > 0 {
+			subSkills = append(subSkills, skillSubSkillDelegate{snapshot, packTools})
+		} else {
+			parentTools = packTools
+		}
+	}
+	return parentTools, subSkills, pins, issues, nil
+}
+
+func validSkillPackReports(chain []skillSnapshot, reports []skillPackReport) bool {
+	if len(reports) == 0 || len(reports) > maxSkillChainPacks+1 {
+		return false
+	}
+	known := skillSnapshotIndex(chain)
+	root := chain[0]
+	first := skillRefPin{SkillID: reports[0].SkillID, Version: reports[0].Version, DraftRevision: reports[0].DraftRevision}.key()
+	if first != skillSnapshotRefKey(root) {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, report := range reports {
+		key := skillRefPin{SkillID: report.SkillID, Version: report.Version, DraftRevision: report.DraftRevision}.key()
+		if _, ok := known[key]; !ok || seen[key] {
+			return false
+		}
+		seen[key] = true
+	}
+	return true
+}
+
+func skillSnapshotIndex(chain []skillSnapshot) map[string]skillSnapshot {
+	known := make(map[string]skillSnapshot, len(chain))
+	for _, snapshot := range chain {
+		known[skillSnapshotRefKey(snapshot)] = snapshot
+	}
+	return known
+}
+
+func skillTrialPackEvidence(chain []skillSnapshot, reports []skillPackReport, trace []storage.GatewayCall) ([]skillPackRun, bool) {
+	known := skillSnapshotIndex(chain)
+	runs := make([]skillPackRun, 0, len(reports))
+	satisfied := true
+	for _, report := range reports {
+		snapshot := known[skillRefPin{SkillID: report.SkillID, Version: report.Version, DraftRevision: report.DraftRevision}.key()]
+		run := skillPackRun{
+			SkillID: snapshot.SkillID, Version: snapshot.Version, DraftRevision: snapshot.DraftRevision,
+			Digest: snapshot.Digest, Evidence: make([]skillEvidence, 0, len(snapshot.RequiredEvidence)),
+		}
+		pins := make(map[string]uint64, len(snapshot.Dependencies))
+		for _, dep := range snapshot.Dependencies {
+			pins[dep.ToolID] = dep.Version
+		}
+		for _, id := range snapshot.RequiredEvidence {
+			item := skillEvidence{ToolID: id, Version: pins[id], Status: "missing"}
+			for _, call := range trace {
+				if call.ToolID != item.ToolID || call.ToolVersion != item.Version || call.SkillID != snapshot.SkillID || call.SkillVersion != snapshot.Version {
+					continue
+				}
+				if call.Validation == "valid" && (call.Outcome == "ok" || call.Outcome == "empty") {
+					item.Status, item.CallID = "satisfied", call.ID
+					break
+				}
+				item.Status, item.CallID = "failed", call.ID
+			}
+			if item.Status != "satisfied" {
+				satisfied = false
+			}
+			run.Evidence = append(run.Evidence, item)
+		}
+		runs = append(runs, run)
+	}
+	return runs, satisfied
+}
+
+func (s *Service) delegateSkillTrial(ctx context.Context, trialID string, raw []byte) (string, string, []skillPackReport) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.config.SkillTrialCoachURL+"/api/internal/coach/skill-trials", bytes.NewReader(raw))
 	if err != nil {
-		return "", "invalid_configuration"
+		return "", "invalid_configuration", nil
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Internal-Token", s.config.SkillTrialToken)
 	res, err := s.skillTrialClient.Do(req)
 	if err != nil {
-		return "", "coach_unavailable"
+		return "", "coach_unavailable", nil
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return "", "coach_trial_failed"
+		return "", "coach_trial_failed", nil
 	}
 	raw, err = io.ReadAll(io.LimitReader(res.Body, bodyLimit+1))
 	if err != nil || len(raw) > bodyLimit {
-		return "", "invalid_coach_response"
+		return "", "invalid_coach_response", nil
 	}
 	var reply struct {
-		TrialID string `json:"trial_id"`
-		Reply   string `json:"reply"`
-		Outcome string `json:"outcome"`
+		TrialID string            `json:"trial_id"`
+		Reply   string            `json:"reply"`
+		Outcome string            `json:"outcome"`
+		Packs   []skillPackReport `json:"packs"`
 	}
 	if json.Unmarshal(raw, &reply) != nil || reply.TrialID != trialID || strings.TrimSpace(reply.Reply) == "" ||
-		(reply.Outcome != "ok" && reply.Outcome != "evidence_incomplete") {
-		return "", "invalid_coach_response"
+		(reply.Outcome != "ok" && reply.Outcome != "evidence_incomplete") || len(reply.Packs) == 0 {
+		return "", "invalid_coach_response", nil
 	}
-	return reply.Reply, reply.Outcome
+	return reply.Reply, reply.Outcome, reply.Packs
 }
 
 func skillTrialTokenDigest(token string) string {
@@ -315,19 +470,32 @@ func (s *Service) callFromSkillTrial(c *gin.Context) {
 		return
 	}
 	var request struct {
-		ToolID  string         `json:"tool_id"`
-		Version uint64         `json:"tool_version"`
-		Input   map[string]any `json:"input"`
+		ToolID       string         `json:"tool_id"`
+		Version      uint64         `json:"tool_version"`
+		SkillID      string         `json:"skill_id"`
+		SkillVersion uint64         `json:"skill_version"`
+		Input        map[string]any `json:"input"`
 	}
 	if !readJSON(c, &request) {
 		return
 	}
-	var pins map[string]uint64
+	var pins []skillToolPin
 	if err := json.Unmarshal(trial.ToolVersions, &pins); err != nil {
 		writeStorageError(c, err)
 		return
 	}
-	if request.Version == 0 || pins[request.ToolID] != request.Version {
+	_, found := skillToolPin{}, false
+	for _, candidate := range pins {
+		if candidate.ToolID == request.ToolID && candidate.Version == request.Version {
+			found = true
+			break
+		}
+	}
+	if !found || request.Version == 0 {
+		c.JSON(403, gin.H{"error": "forbidden"})
+		return
+	}
+	if !idPattern.MatchString(request.SkillID) || !trialSkillRefAllowed(trial.SkillRefs, request.SkillID, request.SkillVersion) {
 		c.JSON(403, gin.H{"error": "forbidden"})
 		return
 	}
@@ -347,6 +515,23 @@ func (s *Service) callFromSkillTrial(c *gin.Context) {
 		},
 		actor: trial.ActorID, turnID: trial.ID, entryPoint: storage.GatewaySkillTrialEntryPoint,
 		asof: trial.AsOf, sourceVersion: trial.SourceVersion,
+		skillID: request.SkillID, skillVersion: request.SkillVersion,
 	})
 	c.JSON(status, out)
+}
+
+func trialSkillRefAllowed(raw json.RawMessage, skillID string, skillVersion uint64) bool {
+	var refs []skillRefPin
+	if json.Unmarshal(raw, &refs) != nil {
+		return false
+	}
+	for _, ref := range refs {
+		if ref.SkillID == skillID && ref.Version == skillVersion {
+			return true
+		}
+		if ref.DraftRevision > 0 && ref.SkillID == skillID && skillVersion == 0 {
+			return true
+		}
+	}
+	return false
 }
