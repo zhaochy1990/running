@@ -17,6 +17,7 @@ import { CoachInvokerImpl } from "./coach/coachInvoker.js";
 import { createAuthOpenidResolver } from "./coach/lotteryOpenid.js";
 import { createLotterySyncTrigger } from "./coach/lotterySyncTrigger.js";
 import { createRollingScanRunner } from "./coach/rollingScan.js";
+import { CoachToolGateway } from "./coach/toolGateway.js";
 import type { ApiConfig } from "./dto/config.js";
 import { MySqlCoachDataDeleter } from "./persistence/deletion.js";
 import { createPersistence, type Persistence } from "./persistence/index.js";
@@ -56,8 +57,11 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
     persistence = await createPersistence(apiConfig.persistenceDatabase, { turnLockWaitSeconds: apiConfig.turnLock.waitSeconds });
     // #585：master-plan 生成不落库，卡片带 content+apply_token 由用户「应用」
     // 时落库——coach 侧计划写依赖清零。
-    // #508：qa agent 的 set_activity_feel 走 Go API 写归一化 feel（fail-loud）。
-    const coachInvoker = new CoachInvokerImpl(dataProvider, coachConfig, persistence, createActivityFeelWriter(apiConfig.goApi));
+    const gateway = apiConfig.toolGateway ? new CoachToolGateway(apiConfig.toolGateway) : undefined;
+    const gatewayVersions = apiConfig.toolGateway?.versions;
+    const coachData = gateway?.bindDataProvider(dataProvider) ?? dataProvider;
+    const feelWriter = gateway && gatewayVersions?.set_activity_feel ? gateway : createActivityFeelWriter(apiConfig.goApi);
+    const coachInvoker = new CoachInvokerImpl(coachData, coachConfig, persistence, feelWriter, gateway);
     await coachInvoker.initialize();
 
     // Deterministic plan-job enqueue (ADR 0030): store-first via the worker's

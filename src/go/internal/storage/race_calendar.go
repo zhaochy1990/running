@@ -537,7 +537,7 @@ func (s *Store) ListRaceCalendarItemsByEventIDs(ctx context.Context, eventIDs []
 		return nil, nil
 	}
 	var rows []RaceCalendarItem
-	if err := s.db.WithContext(ctx).Where("race_event_id IN ?", eventIDs).Find(&rows).Error; err != nil {
+	if err := s.db.WithContext(ctx).Where("race_event_id IN ?", eventIDs).Order("race_event_id ASC, id ASC").Find(&rows).Error; err != nil {
 		return nil, fmt.Errorf("storage: list race dashboard items: %w", err)
 	}
 	return rows, nil

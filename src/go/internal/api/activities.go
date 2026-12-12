@@ -156,11 +156,17 @@ func (a *activityRoutes) detail(c *gin.Context) {
 		return
 	}
 	labelID := c.Param("labelId")
+	coach := includeHas(c.Query("include"), "coach")
+	if coach && callerFrom(c).Tier != TierInternal {
+		c.JSON(http.StatusForbidden, errorResponse{Error: "forbidden"})
+		return
+	}
 	resp, found, err := assembleActivityDetail(
 		c.Request.Context(), a.store, user, labelID,
 		activityDetailIncludes{
 			timeseries:      includeHas(c.Query("include"), "timeseries"),
 			runningDynamics: includeHas(c.Query("include"), "running_dynamics"),
+			coach:           coach,
 		},
 	)
 	if err != nil {
@@ -351,6 +357,7 @@ func hasDistanceSplits(laps []storage.Lap) bool {
 type activityDetailIncludes struct {
 	timeseries      bool
 	runningDynamics bool
+	coach           bool
 }
 
 // assembleActivityDetail is the shared MySQL-backed detail assembler used by
@@ -365,11 +372,18 @@ func assembleActivityDetail(ctx context.Context, store ActivityStore, userID, la
 		return nil, false, nil
 	}
 
-	segs, kilometerSplits, err := pickSegments(activity,
-		func(lapType string) ([]storage.Lap, error) {
-			return store.ActivityLapsByType(ctx, userID, labelID, lapType)
-		},
-	)
+	families := make(map[string][]storage.Lap)
+	loadLaps := func(lapType string) ([]storage.Lap, error) {
+		if rows, ok := families[lapType]; ok {
+			return rows, nil
+		}
+		rows, err := store.ActivityLapsByType(ctx, userID, labelID, lapType)
+		if err == nil {
+			families[lapType] = rows
+		}
+		return rows, err
+	}
+	segs, kilometerSplits, err := pickSegments(activity, loadLaps)
 	if err != nil {
 		return nil, false, err
 	}
@@ -423,6 +437,13 @@ func assembleActivityDetail(ctx context.Context, store ActivityStore, userID, la
 				resp.RunningDynamics = buildRunningDynamics(ts, activity)
 			}
 		}
+	}
+	if include.coach {
+		coach, err := toCoachActivity(activity, load, loadLaps, resp.KilometerSplits)
+		if err != nil {
+			return nil, false, err
+		}
+		resp.Coach = &coach
 	}
 	return resp, true, nil
 }
@@ -737,6 +758,7 @@ type linkedScheduledWorkoutDTO struct {
 // are always present (null when absent).
 type activityDetailResponse struct {
 	Activity               activityDetailDTO          `json:"activity"`
+	Coach                  *coachActivityDTO          `json:"coach,omitempty"`
 	StrideTrainingLoad     *strideTrainingLoadDTO     `json:"stride_training_load"`
 	Segments               []segmentDTO               `json:"segments"`
 	KilometerSplits        []segmentDTO               `json:"kilometer_splits"`
