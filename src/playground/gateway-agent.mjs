@@ -4,8 +4,8 @@ import { runGatewaySkill } from "./run-gateway-skill.mjs";
 const gatewayQuestionLimit = 8000;
 const athleteUUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 
-async function loginAdmin({ adminOrigin, clientId, email, password }) {
-  if (!email || !password) throw new Error("Set STRIDE_ADMIN_EMAIL and STRIDE_ADMIN_PASSWORD or supply STRIDE_ADMIN_TOKEN");
+async function loginAdmin({ adminOrigin, clientId, username, password }) {
+  if (!username || !password) throw new Error("Fill in username and password in this script or supply STRIDE_ADMIN_TOKEN");
   const loginURL = new URL("/api/auth/login", adminOrigin);
   const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(loginURL.hostname);
   if (loginURL.protocol !== "https:" && !(loginURL.protocol === "http:" && loopback)) {
@@ -14,7 +14,7 @@ async function loginAdmin({ adminOrigin, clientId, email, password }) {
   const response = await fetch(loginURL, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Client-Id": clientId },
-    body: JSON.stringify({ email, password }),
+    body: JSON.stringify({ email: username, password }),
     redirect: "error",
     signal: AbortSignal.timeout(15_000),
   });
@@ -130,14 +130,14 @@ export async function createGatewayAgent({ adminOrigin, adminToken, deepseekApiK
   };
 }
 
+const username = "";
+const password = "";
 const question = "我上周日跑的怎么样？";
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const {
     STRIDE_ADMIN_ORIGIN = "https://admin.stride-running.cn",
     STRIDE_ADMIN_CLIENT_ID = "app_34d7a7c6b07f418b90734beb",
-    STRIDE_ADMIN_EMAIL,
-    STRIDE_ADMIN_PASSWORD,
     STRIDE_ADMIN_TOKEN,
     DEEPSEEK_API_KEY,
     TESTING_ATHLETE_ID,
@@ -148,13 +148,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   }
 
   const adminToken =
-    STRIDE_ADMIN_TOKEN ||
-    (await loginAdmin({
-      adminOrigin: STRIDE_ADMIN_ORIGIN,
-      clientId: STRIDE_ADMIN_CLIENT_ID,
-      email: STRIDE_ADMIN_EMAIL,
-      password: STRIDE_ADMIN_PASSWORD,
-    }));
+    !username && !password && STRIDE_ADMIN_TOKEN
+      ? STRIDE_ADMIN_TOKEN
+      : await loginAdmin({ adminOrigin: STRIDE_ADMIN_ORIGIN, clientId: STRIDE_ADMIN_CLIENT_ID, username, password });
   const ask = await createGatewayAgent({
     adminOrigin: STRIDE_ADMIN_ORIGIN,
     adminToken,
