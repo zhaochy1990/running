@@ -50,6 +50,8 @@ jobs:
           fetch-depth: 0
       - id: manifest
         uses: ./.github/actions/go-release-manifest
+        with:
+          base: ${{ inputs.base || github.event.before }}
       - id: bump
         uses: zhaochy1990/configurations/calver-release@v1
         with:

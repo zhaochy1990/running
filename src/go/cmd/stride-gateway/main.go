@@ -22,16 +22,15 @@ import (
 )
 
 func main() {
-	if err := runGateway(); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
 }
 
-func runGateway() error {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
+func run(ctx context.Context, args []string) error {
 	config := gateway.Config{
 		CoachSource:        os.Getenv("STRIDE_GATEWAY_COACH_DATA_SOURCE"),
 		CoachToken:         os.Getenv("STRIDE_GATEWAY_COACH_TOKEN"),
@@ -41,6 +40,19 @@ func runGateway() error {
 	if err := json.Unmarshal([]byte(os.Getenv("STRIDE_GATEWAY_SOURCE_POLICY")), &config.Sources); err != nil || len(config.Sources) == 0 {
 		return fmt.Errorf("STRIDE_GATEWAY_SOURCE_POLICY must specify allowed Stride API origins and credential references")
 	}
+	if len(args) == 1 && args[0] == "check-upstreams" {
+		checkCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		if err := gateway.CheckUpstreams(checkCtx, config.Sources); err != nil {
+			return err
+		}
+		fmt.Println("Stride API upstreams ready")
+		return nil
+	}
+	if len(args) != 0 {
+		return fmt.Errorf("usage: stride-gateway [check-upstreams]")
+	}
+
 	if config.CoachToken != "" {
 		versions := os.Getenv("STRIDE_GATEWAY_COACH_VERSIONS")
 		if versions == "" {
@@ -85,7 +97,7 @@ func runGateway() error {
 	auth := api.NewAuthenticator("", verifier)
 	log := logger.MustGetLogger(&logger.LoggerConfig{Format: "json", ServiceName: "stride-gateway", Level: "info"})
 	defer func() { _ = log.Sync() }()
-	router := service.Router(auth.RequireAdmin(), api.AdminCallerID, health.Endpoint(map[string]health.Check{"mysql": store.Ping}), httplog.Middleware(log))
+	router := service.Router(auth.RequireAdmin(), api.AdminCallerID, health.Endpoint(map[string]health.Check{"mysql": store.Ping}), httplog.RouteMiddleware(log))
 	addr := os.Getenv("STRIDE_GATEWAY_ADDR")
 	if addr == "" {
 		addr = ":8080"

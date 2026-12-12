@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/zhaochy1990/stride/internal/httplog"
 	"github.com/zhaochy1990/stride/internal/logging"
 )
 
@@ -171,6 +172,7 @@ func NewAuthenticator(internalToken string, verifier *JWTVerifier) *Authenticato
 func (a *Authenticator) authenticate(c *gin.Context) (Caller, error) {
 	if tok := c.GetHeader("X-Internal-Token"); tok != "" {
 		if a.internalToken != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(a.internalToken)) == 1 {
+			httplog.SetGatewayCallID(c, c.GetHeader("X-Stride-Gateway-Call-Id"))
 			logging.Default().Sugar().Info("Call with internal token")
 			return Caller{Tier: TierInternal}, nil
 		}

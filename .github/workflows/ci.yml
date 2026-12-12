@@ -92,15 +92,19 @@ jobs:
   # so it stays the single source of truth for "what changes an image".
   artifacts:
     name: Detect Artifacts
-    if: inputs.full != true
+    if: github.event_name == 'pull_request' && inputs.full != true
     runs-on: ubuntu-latest
     outputs:
       changed: ${{ steps.plan.outputs.changed }}
       packages: ${{ steps.plan.outputs.packages }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - id: manifest
         uses: ./.github/actions/go-release-manifest
+        with:
+          base: ${{ github.event.pull_request.base.sha }}
       - id: plan
         uses: zhaochy1990/configurations/calver-release@v1
         with:

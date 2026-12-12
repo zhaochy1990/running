@@ -19,13 +19,31 @@ import (
 // suppressed so a development-mode base logger does not dump a stack on every
 // 4xx/5xx access line.
 func Middleware(log *zap.Logger) gin.HandlerFunc {
+	return requestMiddleware(log, true)
+}
+
+func RouteMiddleware(log *zap.Logger) gin.HandlerFunc {
+	return requestMiddleware(log, false)
+}
+
+const gatewayCallIDKey = "httplog.gatewayCallID"
+
+func SetGatewayCallID(c *gin.Context, callID string) {
+	if parsed, err := uuid.Parse(callID); err == nil && parsed.String() == callID {
+		c.Set(gatewayCallIDKey, callID)
+	}
+}
+
+func requestMiddleware(log *zap.Logger, includeRequestDetails bool) gin.HandlerFunc {
 	rlog := log.WithOptions(zap.AddStacktrace(zapcore.FatalLevel + 1))
 	return func(c *gin.Context) {
 		start := time.Now()
-		path := c.Request.URL.Path
-		query := c.Request.URL.RawQuery
-
 		c.Next()
+
+		path := c.FullPath()
+		if includeRequestDetails {
+			path = c.Request.URL.Path
+		}
 
 		size := c.Writer.Size()
 		if size < 0 {
@@ -39,16 +57,16 @@ func Middleware(log *zap.Logger) gin.HandlerFunc {
 			zap.String("ip", c.ClientIP()),
 			zap.Int("bytes", size),
 		}
-		if callID := c.GetHeader("X-Stride-Gateway-Call-Id"); callID != "" {
-			if parsed, err := uuid.Parse(callID); err == nil && parsed.String() == callID {
-				fields = append(fields, zap.String("gateway_call_id", callID))
+		if callID := c.GetString(gatewayCallIDKey); callID != "" {
+			fields = append(fields, zap.String("gateway_call_id", callID))
+		}
+		if includeRequestDetails {
+			if query := c.Request.URL.RawQuery; query != "" {
+				fields = append(fields, zap.String("query", query))
 			}
-		}
-		if query != "" {
-			fields = append(fields, zap.String("query", query))
-		}
-		if len(c.Errors) > 0 {
-			fields = append(fields, zap.String("errors", c.Errors.String()))
+			if len(c.Errors) > 0 {
+				fields = append(fields, zap.String("errors", c.Errors.String()))
+			}
 		}
 
 		switch status := c.Writer.Status(); {
