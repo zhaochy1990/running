@@ -1,13 +1,31 @@
 {
-  "_comment": "One entry per artifact. paths are derived from each Dockerfile's COPY: a path belongs here only if changing it changes the built image. They drive version bumps, not test triggers.",
+  "_comment": "Artifact-specific build inputs. The go-release-manifest action adds local Go build dependencies before change detection.",
   "packages": [
     {
       "name": "stride-worker",
-      "paths": ["src/go/**"]
+      "paths": [
+        "src/go/Dockerfile",
+        "src/go/config.yml",
+        "src/go/go.mod",
+        "src/go/go.sum"
+      ]
     },
     {
       "name": "stride-api",
-      "paths": ["src/go/**"]
+      "paths": [
+        "src/go/Dockerfile.api",
+        "src/go/config.yml",
+        "src/go/go.mod",
+        "src/go/go.sum"
+      ]
+    },
+    {
+      "name": "stride-gateway",
+      "paths": [
+        "src/go/Dockerfile.gateway",
+        "src/go/go.mod",
+        "src/go/go.sum"
+      ]
     },
     {
       "name": "stride-coach-api",
@@ -38,7 +56,12 @@
     },
     {
       "name": "stride-web",
-      "paths": ["frontend/**", "strength_illustrations/**", "Dockerfile.web", "docs/calibration/fixtures/client-display-v1.json"]
+      "paths": [
+        "frontend/**",
+        "strength_illustrations/**",
+        "Dockerfile.web",
+        "docs/calibration/fixtures/client-display-v1.json"
+      ]
     }
   ]
 }

@@ -17,7 +17,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/zhaochy1990/stride/internal/logging"
 	"github.com/zhaochy1990/stride/internal/storage"
+	"go.uber.org/zap"
 )
 
 const bodyLimit = 1 << 20
@@ -113,6 +115,13 @@ func (s *Service) execute(ctx context.Context, request execution) (result, int) 
 	if err := s.store.FinishGatewayCall(auditCtx, res.GatewayCall); err != nil {
 		slog.Error("gateway could not finalize audit record", "call_id", call.ID, "outcome", res.Outcome, "error", err)
 	}
+	logging.Default().Info("gateway tool call",
+		zap.String("call_id", call.ID), zap.String("turn_id", call.TurnID),
+		zap.String("entry_point", call.EntryPoint), zap.String("tool_id", call.ToolID),
+		zap.Uint64("tool_version", call.ToolVersion), zap.Uint64("draft_revision", call.DraftRevision),
+		zap.String("data_source", call.DataSourceID), zap.Uint64("source_version", res.SourceVersion),
+		zap.Int("status", status), zap.Int("upstream_status", res.UpstreamCode),
+		zap.String("outcome", res.Outcome), zap.Int64("duration_ms", res.DurationMS))
 	return res, status
 }
 

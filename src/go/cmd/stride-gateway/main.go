@@ -12,19 +12,19 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/spf13/cobra"
 	"github.com/zhaochy1990/stride/internal/api"
 	"github.com/zhaochy1990/stride/internal/gateway"
 	"github.com/zhaochy1990/stride/internal/health"
+	"github.com/zhaochy1990/stride/internal/httplog"
 	"github.com/zhaochy1990/stride/internal/storage"
+	"github.com/zhaochy1990/x/logger"
+	"go.uber.org/zap"
 )
 
-func newGatewayCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "gateway",
-		Short: "Run the independent Stride Tooling Gateway",
-		Args:  cobra.NoArgs,
-		RunE:  func(_ *cobra.Command, _ []string) error { return runGateway() },
+func main() {
+	if err := runGateway(); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
 	}
 }
 
@@ -83,11 +83,14 @@ func runGateway() error {
 
 	gin.SetMode(gin.ReleaseMode)
 	auth := api.NewAuthenticator("", verifier)
-	router := service.Router(auth.RequireAdmin(), api.AdminCallerID, health.Endpoint(map[string]health.Check{"mysql": store.Ping}))
+	log := logger.MustGetLogger(&logger.LoggerConfig{Format: "json", ServiceName: "stride-gateway", Level: "info"})
+	defer func() { _ = log.Sync() }()
+	router := service.Router(auth.RequireAdmin(), api.AdminCallerID, health.Endpoint(map[string]health.Check{"mysql": store.Ping}), httplog.Middleware(log))
 	addr := os.Getenv("STRIDE_GATEWAY_ADDR")
 	if addr == "" {
 		addr = ":8080"
 	}
+	log.Info("starting stride-gateway", zap.String("version", os.Getenv("APP_VERSION")), zap.String("listen", addr))
 	server := &http.Server{Addr: addr, Handler: router, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 80 * time.Second}
 	done := make(chan error, 1)
 	go func() { done <- server.ListenAndServe() }()

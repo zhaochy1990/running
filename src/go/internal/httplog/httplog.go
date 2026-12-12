@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -37,6 +38,11 @@ func Middleware(log *zap.Logger) gin.HandlerFunc {
 			zap.Duration("latency", time.Since(start)),
 			zap.String("ip", c.ClientIP()),
 			zap.Int("bytes", size),
+		}
+		if callID := c.GetHeader("X-Stride-Gateway-Call-Id"); callID != "" {
+			if parsed, err := uuid.Parse(callID); err == nil && parsed.String() == callID {
+				fields = append(fields, zap.String("gateway_call_id", callID))
+			}
 		}
 		if query != "" {
 			fields = append(fields, zap.String("query", query))

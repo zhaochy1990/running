@@ -92,16 +92,20 @@ jobs:
   # so it stays the single source of truth for "what changes an image".
   artifacts:
     name: Detect Artifacts
+    if: inputs.full != true
     runs-on: ubuntu-latest
     outputs:
       changed: ${{ steps.plan.outputs.changed }}
       packages: ${{ steps.plan.outputs.packages }}
     steps:
       - uses: actions/checkout@v4
+      - id: manifest
+        uses: ./.github/actions/go-release-manifest
       - id: plan
         uses: zhaochy1990/configurations/calver-release@v1
         with:
           phase: bump-versions
+          manifest: ${{ steps.manifest.outputs.path }}
           # paths-filter decides from the pull_request event (merge-base aware).
           base: ''
 
@@ -184,6 +188,10 @@ jobs:
         run: go vet ./...
       - name: Test
         run: go test ./...
+      - name: Tooling Gateway integration (MySQL)
+        env:
+          GATEWAY_TEST_MYSQL_DSN: "root:root@tcp(127.0.0.1:3306)/?parseTime=true&loc=UTC&charset=utf8mb4"
+        run: go test ./internal/gateway -count=1 -v
       - name: Managed onboarding pipelines (MySQL and RabbitMQ)
         env:
           STRIDE_WORKER_TEST_MYSQL_DSN: "root:root@tcp(127.0.0.1:3306)/stride_test?parseTime=true&loc=UTC&charset=utf8mb4"
@@ -517,6 +525,7 @@ jobs:
           case "$NAME" in
             stride-worker)       context=src/go; file=src/go/Dockerfile ;;
             stride-api)          context=src/go; file=src/go/Dockerfile.api ;;
+            stride-gateway)      context=src/go; file=src/go/Dockerfile.gateway ;;
             stride-coach-api)    context=.;     file=src/coach_agent_api/Dockerfile ;;
             stride-coach-worker) context=.;     file=src/coach_agent_worker/Dockerfile ;;
             stride-web)          context=.;     file=Dockerfile.web ;;

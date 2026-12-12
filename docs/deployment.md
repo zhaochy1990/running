@@ -131,6 +131,12 @@ BuildKit 固定为最后确认可用的 `v0.31.2`。
 构建失败时 `versions.json` 保持不动，下次 push 会算出同样的版本号重新构建；残留只是几个
 没有任何清单引用的孤儿镜像 tag。
 
+#### Tooling Gateway
+
+`src/go/Dockerfile.gateway` 构建 `./cmd/stride-gateway`，产物发布到 ACR `stride/stride-gateway`。
+PR 镜像检查与 release 使用相同的 Go 依赖路径。Gateway 入口、Dockerfile 与独用包的变更只发布 Gateway。共享 Go 包的变更发布依赖它的镜像。
+发布完成后由 `pin-images` 更新 `STRIDE_GATEWAY_IMAGE_TAG`。启动顺序及独立回退见 [Kubernetes 发布说明](https://github.com/zhaochy1990/stride-devops/blob/master/k8s/README.md#tooling-gateway)。
+
 #### Race detection worker configuration
 
 The worker's independent race-detection module (ADR 0029) requires

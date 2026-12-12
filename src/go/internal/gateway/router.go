@@ -22,8 +22,9 @@ type revisionRequest struct {
 	Config   json.RawMessage `json:"config,omitempty"`
 }
 
-func (s *Service) Router(admin gin.HandlerFunc, adminID func(*gin.Context) string, health gin.HandlerFunc) *gin.Engine {
+func (s *Service) Router(admin gin.HandlerFunc, adminID func(*gin.Context) string, health gin.HandlerFunc, middleware ...gin.HandlerFunc) *gin.Engine {
 	router := gin.New()
+	router.Use(middleware...)
 	router.Use(gin.Recovery())
 	router.GET("/health", health)
 	group := router.Group("/api/admin/coach", admin)
