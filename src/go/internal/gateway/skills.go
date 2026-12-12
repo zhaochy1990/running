@@ -11,6 +11,7 @@ import (
 	"io"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,6 +25,9 @@ import (
 const skillKind = "skill"
 const maxSkillFiles = 32
 const maxSkillToolDependencies = 32
+const maxSkillSkillDependencies = 16
+const maxSkillChainPacks = 16
+const maxSkillChainDepth = 4
 const maxSkillFileBytes = 64 << 10
 const maxSkillManifestBytes = 16 << 10
 
@@ -44,15 +48,16 @@ type skillDependencyConfig struct {
 }
 
 type skillManifest struct {
-	Name             string                  `yaml:"name"`
-	Summary          string                  `yaml:"summary"`
-	Scenarios        []string                `yaml:"scenarios"`
-	RequiredTools    []skillDependencyConfig `yaml:"required_tools"`
-	OptionalTools    []skillDependencyConfig `yaml:"optional_tools"`
-	RequiredEvidence []string                `yaml:"required_evidence"`
-	References       []string                `yaml:"references"`
-	Scripts          []string                `yaml:"scripts"`
-	Schemas          []string                `yaml:"schemas"`
+	Name              string                  `yaml:"name"`
+	Summary           string                  `yaml:"summary"`
+	Scenarios         []string                `yaml:"scenarios"`
+	RequiredTools     []skillDependencyConfig `yaml:"required_tools"`
+	OptionalTools     []skillDependencyConfig `yaml:"optional_tools"`
+	RequiredEvidence  []string                `yaml:"required_evidence"`
+	References        []string                `yaml:"references"`
+	Scripts           []string                `yaml:"scripts"`
+	Schemas           []string                `yaml:"schemas"`
+	SkillDependencies []skillDependencyConfig `yaml:"skill_dependencies"`
 }
 
 type skillDependency struct {
@@ -63,6 +68,12 @@ type skillDependency struct {
 	Access    string `json:"access,omitempty"`
 }
 
+type skillPackRef struct {
+	SkillID string `json:"skill_id"`
+	Version uint64 `json:"version"`
+	Digest  string `json:"digest"`
+}
+
 type skillIssue struct {
 	Path     string `json:"path"`
 	Code     string `json:"code"`
@@ -71,14 +82,15 @@ type skillIssue struct {
 }
 
 type skillSnapshotContent struct {
-	SkillID          string            `json:"skill_id"`
-	Name             string            `json:"name"`
-	Summary          string            `json:"summary"`
-	Scenarios        []string          `json:"scenarios,omitempty"`
-	Files            map[string]string `json:"files"`
-	References       []string          `json:"references"`
-	RequiredEvidence []string          `json:"required_evidence"`
-	Dependencies     []skillDependency `json:"dependencies"`
+	SkillID           string            `json:"skill_id"`
+	Name              string            `json:"name"`
+	Summary           string            `json:"summary"`
+	Scenarios         []string          `json:"scenarios,omitempty"`
+	Files             map[string]string `json:"files"`
+	References        []string          `json:"references"`
+	RequiredEvidence  []string          `json:"required_evidence"`
+	Dependencies      []skillDependency `json:"dependencies"`
+	SkillDependencies []skillPackRef    `json:"skill_dependencies,omitempty"`
 }
 
 type skillSnapshot struct {
@@ -107,7 +119,7 @@ func (v skillValidation) valid() bool {
 }
 
 func (v skillValidation) response() gin.H {
-	return gin.H{"valid": v.valid(), "issues": v.Issues, "dependencies": v.Snapshot.Dependencies}
+	return gin.H{"valid": v.valid(), "issues": v.Issues, "dependencies": v.Snapshot.Dependencies, "skill_dependencies": v.Snapshot.SkillDependencies}
 }
 
 func (s *Service) registerSkillRoutes(admin *gin.RouterGroup, router *gin.Engine, adminID func(*gin.Context) string) {
@@ -218,7 +230,7 @@ func (s *Service) checkSkill(c *gin.Context, actor string, publish bool) {
 		writeStorageError(c, err)
 		return
 	}
-	c.JSON(200, gin.H{"skill_id": id, "version": request.Revision, "digest": v.Snapshot.Digest, "dependencies": v.Snapshot.Dependencies, "issues": v.Issues})
+	c.JSON(200, gin.H{"skill_id": id, "version": request.Revision, "digest": v.Snapshot.Digest, "dependencies": v.Snapshot.Dependencies, "skill_dependencies": v.Snapshot.SkillDependencies, "issues": v.Issues})
 }
 
 func (s *Service) publishedSkill(c *gin.Context) {
@@ -298,6 +310,9 @@ func (s *Service) validateSkill(ctx context.Context, id string, revision uint64)
 	v.Snapshot.RequiredEvidence = append(v.Snapshot.RequiredEvidence, manifest.RequiredEvidence...)
 	v.checkResources(manifest)
 	if err := s.resolveSkillDependencies(ctx, &v, manifest); err != nil {
+		return v, err
+	}
+	if err := s.resolveSkillReferences(ctx, &v, id, manifest); err != nil {
 		return v, err
 	}
 	v.Snapshot.Digest, err = skillDigest(v.Snapshot.skillSnapshotContent)
@@ -486,6 +501,95 @@ func (s *Service) resolveSkillDependencies(ctx context.Context, v *skillValidati
 			v.issue(fmt.Sprintf("config.yaml.required_evidence[%d]", i), "invalid_evidence", "必需证据必须引用已声明且唯一的必需工具: "+id, "error")
 		}
 		seen[id] = true
+	}
+	return nil
+}
+
+func (s *Service) resolveSkillReferences(ctx context.Context, v *skillValidation, id string, manifest skillManifest) error {
+	if len(manifest.SkillDependencies) == 0 {
+		return nil
+	}
+	if len(manifest.SkillDependencies) > maxSkillSkillDependencies {
+		v.issue("config.yaml.skill_dependencies", "too_many_skill_dependencies", "一个包最多引用 16 个子包", "error")
+		return nil
+	}
+	toolIDs := make(map[string]bool)
+	for _, dep := range v.Snapshot.Dependencies {
+		toolIDs[dep.ToolID] = true
+	}
+	declared := make(map[string]bool)
+	for i, pin := range manifest.SkillDependencies {
+		location := fmt.Sprintf("config.yaml.skill_dependencies[%d]", i)
+		if !idPattern.MatchString(pin.ID) || pin.ID == "read_reference" || pin.Version == 0 || pin.Version >= 1<<53 || toolIDs[pin.ID] {
+			v.issue(location, "invalid_skill_dependency", "子包 ID 和版本必须明确，且不能与包内工具重名", "error")
+			continue
+		}
+		if pin.ID == id {
+			v.issue(location, "skill_self_reference", "不能引用自身: "+pin.ID, "error")
+			continue
+		}
+		if declared[pin.ID] {
+			v.issue(location, "invalid_skill_dependency", "同一子包只能引用一个版本: "+pin.ID, "error")
+			continue
+		}
+		declared[pin.ID] = true
+		sub, err := s.readPublishedSkill(ctx, pin.ID, pin.Version)
+		if errors.Is(err, storage.ErrGatewayNotFound) {
+			v.issue(location, "skill_version_unavailable", fmt.Sprintf("子包 %s v%d 未发布（引用路径 %s → %s v%d）", pin.ID, pin.Version, id, pin.ID, pin.Version), "error")
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		v.Snapshot.SkillDependencies = append(v.Snapshot.SkillDependencies, skillPackRef{SkillID: pin.ID, Version: pin.Version, Digest: sub.Digest})
+	}
+	if !v.valid() {
+		return nil
+	}
+	return s.checkSkillChain(ctx, v, id)
+}
+
+func (s *Service) checkSkillChain(ctx context.Context, v *skillValidation, root string) error {
+	seen := make(map[skillPackRef]bool)
+	var walk func(ref skillPackRef, path []string) error
+	walk = func(ref skillPackRef, path []string) error {
+		sub, err := s.readPublishedSkill(ctx, ref.SkillID, ref.Version)
+		if err != nil {
+			return err
+		}
+		for _, next := range sub.SkillDependencies {
+			if next.SkillID == root {
+				cycle := strings.Join(append(append(slices.Clone(path), ref.SkillID), next.SkillID), " → ")
+				v.issue("config.yaml.skill_dependencies", "skill_reference_cycle", "引用路径 "+cycle+" 存在循环引用", "error")
+				return nil
+			}
+			if seen[next] {
+				continue
+			}
+			if len(seen) >= maxSkillChainPacks {
+				v.issue("config.yaml.skill_dependencies", "too_many_skill_dependencies", "整条引用链最多包含 16 个子包", "error")
+				return nil
+			}
+			if len(path) >= maxSkillChainDepth-1 {
+				tooDeep := strings.Join(append(append(slices.Clone(path), ref.SkillID, next.SkillID), "…"), " → ")
+				v.issue("config.yaml.skill_dependencies", "skill_nesting_too_deep", "引用路径 "+tooDeep+" 超过 4 层", "error")
+				return nil
+			}
+			seen[next] = true
+			if err := walk(next, append(slices.Clone(path), ref.SkillID)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, ref := range v.Snapshot.SkillDependencies {
+		if seen[ref] {
+			continue
+		}
+		seen[ref] = true
+		if err := walk(ref, []string{root}); err != nil {
+			return err
+		}
 	}
 	return nil
 }

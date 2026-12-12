@@ -4,6 +4,7 @@ import { buildChatModel } from "@stride/common";
 import { easyMidOfPaceZones } from "@stride/contract";
 import { type CoachAgentConfig, getAgentConfig } from "../config/config.js";
 import type { DataProvider } from "../data/dataProvider.js";
+import type { SkillPackReader } from "../skills-runtime/activePack.js";
 import type { ActivityFeelWriter } from "../tools/feel.js";
 import type { RaceTargetBindingGateway } from "../tools/raceStrategyContext.js";
 import { getCustomWorkoutAgent } from "./custom_workout/agent.js";
@@ -12,6 +13,7 @@ import { normalizeMessageContent } from "./messages.js";
 import { getOrchestratorNode } from "./orchestrator.js";
 import { getOtherAgent } from "./other/agent.js";
 import { getQaAgent } from "./qa/agent.js";
+import { getSkillPackAgent, makeSkillPackQaNode } from "./qa/skillPackAgent.js";
 import { getRaceStrategyAgent } from "./race_strategy/agent.js";
 import { raceStrategyViewReply, readRaceStrategyHandoff } from "./race_strategy/handoff.js";
 import { makeRaceStrategyNode } from "./race_strategy/node.js";
@@ -58,6 +60,7 @@ export function getAgentNode(
   dataProvider: DataProvider,
   feelWriter?: ActivityFeelWriter,
   raceTargetGateway?: RaceTargetBindingGateway,
+  skillPacks?: SkillPackReader,
 ): GraphNode<typeof AgentsState> {
   if (agentName === "orchestrator") {
     const agentConfig = getAgentConfig(config, "orchestrator");
@@ -73,13 +76,15 @@ export function getAgentNode(
       workout_manage: "workout_manage",
       other: "qa",
     };
-    return getOrchestratorNode(agentConfig, routes);
+    return getOrchestratorNode(agentConfig, routes, skillPacks);
   }
 
   if (agentName === "qa") {
     const agentConfig = getAgentConfig(config, "qa");
     const qaAgent = getQaAgent(dataProvider, agentConfig, feelWriter) as unknown as InnerAgent;
-    return makeAgentNode(qaAgent, projectQaReply);
+    const plainQa = makeAgentNode(qaAgent, projectQaReply);
+    if (!skillPacks) return plainQa;
+    return makeSkillPackQaNode({ packAgent: getSkillPackAgent(dataProvider, agentConfig, feelWriter), plainQa, project: projectQaReply, reader: skillPacks });
   }
 
   if (agentName === "race_strategy") {

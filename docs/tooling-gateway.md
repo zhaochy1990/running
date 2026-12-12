@@ -95,3 +95,32 @@ schemas: []
 | stride-coach-api | `STRIDE_COACH_SKILL_TRIAL_TOKEN` | 同一个试跑共享凭据 |
 
 Kubernetes 从 `stride-gateway-skill-trials` Secret 读取 `coach-url`、`gateway-url` 和 `token`。本地 Compose 使用相同 URL 变量及 `STRIDE_SKILL_TRIAL_TOKEN`。每个服务同时配置对应的 URL 和凭据。
+
+## QA 技能包（正式对话入口）
+
+正式对话入口沿用现有 QA Agent。意图分类为 `training_question` 的一轮会并行做一次选包：从已启用的发布版本里按本轮问题的主要目的选一个，没有匹配时走原有 QA 流程。选中的技能 ID、版本和摘要写入本轮的 checkpoint。命中技能包的轮次由 QA 节点内的只读技能包 Agent 处理：
+
+- 模型只能调用包声明的只读工具，以及教练自身的会话工具：补录体感 `set_activity_feel`、比赛策略转交、读取包内参考资料、无法作答时向运动员说明或提问。体感补录和策略转交不属于包的授权，沿用原有流程。
+- `config.yaml` 的 `required_tools` / `optional_tools` 限定可调用的工具，`required_evidence` 限定作答前必须取得的证据，两者分别声明。查询顺序由模型按问题和本轮可信的运动员、日期上下文决定。
+- 作答前由代码检查必需证据。查询成功但没有数据是有效结论。包声明的必需工具在同一轮连续失败两次后，本轮回复「这次没有取到……，暂时无法据此判断」并点名该项数据。模型在缺少证据时直接作答会被纠正一次，之后同样结束。上一轮的工具结果不进入技能包轮次，技能包轮次只看到已完成的问答。
+- 恢复指标经 Gateway 读取 `get_daily_recovery` 和 `get_vendor_hrv_baseline`，聚合与空结果口径复用 TS 的 `get_recovery_status`。
+
+| 服务 | 环境变量 | 用途 |
+| --- | --- | --- |
+| stride-coach-api | `STRIDE_COACH_QA_SKILL_VERSIONS` | QA 可加载的发布版本，JSON 对象，例如 `{"run-review":1,"training-status":1}`。省略时 QA 不加载技能包；设置时必须同时配置 `tool_gateway` |
+| stride-gateway | `STRIDE_GATEWAY_COACH_VERSIONS` | Coach 工具版本授权。已启用技能包固定的每个工具版本都必须在这里，否则 Gateway 返回 403，本轮报告对应证据不可用 |
+
+保存或发布新的技能包不改变 QA 的生效版本。启用、切换或移除版本只需要更新 `STRIDE_COACH_QA_SKILL_VERSIONS` 并刷新 Coach API。Kubernetes 从 `stride-gateway-coach` Secret 的 `skill-versions` 键读取。
+
+一轮对话在开始时读取生效配置，并把技能分配及其内容摘要写入本轮 checkpoint 的 metadata。同一轮的流式执行、原请求重试和中断后续跑都沿用这份分配和已选中的技能版本；下一轮才读取新的生效配置。切回原配置后，新一轮恢复原绑定。
+
+Coach 调用 `POST /internal/coach/tool-calls` 时，来自技能包的读取额外携带 `skill_id` 和 `skill_version`。Gateway 只接受该已发布版本声明的工具版本，并把两者记入调用记录。调用记录因此可以按 `turn_id` 关联到 Coach 日志中的 `Coach skill pack turn started` / `finished`，其中包含技能版本、配置摘要、每个必需证据的状态、实际工具版本、调用 ID 和数据源。
+
+首批两个包的源文件在 `config/coach-skills/`：`run-review` 复用 `analyze-activity`，`training-status` 复用 `analyze-body-status`。发布到 Admin：
+
+```sh
+STRIDE_ADMIN_TOKEN='<admin access token>' \
+  pnpm --filter @stride/coach-agent publish:skill -- config/coach-skills/run-review
+```
+
+命令输出技能 ID、版本、内容摘要和固定的工具版本。内容与当前生效版本一致时不重复发布。通用跑步知识、其余 QA 技能、比赛策略、训练计划和不带技能包的问答继续走原有流程。

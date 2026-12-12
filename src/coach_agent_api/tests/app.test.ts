@@ -5,6 +5,8 @@ import { createApp } from "../src/app.js";
 import { AuthError } from "../src/auth.js";
 import { ThreadBusyError } from "../src/turn/errors.js";
 import { createInMemoryTurnCoordinator } from "../src/turn/index.js";
+import { CoordinatedTurnRunner } from "../src/turn/coordinator.js";
+import { InMemoryTurnState } from "../src/turn/receiptStore.js";
 
 const fingerprintTurn = (payload: unknown) => createInMemoryTurnCoordinator().getFingerprint(payload);
 /** streamEvents stub for tests that must never stream. */
@@ -867,4 +869,40 @@ test("toPublicHistory unwraps user JSON, skips tool reasoning, and joins text bl
       { role: "user", content: "plain not json" },
     ],
   );
+});
+
+test("a chat turn pins the effective QA skill binding into the graph invocation and a replay resolves nothing", async () => {
+  const binding = { version: "d".repeat(64), skills: [{ id: "run-review", version: 1 }] };
+  let resolutions = 0;
+  const state = new InMemoryTurnState();
+  const coordinator = new CoordinatedTurnRunner(state, state, {
+    resolve: async () => {
+      resolutions += 1;
+      return binding;
+    },
+  });
+  const invocations: Record<string, unknown>[] = [];
+  const app = createApp({
+    jwtVerifier: { async verify() { return { userId: "athlete-1", isAdmin: false }; } },
+    coachInvoker: {
+      async invoke(_input, config) {
+        invocations.push(config);
+        return { messages: [{ type: "ai", content: "训练状态稳定。" }] };
+      },
+      streamEvents: neverStream,
+    },
+    turnCoordinator: coordinator,
+  });
+  const send = (clientTurnId: string, message: string) =>
+    app.request("/api/users/me/coach/chat", {
+      method: "POST",
+      headers: { authorization: "Bearer signed", "content-type": "application/json" },
+      body: JSON.stringify({ session_id: "session-1", client_turn_id: clientTurnId, message }),
+    });
+  assert.equal((await send("turn-1", "最近状态怎么样？")).status, 200);
+  assert.deepEqual((invocations[0] as { metadata: Record<string, unknown> }).metadata.skill_binding, binding);
+  assert.equal((await send("turn-1", "最近状态怎么样？")).status, 200);
+  assert.equal((await send("turn-2", "那恢复呢？")).status, 200);
+  assert.equal(resolutions, 2, "each new turn resolves the binding once; the replay did not");
+  assert.equal(invocations.length, 2);
 });

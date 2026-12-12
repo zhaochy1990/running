@@ -1,5 +1,5 @@
 export type { RunnableConfig } from "@langchain/core/runnables";
-export { Command } from "@langchain/langgraph";
+export { Command, InMemoryStore, MemorySaver } from "@langchain/langgraph";
 export type {
   ChannelVersions,
   Checkpoint,
@@ -26,6 +26,7 @@ export type {
 } from "./agents/coachAgent.js";
 export { CoachContext, createCoachAgent } from "./agents/coachAgent.js";
 export { flushLangfuse, isLangfuseEnabled } from "./agents/langfuse.js";
+export type { SkillCatalogEntry, SkillSelectionInput } from "./agents/qa/skillSelector.js";
 export { assertWeeksLinkedToPhases, masterPlanToContent } from "./agents/training/content.js";
 export type { CoachTurnScopeValue } from "./agents/turnScope.js";
 export { CoachTurnScope } from "./agents/turnScope.js";
@@ -105,12 +106,17 @@ export {
   runRollingProjection,
   storedWeeklyDocOf,
 } from "./graph/rolling/index.js";
+export type { ActiveSkill, SkillBinding, SkillPackCall, SkillPackCallOutcome, SkillPackReader } from "./skills-runtime/activePack.js";
+export { ActiveSkillPack, currentSkillPack, gatewayIdSchema, runWithSkillPack, skillBindingSchema } from "./skills-runtime/activePack.js";
 export {
   createSkillTrialRunner,
+  type SkillPackExecution,
   type SkillSnapshot,
   type SkillTrialEnvelope,
+  type SkillTrialEvidence,
   type SkillTrialReply,
   type SkillTrialRunner,
+  type SkillTrialTool,
   type SkillTrialToolResult,
   skillSnapshotSchema,
   skillTrialEnvelopeSchema,

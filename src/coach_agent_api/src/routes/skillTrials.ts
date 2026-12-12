@@ -46,11 +46,11 @@ export function registerSkillTrialRoutes(app: Hono<AuthEnv>, config: SkillTrialR
       try {
         const result = await config.run(
           envelope,
-          async (id, version, input) => {
+          async (skillId, skillVersion, id, version, input) => {
             const response = await transport(`${config.gatewayUrl}/internal/coach/skill-trials/${envelope.trial_id}/tool-calls`, {
               method: "POST",
               headers: { "content-type": "application/json", "x-skill-trial-token": envelope.tool_token },
-              body: JSON.stringify({ tool_id: id, tool_version: version, input }),
+              body: JSON.stringify({ tool_id: id, tool_version: version, skill_id: skillId, skill_version: skillVersion, input }),
               redirect: "error",
               signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
             });

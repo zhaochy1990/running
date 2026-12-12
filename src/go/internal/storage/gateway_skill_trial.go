@@ -22,6 +22,7 @@ type GatewaySkillTrial struct {
 	Digest        string          `gorm:"size:64;not null"`
 	SourceVersion uint64          `gorm:"not null"`
 	ToolVersions  json.RawMessage `gorm:"type:json;not null"`
+	SkillRefs     json.RawMessage `gorm:"type:json"`
 	UsedCalls     int             `gorm:"not null"`
 	StartedAt     time.Time       `gorm:"not null"`
 	ExpiresAt     time.Time       `gorm:"index;not null"`
