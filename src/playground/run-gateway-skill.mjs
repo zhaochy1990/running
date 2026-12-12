@@ -2,7 +2,7 @@ const dataSource = "testing";
 const maxModelSteps = 9;
 const maxToolCalls = 24;
 
-export async function runGatewaySkill({ skill, question, context, complete, gateway }) {
+export async function runGatewaySkill({ skill, question, context: { user_id, as_of }, complete, gateway }) {
   const instructions = skill.files["SKILL.md"];
   if (!instructions?.trim()) throw new Error(`Missing SKILL.md for ${skill.skill_id}@${skill.version}`);
 
@@ -51,7 +51,7 @@ export async function runGatewaySkill({ skill, question, context, complete, gate
         .filter(Boolean)
         .join("\n\n"),
     },
-    { role: "user", content: `测试日期：${context.as_of}\n\n${question}` },
+    { role: "user", content: `测试日期：${as_of}\n\n${question}` },
   ];
 
   const trace = [];
@@ -83,30 +83,35 @@ export async function runGatewaySkill({ skill, question, context, complete, gate
       } else if (!tool || trace.length >= maxToolCalls) {
         result = { error: tool ? "tool_call_limit" : "tool_unavailable" };
       } else {
-        const trustedContext = { user_id: context.user_id };
+        const trustedContext = { user_id };
         const contextProperties = tool.config.context_schema?.properties ?? {};
-        if (Object.hasOwn(contextProperties, "asof")) trustedContext.asof = context.as_of;
+        if (Object.hasOwn(contextProperties, "asof")) trustedContext.asof = as_of;
         const response = await gateway("/tool-trials", {
           data_source_id: dataSource,
           tool_id: name,
           tool_version: tool.version,
           context: trustedContext,
           input,
-        });
-        const { call_id, tool_id, tool_version, outcome, output_validation, data_source_id, data_source_version, output, error } = response;
-        if (
-          !call_id ||
-          tool_id !== name ||
-          tool_version !== tool.version ||
-          data_source_id !== dataSource ||
-          (data_source_version !== undefined && sourceVersion !== undefined && data_source_version !== sourceVersion)
-        ) {
-          throw new Error(`Unexpected Gateway tool response for ${name}@${tool.version}`);
+        }).catch(() => null);
+        if (!response) {
+          trace.push({ tool_id: name, tool_version: tool.version, outcome: "tool_unavailable", output_validation: "not_checked" });
+          result = { error: "tool_unavailable" };
+        } else {
+          const { call_id, tool_id, tool_version, outcome, output_validation, data_source_id, data_source_version, output, error } = response;
+          if (
+            !call_id ||
+            tool_id !== name ||
+            tool_version !== tool.version ||
+            data_source_id !== dataSource ||
+            (data_source_version !== undefined && sourceVersion !== undefined && data_source_version !== sourceVersion)
+          ) {
+            throw new Error(`Unexpected Gateway tool response for ${name}@${tool.version}`);
+          }
+          sourceVersion ??= data_source_version;
+          const callTrace = { call_id, tool_id, tool_version, outcome, output_validation, data_source_id, data_source_version };
+          trace.push(callTrace);
+          result = hasEvidence(callTrace) ? { outcome, output } : { error: error ?? outcome };
         }
-        sourceVersion ??= data_source_version;
-        const callTrace = { call_id, tool_id, tool_version, outcome, output_validation, data_source_id, data_source_version };
-        trace.push(callTrace);
-        result = hasEvidence(callTrace) ? { outcome, output } : { error: error ?? outcome };
       }
       messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });
     }

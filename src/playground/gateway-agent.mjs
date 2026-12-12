@@ -2,6 +2,7 @@ import { pathToFileURL } from "node:url";
 import { runGatewaySkill } from "./run-gateway-skill.mjs";
 
 const gatewayQuestionLimit = 8000;
+const athleteUUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 
 function includeRecentHistory(question, history) {
   if (!question.trim() || Buffer.byteLength(question) > gatewayQuestionLimit) {
@@ -77,6 +78,17 @@ export async function createGatewayAgent({ adminOrigin, adminToken, deepseekApiK
   const catalog = snapshots.map(({ skill_id, name, summary, scenarios }) => ({ skill_id, name, summary, scenarios }));
 
   return async function ask({ question, context, history = [] }) {
+    const { user_id, as_of } = context ?? {};
+    if (
+      typeof user_id !== "string" ||
+      !athleteUUID.test(user_id) ||
+      user_id === "00000000-0000-0000-0000-000000000000" ||
+      typeof as_of !== "string" ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(as_of) ||
+      new Date(as_of).toJSON()?.slice(0, 10) !== as_of
+    ) {
+      throw new Error("Testing context requires a canonical athlete UUID and an as_of date in YYYY-MM-DD format");
+    }
     const trialQuestion = includeRecentHistory(question, history);
     const selection = await complete(
       [
@@ -92,7 +104,7 @@ export async function createGatewayAgent({ adminOrigin, adminToken, deepseekApiK
     if (id === null) return { outcome: "no_matching_skill" };
     const skill = skills.get(id);
     if (!skill) throw new Error("Model selected an unconfigured skill");
-    return runGatewaySkill({ skill, question: trialQuestion, context, complete, gateway });
+    return runGatewaySkill({ skill, question: trialQuestion, context: { user_id, as_of }, complete, gateway });
   };
 }
 
@@ -127,7 +139,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     context: { user_id: TESTING_ATHLETE_ID, as_of: TESTING_AS_OF },
   });
   if (skill_id) console.log(`${skill_id}@${skill_version}`);
-  for (const call of trace) console.log(`${call.tool_id}@${call.tool_version} · ${call.outcome} · ${call.call_id}`);
+  for (const call of trace) console.log([`${call.tool_id}@${call.tool_version}`, call.outcome, call.call_id].filter(Boolean).join(" · "));
   console.log(reply ?? outcome);
   if (outcome !== "ok") process.exitCode = 1;
 }
