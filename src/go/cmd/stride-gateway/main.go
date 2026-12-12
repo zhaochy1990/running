@@ -12,26 +12,25 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/spf13/cobra"
 	"github.com/zhaochy1990/stride/internal/api"
 	"github.com/zhaochy1990/stride/internal/gateway"
 	"github.com/zhaochy1990/stride/internal/health"
+	"github.com/zhaochy1990/stride/internal/httplog"
 	"github.com/zhaochy1990/stride/internal/storage"
+	"github.com/zhaochy1990/x/logger"
+	"go.uber.org/zap"
 )
 
-func newGatewayCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "gateway",
-		Short: "Run the independent Stride Tooling Gateway",
-		Args:  cobra.NoArgs,
-		RunE:  func(_ *cobra.Command, _ []string) error { return runGateway() },
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
 	}
 }
 
-func runGateway() error {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
+func run(ctx context.Context, args []string) error {
 	config := gateway.Config{
 		CoachSource:        os.Getenv("STRIDE_GATEWAY_COACH_DATA_SOURCE"),
 		CoachToken:         os.Getenv("STRIDE_GATEWAY_COACH_TOKEN"),
@@ -41,6 +40,19 @@ func runGateway() error {
 	if err := json.Unmarshal([]byte(os.Getenv("STRIDE_GATEWAY_SOURCE_POLICY")), &config.Sources); err != nil || len(config.Sources) == 0 {
 		return fmt.Errorf("STRIDE_GATEWAY_SOURCE_POLICY must specify allowed Stride API origins and credential references")
 	}
+	if len(args) == 1 && args[0] == "check-upstreams" {
+		checkCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		if err := gateway.CheckUpstreams(checkCtx, config.Sources); err != nil {
+			return err
+		}
+		fmt.Println("Stride API upstreams ready")
+		return nil
+	}
+	if len(args) != 0 {
+		return fmt.Errorf("usage: stride-gateway [check-upstreams]")
+	}
+
 	if config.CoachToken != "" {
 		versions := os.Getenv("STRIDE_GATEWAY_COACH_VERSIONS")
 		if versions == "" {
@@ -83,11 +95,14 @@ func runGateway() error {
 
 	gin.SetMode(gin.ReleaseMode)
 	auth := api.NewAuthenticator("", verifier)
-	router := service.Router(auth.RequireAdmin(), api.AdminCallerID, health.Endpoint(map[string]health.Check{"mysql": store.Ping}))
+	log := logger.MustGetLogger(&logger.LoggerConfig{Format: "json", ServiceName: "stride-gateway", Level: "info"})
+	defer func() { _ = log.Sync() }()
+	router := service.Router(auth.RequireAdmin(), api.AdminCallerID, health.Endpoint(map[string]health.Check{"mysql": store.Ping}), httplog.RouteMiddleware(log))
 	addr := os.Getenv("STRIDE_GATEWAY_ADDR")
 	if addr == "" {
 		addr = ":8080"
 	}
+	log.Info("starting stride-gateway", zap.String("version", os.Getenv("APP_VERSION")), zap.String("listen", addr))
 	server := &http.Server{Addr: addr, Handler: router, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 80 * time.Second}
 	done := make(chan error, 1)
 	go func() { done <- server.ListenAndServe() }()

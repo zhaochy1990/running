@@ -113,7 +113,7 @@ composite action 驱动（见 ADR 0031）：
 
 1. **bump-versions** —— 按 `.github/release-packages.json` 的路径判据算出本次 push 触及的
    制品及其下一个 CalVer（`YYYY.M.MICRO`，逐制品递增，跨月归 1）。**不写文件、不提交。**
-2. **build** —— `stride-worker` / `stride-api` / `stride-coach-api` / `stride-coach-worker` /
+2. **build** —— `stride-worker` / `stride-api` / `stride-gateway` / `stride-coach-api` / `stride-coach-worker` /
    `stride-web` 中变更的那些，在独立 runner 上并行构建，镜像推送到**阿里云 ACR**。
    每个用独立的 BuildKit GHA cache scope，避免并发导出缓存互相覆盖。
 3. **commit-versions** —— 全部构建成功后，把本次发布计划写进仓库根的 `versions.json`，
@@ -121,8 +121,7 @@ composite action 驱动（见 ADR 0031）：
    重算会记下一个没有任何镜像存在的版本号。
 
 随后 `pin-images` job 把发布计划 dispatch 给 `stride-devops` 的 `pin-images.yml`，由后者在
-固定分支 `deploy/pin-images` 上累加更新整栈的 `versions.env` 并开 PR。合并那个 PR + 在 CVM
-跑 `./up.sh` 才是上线。
+固定分支 `deploy/pin-images` 上累加更新整栈的 `versions.env` 并开 PR。合并后按 [K8s 部署说明](https://github.com/zhaochy1990/stride-devops/blob/master/k8s/README.md#deploy--rollback) 执行获批的部署。
 
 **不再推 GHCR，也不再推 `:latest`。** `versions.env` 锁定精确 tag，没有任何消费方读浮动 tag。
 阿里云个人版 ACR 不支持 BuildKit 0.32 默认生成的 OCI artifact provenance，因此
@@ -130,6 +129,12 @@ BuildKit 固定为最后确认可用的 `v0.31.2`。
 
 构建失败时 `versions.json` 保持不动，下次 push 会算出同样的版本号重新构建；残留只是几个
 没有任何清单引用的孤儿镜像 tag。
+
+#### Tooling Gateway
+
+`src/go/Dockerfile.gateway` 构建 `./cmd/stride-gateway`，产物发布到 ACR `stride/stride-gateway`。
+PR 镜像检查与 release 使用相同的 Go 依赖路径。Gateway 入口、Dockerfile 与独用包的变更只发布 Gateway。共享 Go 包的变更发布依赖它的镜像。
+发布完成后由 `pin-images` 更新 `STRIDE_GATEWAY_IMAGE_TAG`。启动顺序及独立回退见 [Kubernetes 发布说明](https://github.com/zhaochy1990/stride-devops/blob/master/k8s/README.md#tooling-gateway)。
 
 #### Race detection worker configuration
 

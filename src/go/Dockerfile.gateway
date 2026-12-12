@@ -1,0 +1,17 @@
+FROM golang:1.25-alpine AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/stride-gateway ./cmd/stride-gateway
+
+FROM alpine:3.20
+ARG APP_VERSION=dev
+ENV APP_VERSION=$APP_VERSION TZ=UTC
+RUN apk add --no-cache ca-certificates wget && adduser -D -u 10001 gateway
+COPY --from=build /out/stride-gateway /usr/local/bin/stride-gateway
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:8080/health >/dev/null 2>&1 || exit 1
+USER gateway
+ENTRYPOINT ["/usr/local/bin/stride-gateway"]

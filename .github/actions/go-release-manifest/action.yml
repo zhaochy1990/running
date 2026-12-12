@@ -1,0 +1,25 @@
+name: Resolve Go release paths
+description: Extend the release manifest with each Go image's local build dependencies.
+inputs:
+  base:
+    description: Base commit used to include previous Go build inputs.
+    required: false
+outputs:
+  path:
+    description: Path to the resolved release manifest.
+    value: ${{ steps.manifest.outputs.path }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v5
+      with:
+        go-version-file: src/go/go.mod
+        cache-dependency-path: src/go/go.sum
+    - id: manifest
+      shell: bash
+      env:
+        RELEASE_BASE: ${{ inputs.base }}
+      run: |
+        manifest="$RUNNER_TEMP/stride-release-packages.json"
+        bash .github/actions/go-release-manifest/resolve.sh "$RELEASE_BASE" > "$manifest"
+        echo "path=$manifest" >> "$GITHUB_OUTPUT"

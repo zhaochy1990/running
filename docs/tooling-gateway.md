@@ -1,8 +1,8 @@
 # Tooling Gateway 首期
 
-[设计与验收](https://github.com/zhaochy1990/stride-devops/issues/1210) · [实施工单](https://github.com/zhaochy1990/stride-devops/issues/1222)
+[设计与验收](https://github.com/zhaochy1990/stride-devops/issues/1210) · [实施工单](https://github.com/zhaochy1990/stride-devops/issues/1222) · [部署工单](https://github.com/zhaochy1990/stride-devops/issues/1224)
 
-`stride gateway` 是 `stride-api` 镜像的独立 Go 进程。Gateway 使用专用 MySQL 保存配置、版本、一次性生产写入确认和脱敏调用记录。业务数据由生产与测试的 Stride API 分别读写各自的数据库。
+`stride-gateway` 由 `go build ./cmd/stride-gateway` 构建，并以独立 CalVer 发布至 ACR 的 `stride/stride-gateway`。Gateway 使用专用 MySQL 保存配置、版本、一次性生产写入确认和脱敏调用记录。业务数据由生产与测试的 Stride API 分别读写各自的数据库。
 
 ## 启动与切换
 
@@ -32,9 +32,9 @@
 }
 ```
 
-Kubernetes 先提供 `stride/stride-gateway` Secret，包含 DSN、数据源 policy 及 policy 所引用的凭据。用带有 `stride gateway` 子命令的 `STRIDE_API_IMAGE_TAG` 执行 `k8s/deploy.sh gateway`。Admin 的 Caddy 路由由 `k8s/deploy.sh infra` 部署。Coach 切换用可选的 `stride/stride-gateway-coach` Secret，键为 `url`、`token`、`versions`，随后更新 Gateway 和 Coach API。Gateway 服务仅提供集群内地址。
+Kubernetes 通过 `STRIDE_GATEWAY_IMAGE_TAG` 钉选 Gateway 专用镜像。部署由 `k8s/deploy.sh gateway` 单独执行。数据源策略由 ConfigMap 提供，MySQL DSN、API 凭据和 Coach 凭据由 Secret 提供。部署、验证、日志关联及回退顺序见 [Kubernetes 发布说明](https://github.com/zhaochy1990/stride-devops/blob/master/k8s/README.md#tooling-gateway)。
 
-本地 Compose 启用 `tooling-gateway` profile。设置数据源 policy、Admin client ID，必要时覆盖 `STRIDE_GATEWAY_MYSQL_DSN`。本地 MySQL 新卷自动创建 `tooling_gateway`。已有卷可用单独的 Gateway DSN 指向已创建的元数据数据库。Vite 开发代理通过 `VITE_DEV_GATEWAY_PROXY` 指向 Gateway，页面路由为 `/tooling-gateway`。工具和数据源详情可通过 URL 中的 `view` 和 `id` 直接打开，例如 `/tooling-gateway?view=tools&id=get_activity_details`。
+本地 Compose 通过 `tooling-gateway` profile 使用同一钉选镜像，配置见 [隔离 Compose 说明](https://github.com/zhaochy1990/stride-devops/blob/master/local/README.md#tooling-gateway)。Admin Vite 开发代理通过 `VITE_DEV_GATEWAY_PROXY` 指向 Gateway。工具详情支持直达，例如 `/tooling-gateway?view=tools&id=get_activity_details`。
 
 ## 现有 Coach 入口
 

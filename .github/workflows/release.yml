@@ -48,10 +48,15 @@ jobs:
         with:
           # required: change detection diffs against github.event.before
           fetch-depth: 0
+      - id: manifest
+        uses: ./.github/actions/go-release-manifest
+        with:
+          base: ${{ inputs.base || github.event.before }}
       - id: bump
         uses: zhaochy1990/configurations/calver-release@v1
         with:
           phase: bump-versions
+          manifest: ${{ steps.manifest.outputs.path }}
           # push events diff against the pushed-to ref; a manual dispatch uses
           # the recovery `base` input (empty falls through to the push default).
           base: ${{ inputs.base || github.event.before }}
@@ -115,6 +120,7 @@ jobs:
           case "$NAME" in
             stride-worker)       context=src/go; file=src/go/Dockerfile ;;
             stride-api)          context=src/go; file=src/go/Dockerfile.api ;;
+            stride-gateway)      context=src/go; file=src/go/Dockerfile.gateway ;;
             stride-coach-api)    context=.;     file=src/coach_agent_api/Dockerfile ;;
             stride-coach-worker) context=.;     file=src/coach_agent_worker/Dockerfile ;;
             stride-web)          context=.;     file=Dockerfile.web ;;
