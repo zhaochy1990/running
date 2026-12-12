@@ -23,6 +23,7 @@ import (
 
 const skillKind = "skill"
 const maxSkillFiles = 32
+const maxSkillToolDependencies = 32
 const maxSkillFileBytes = 64 << 10
 const maxSkillManifestBytes = 16 << 10
 
@@ -441,7 +442,7 @@ func (v *skillValidation) checkResources(manifest skillManifest) {
 
 func (s *Service) resolveSkillDependencies(ctx context.Context, v *skillValidation, manifest skillManifest) error {
 	declared := make(map[string]bool)
-	if len(manifest.RequiredTools)+len(manifest.OptionalTools) > 32 {
+	if len(manifest.RequiredTools)+len(manifest.OptionalTools) > maxSkillToolDependencies {
 		v.issue("config.yaml.required_tools", "too_many_dependencies", "一个包最多包含 32 项工具依赖", "error")
 		return nil
 	}

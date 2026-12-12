@@ -80,7 +80,7 @@ func TestActivityTrialAndCoachExecution(t *testing.T) {
 	adminToken := token("gateway-admin", "admin")
 	userToken := token("gateway-athlete", "user")
 
-	call := func(method, path, auth string, payload any, status int) map[string]any {
+	request := func(method, path, auth string, payload any, status int) []byte {
 		t.Helper()
 		raw, err := json.Marshal(payload)
 		must(t, err)
@@ -96,8 +96,12 @@ func TestActivityTrialAndCoachExecution(t *testing.T) {
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
 		equal(t, status, rec.Code, rec.Body.String())
+		return rec.Body.Bytes()
+	}
+	call := func(method, path, auth string, payload any, status int) map[string]any {
+		t.Helper()
 		var body map[string]any
-		must(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		must(t, json.Unmarshal(request(method, path, auth, payload, status), &body))
 		return body
 	}
 
@@ -110,11 +114,33 @@ func TestActivityTrialAndCoachExecution(t *testing.T) {
 		call("PUT", path, "admin", map[string]any{"revision": 0, "config": source}, 200)
 		call("POST", path+"/publish", "admin", map[string]int{"revision": 1}, 200)
 	}
-	for id, tool := range ActivityTools() {
+	activityTools := ActivityTools()
+	for id, tool := range activityTools {
 		path := prefix + "/tools/" + id
 		call("PUT", path, "admin", map[string]any{"revision": 0, "config": tool}, 200)
 		call("POST", path+"/publish", "admin", map[string]int{"revision": 1}, 200)
 	}
+	versionsPath := prefix + "/tools/versions"
+	versions := []storage.GatewayToolVersion{{ToolID: "set_activity_feel", Version: 1}, {ToolID: "get_activity_details", Version: 1}, {ToolID: "set_activity_feel", Version: 1}}
+	var records []map[string]any
+	must(t, json.Unmarshal(request("POST", versionsPath, "admin", versions, 200), &records))
+	equal(t, len(versions), len(records))
+	for i, pin := range versions {
+		equal(t, pin.ToolID, records[i]["tool_id"])
+		equal(t, float64(pin.Version), records[i]["version"])
+		raw, err := json.Marshal(activityTools[pin.ToolID])
+		must(t, err)
+		var expected map[string]any
+		must(t, json.Unmarshal(raw, &expected))
+		equal(t, expected, records[i]["config"])
+	}
+	request("GET", prefix+"/tools/get_activity_details/versions/1", "admin", nil, 404)
+	source := call("GET", prefix+"/data-sources/testing/versions/1", "admin", nil, 200)
+	equal(t, "Testing fixture", source["config"].(map[string]any)["name"])
+	equal(t, "[]", string(request("POST", versionsPath, "admin", []storage.GatewayToolVersion{}, 200)))
+	call("POST", versionsPath, "user", versions, 403)
+	call("POST", versionsPath, "admin", nil, 400)
+	call("POST", versionsPath, "admin", []storage.GatewayToolVersion{{ToolID: "get_activity_details"}}, 400)
 
 	trial := func(source, tool string, input map[string]any) TrialRequest {
 		return TrialRequest{DataSourceID: source, ToolID: tool, ToolVersion: 1, Context: map[string]any{"user_id": user}, Input: input}
@@ -145,6 +171,7 @@ func TestActivityTrialAndCoachExecution(t *testing.T) {
 	readTool.NotFoundAsEmpty = false
 	call("PUT", prefix+"/tools/get_activity_details", "admin", map[string]any{"revision": 1, "config": readTool}, 200)
 	call("PUT", prefix+"/tools/get_activity_details", "admin", map[string]any{"revision": 1, "config": readTool}, 409)
+	call("POST", versionsPath, "admin", []storage.GatewayToolVersion{{ToolID: "get_activity_details", Version: 1}, {ToolID: "get_activity_details", Version: 2}}, 404)
 	draft := read
 	draft.ToolVersion, draft.DraftRevision = 0, 2
 	equal(t, "invalid_output", call("POST", prefix+"/tool-trials", "admin", draft, 502)["outcome"])
