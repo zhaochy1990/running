@@ -1,3 +1,5 @@
+import { pathToFileURL } from "node:url";
+
 const gatewayQuestionLimit = 8000;
 
 function includeRecentHistory(question, history) {
@@ -106,7 +108,7 @@ export async function createGatewayAgent({ adminOrigin, adminToken, deepseekApiK
 
 const question = "我上周日跑的怎么样？";
 
-if (import.meta.main) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const {
     STRIDE_ADMIN_ORIGIN = "https://admin.stride-running.cn",
     STRIDE_ADMIN_TOKEN,
