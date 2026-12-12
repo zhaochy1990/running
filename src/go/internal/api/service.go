@@ -294,6 +294,7 @@ type Config struct {
 	// User-facing race catalog (issue #390): published-only reads for the
 	// 小程序 race center. Leave zero to run without the endpoints.
 	RaceCatalogStore RaceCatalogStore
+	CoachToolStore   CoachToolStore
 
 	// CityAIDraft configures the AI city-content draft generator (issue #332).
 	// Leave zero to keep the ai-draft endpoint answering 501
@@ -410,6 +411,7 @@ type Service struct {
 	posterMap       *posterMapRoutes
 	raceContent     *raceContentRoutes
 	raceCatalog     *raceCatalogRoutes
+	coachTools      coachToolRoutes
 	workouts        *workoutRoutes
 	sharedWorkouts  *sharedWorkoutRoutes
 	webhook         *webhookRoutes
@@ -498,6 +500,7 @@ func NewService(cfg Config) *Service {
 		raceStrategy:            newRaceStrategyRoutes(cfg.RaceStrategyStore, log),
 		raceContent:             newRaceContentRoutes(cfg.RaceContentStore, cfg.CityAIDraft, log),
 		raceCatalog:             newRaceCatalogRoutes(cfg.RaceCatalogStore, log),
+		coachTools:              coachToolRoutes{store: cfg.CoachToolStore, log: log},
 		workouts:                newWorkoutRoutes(cfg.WorkoutStore, cfg.WorkoutPusher, cfg.ScheduledWorkoutStore, cfg.PushedScheduleReader, log),
 		sharedWorkouts:          newSharedWorkoutRoutes(cfg.WorkoutStore, log),
 		webhook:                 newWebhookRoutes(cfg.WebhookAdapters, cfg.WebhookEventStore, cfg.WebhookUserResolver, cfg.Enqueuer, cfg.WebhookFetchJobType, cfg.WebhookEnqueueEnabled, log),
@@ -612,6 +615,7 @@ func (s *Service) Router() *gin.Engine {
 	// Rolling weekly materialization channel (#858 PR-A): the TS worker applies
 	// weekly docs in batches and lists materialized weeks (internal tier only).
 	s.weeklyPlan.registerInternal(authed)
+	s.coachTools.register(authed)
 	s.planAdjustment.registerInternal(authed)
 	s.planInjury.registerInternal(authed)
 	// Internal-tier sync user list (devops#661): the daily/weekly GHA

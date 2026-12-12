@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { getLogger, loadConfig } from "@stride/common";
 import convict from "convict";
+import { z } from "zod";
 import type { ApiConfig, LoadApiConfigOptions, MySqlConfig, RawApiConfig } from "./dto/config.js";
 
 const logger = getLogger("CoachAgentApi:config");
@@ -28,6 +29,8 @@ const databaseName = (value: unknown): void => {
     throw new Error("must be a plain MySQL identifier");
   }
 };
+
+const defaultGatewayVersions = '{"get_activity_details":1,"set_activity_feel":1}';
 
 const schema: convict.Schema<RawApiConfig> = {
   api: {
@@ -114,6 +117,11 @@ const schema: convict.Schema<RawApiConfig> = {
     },
     internal_token: { format: requiredString, default: "", env: "STRIDE_COACH_GO_API_INTERNAL_TOKEN", sensitive: true },
   },
+  tool_gateway: {
+    base_url: { format: String, default: "", env: "STRIDE_COACH_TOOL_GATEWAY_URL" },
+    token: { format: String, default: "", env: "STRIDE_COACH_TOOL_GATEWAY_TOKEN", sensitive: true },
+    versions: { format: String, default: defaultGatewayVersions, env: "STRIDE_COACH_TOOL_GATEWAY_VERSIONS" },
+  },
   share: {
     wxacode_base_url: {
       doc: "Auth service origin exposing POST /api/internal/wxacode (#714); empty disables wxacode generation (share rows keep wxacode_url NULL)",
@@ -190,6 +198,13 @@ export function loadApiConfig(options: LoadApiConfigOptions): ApiConfig {
   const raw = loadConfig({ schema, configFiles: options.configFiles, env: rawEnv, strict: true });
   const configDir = dirname(options.configFiles[0] ?? "");
   const publicKeyPem = resolvePublicKey(raw.auth, configDir);
+  const gateway = raw.tool_gateway;
+  if (Boolean(gateway.base_url) !== Boolean(gateway.token)) {
+    throw new Error("tool_gateway.base_url and tool_gateway.token must be configured together");
+  }
+  const versions = gateway.base_url
+    ? z.record(z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/), z.number().int().positive()).parse(JSON.parse(gateway.versions || defaultGatewayVersions))
+    : undefined;
 
   return {
     host: raw.api.host,
@@ -198,6 +213,7 @@ export function loadApiConfig(options: LoadApiConfigOptions): ApiConfig {
     persistenceDatabase: raw.persistence_database,
     planJobs: { amqpUrl: raw.plan_jobs.amqp_url, queues: raw.plan_jobs.queues },
     goApi: { baseUrl: raw.go_api.base_url, internalToken: raw.go_api.internal_token },
+    ...(versions ? { toolGateway: { baseUrl: gateway.base_url, token: gateway.token, versions } } : {}),
     share: {
       wxacodeBaseUrl: raw.share.wxacode_base_url,
       wxacodeInternalToken: raw.share.wxacode_internal_token,

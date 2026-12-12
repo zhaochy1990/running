@@ -387,6 +387,7 @@ func runAPI() error {
 		RaceStrategyStore:       store,
 		RaceContentStore:        store,
 		RaceCatalogStore:        store,
+		CoachToolStore:          store,
 		RaceItemGeocoder:        newAMapGeocoder(cfg.AMap),
 		// Share-poster static-map proxy (devops#944): the client is passed
 		// through unconfigured so the endpoint answers 503 and the poster

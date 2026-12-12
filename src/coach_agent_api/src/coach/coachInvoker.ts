@@ -1,6 +1,7 @@
 import { type ActivityFeelWriter, type CoachAgentConfig, createCoachAgent, type DataProvider, getAgentConfig } from "@stride/coach-agent";
 import type { Persistence } from "../persistence/index.js";
 import { warnOnDegradedReply } from "../publicResponse.js";
+import type { CoachToolGateway } from "./toolGateway.js";
 
 /**
  * One LangGraph stream chunk: `[stream_mode, payload]`. The adapter requests
@@ -33,7 +34,13 @@ export class CoachInvokerImpl implements CoachInvoker {
   /** The qa role's output ceiling, i.e. the budget reasoning tokens also draw on. */
   private readonly maxOutputTokens: number;
 
-  constructor(dataProvider: DataProvider, coachConfig: CoachAgentConfig, persistence: Persistence, activityFeelWriter?: ActivityFeelWriter) {
+  constructor(
+    dataProvider: DataProvider,
+    coachConfig: CoachAgentConfig,
+    persistence: Persistence,
+    activityFeelWriter?: ActivityFeelWriter,
+    private readonly gateway?: CoachToolGateway,
+  ) {
     this.dataProvider = dataProvider;
     this.coachConfig = coachConfig;
     this.persistence = persistence;
@@ -42,13 +49,15 @@ export class CoachInvokerImpl implements CoachInvoker {
   }
 
   async invoke(input: unknown, invocationConfig: Record<string, unknown>) {
-    const result = await this.agent.invoke(input, invocationConfig);
+    const run = () => this.agent.invoke(input, invocationConfig);
+    const result = await (this.gateway ? this.gateway.runForTurn(invocationConfig, run) : run());
     warnOnDegradedReply(result, this.maxOutputTokens, this.turnContext(invocationConfig));
     return result;
   }
 
   async streamEvents(input: unknown, invocationConfig: Record<string, unknown>) {
-    const events = await this.agent.stream(input, { ...invocationConfig, streamMode: ["messages", "values"] });
+    const run = () => this.agent.stream(input, { ...invocationConfig, streamMode: ["messages", "values"] });
+    const events = await (this.gateway ? this.gateway.runForTurn(invocationConfig, run) : run());
     return { events: this.watchForDegradedReply(events, invocationConfig) };
   }
 
@@ -63,13 +72,26 @@ export class CoachInvokerImpl implements CoachInvoker {
     invocationConfig: Record<string, unknown>,
   ): AsyncIterable<readonly [string, unknown]> {
     let lastState: unknown;
-    for await (const chunk of events) {
-      if (chunk[0] === "values") {
-        lastState = chunk[1];
+    const iterator = events[Symbol.asyncIterator]();
+    const run = <T>(step: () => T): T => (this.gateway ? this.gateway.runForTurn(invocationConfig, step) : step());
+    let exhausted = false;
+    try {
+      for (;;) {
+        const next = await run(() => iterator.next());
+        if (next.done) {
+          exhausted = true;
+          break;
+        }
+        const chunk = next.value;
+        if (chunk[0] === "values") {
+          lastState = chunk[1];
+        }
+        yield chunk;
       }
-      yield chunk;
+      warnOnDegradedReply(lastState, this.maxOutputTokens, this.turnContext(invocationConfig));
+    } finally {
+      if (!exhausted && iterator.return) await run(() => iterator.return?.());
     }
-    warnOnDegradedReply(lastState, this.maxOutputTokens, this.turnContext(invocationConfig));
   }
 
   /** Turn identifiers to correlate a warning with the request that caused it. */

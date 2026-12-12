@@ -1,3 +1,9 @@
+export interface GatewayConfig {
+  baseUrl: string;
+  token: string;
+  versions: Record<string, number>;
+}
+
 export interface RawApiConfig {
   api: {
     host: string;
@@ -15,6 +21,7 @@ export interface RawApiConfig {
   persistence_database: MySqlConfig;
   plan_jobs: { amqp_url: string; queues: { work: string; retry: string; poison: string } };
   go_api: { base_url: string; internal_token: string };
+  tool_gateway: { base_url: string; token: string; versions: string };
   /** Coach chat sharing (#715). wxacode is optional: empty base_url disables it (fail-soft by design). */
   share: {
     wxacode_base_url: string;
@@ -42,6 +49,7 @@ export interface ApiConfig {
   planJobs: { amqpUrl: string; queues: { work: string; retry: string; poison: string } };
   /** Go API internal endpoints (X-Internal-Token): plan-job create/poll (ADR 0033). */
   goApi: { baseUrl: string; internalToken: string };
+  toolGateway?: GatewayConfig;
   /** Coach chat sharing (#715); wxacodeBaseUrl empty = wxacode generation disabled. */
   share: {
     wxacodeBaseUrl: string;
