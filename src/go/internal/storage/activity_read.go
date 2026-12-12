@@ -57,6 +57,10 @@ const strengthActivityPredicate = `(sport_type IN (402, 800) ` +
 	`OR sport = 'strength' ` +
 	`OR lower(coalesce(sport_name, '')) LIKE '%strength%')`
 
+const joinedStrengthActivityPredicate = `(activities.sport_type IN (402, 800) ` +
+	`OR activities.sport = 'strength' ` +
+	`OR lower(coalesce(activities.sport_name, '')) LIKE '%strength%')`
+
 // shanghaiMonthExpr is the MySQL analogue of the Python _activity_month_sql
 // (substr(SHANGHAI_DAY_SQL, 1, 7)): the Shanghai-local YYYY-MM of a UTC instant.
 const shanghaiMonthExpr = `DATE_FORMAT(date + INTERVAL 8 HOUR, '%Y-%m')`

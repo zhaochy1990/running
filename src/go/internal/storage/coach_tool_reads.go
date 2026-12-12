@@ -214,7 +214,7 @@ func (s *Store) CoachActivitySummaries(ctx context.Context, user string, filter 
 		Joins("LEFT JOIN activity_training_load AS training ON training.user_id = activities.user_id AND training.label_id = activities.label_id").
 		Where("activities.user_id = ? AND activities.date >= ? AND activities.date < ?", user, filter.From.UTC(), filter.Before.UTC())
 	if filter.ExcludeStrength {
-		query = query.Where("NOT COALESCE(" + strengthActivityPredicate + ", FALSE)")
+		query = query.Where("NOT COALESCE(" + joinedStrengthActivityPredicate + ", FALSE)")
 	}
 	if !filter.After.IsZero() {
 		query = query.Where("(activities.date > ? OR (activities.date = ? AND activities.label_id > ?))",
