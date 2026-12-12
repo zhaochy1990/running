@@ -35,15 +35,14 @@ type ContextStore = Pick<
   | "getMasterPlanMetadataForDate"
   | "getRaceTarget"
   | "getSyncCoverage"
-> &
-  Partial<Pick<DataProvider, "getActivitySummariesByDateRange">>;
+>;
 
 export class DataProviderMasterPlanContextProvider implements MasterPlanContextProvider {
   constructor(private readonly store: ContextStore) {}
 
   /** L1 证据层要逐条活动的月度焦点：#803 起 master plan 不再只看周汇总。 */
   async loadActivities(userId: string, startDay: string, endDay: string): Promise<PhasingActivityInput[]> {
-    const rows = await this.activitySummaries(userId, startDay, endDay);
+    const rows = await this.store.getActivitiesByDateRange(userId, startDay, endDay);
     return rows.filter(isRunningActivity).map((activity) => ({
       shanghaiDay: activity.shanghaiDay,
       name: activity.name,
@@ -54,13 +53,6 @@ export class DataProviderMasterPlanContextProvider implements MasterPlanContextP
     }));
   }
 
-  private activitySummaries(userId: string, startDay: string, endDay: string): Promise<Activity[]> {
-    if (this.store.getActivitySummariesByDateRange) {
-      return this.store.getActivitySummariesByDateRange(userId, startDay, endDay);
-    }
-    return this.store.getActivitiesByDateRange(userId, startDay, endDay);
-  }
-
   async loadSnapshot(userId: string, asOf = new Date().toISOString()): Promise<ContextSnapshot> {
     const end = shanghaiDay(asOf);
     // past 2 years
@@ -69,7 +61,7 @@ export class DataProviderMasterPlanContextProvider implements MasterPlanContextP
     const [profile, injuries, activities, loads, recovery, pbs, calibration, races, activePlan, raceTarget, syncCoverage] = await Promise.all([
       this.store.getUserProfile(userId),
       this.store.getUserInjuries(userId),
-      this.activitySummaries(userId, macroStart, end),
+      this.store.getActivitiesByDateRange(userId, macroStart, end),
       this.store.getDailyTrainingLoadByDateRange(userId, recentStart, end),
       this.store.getDailyRecoveryByDateRange(userId, recentStart, end),
       this.store.getPersonalBests(userId, end),

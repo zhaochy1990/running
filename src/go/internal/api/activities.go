@@ -758,7 +758,7 @@ type linkedScheduledWorkoutDTO struct {
 // are always present (null when absent).
 type activityDetailResponse struct {
 	Activity               activityDetailDTO          `json:"activity"`
-	Coach                  *coachActivityDTO          `json:"coach,omitempty"`
+	Coach                  *coachActivityDTO          `json:"coach,omitempty" swaggerignore:"true"`
 	StrideTrainingLoad     *strideTrainingLoadDTO     `json:"stride_training_load"`
 	Segments               []segmentDTO               `json:"segments"`
 	KilometerSplits        []segmentDTO               `json:"kilometer_splits"`
