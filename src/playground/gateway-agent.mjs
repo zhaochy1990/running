@@ -103,3 +103,32 @@ export async function createGatewayAgent({ adminOrigin, adminToken, deepseekApiK
     return result;
   };
 }
+
+const question = "我上周日跑的怎么样？";
+
+if (import.meta.main) {
+  const {
+    STRIDE_ADMIN_ORIGIN = "https://admin.stride-running.cn",
+    STRIDE_ADMIN_TOKEN,
+    DEEPSEEK_API_KEY,
+    TESTING_ATHLETE_ID,
+    TESTING_AS_OF = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai", dateStyle: "short" }).format(),
+  } = process.env;
+  if (!STRIDE_ADMIN_TOKEN || !DEEPSEEK_API_KEY || !TESTING_ATHLETE_ID) {
+    throw new Error("Set STRIDE_ADMIN_TOKEN, DEEPSEEK_API_KEY and TESTING_ATHLETE_ID before running this example");
+  }
+
+  const ask = await createGatewayAgent({
+    adminOrigin: STRIDE_ADMIN_ORIGIN,
+    adminToken: STRIDE_ADMIN_TOKEN,
+    deepseekApiKey: DEEPSEEK_API_KEY,
+    skillVersions: { "poc-run-review": 1, "poc-recovery": 1 },
+  });
+  const { reply, skill_id, skill_version, trial_id, outcome } = await ask({
+    question,
+    context: { user_id: TESTING_ATHLETE_ID, as_of: TESTING_AS_OF },
+  });
+  if (skill_id) console.log(`${skill_id}@${skill_version} · ${trial_id}`);
+  console.log(reply ?? outcome);
+  if (outcome !== "ok") process.exitCode = 1;
+}
