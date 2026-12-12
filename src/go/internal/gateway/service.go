@@ -36,17 +36,21 @@ func New(store *storage.Store, config Config) (*Service, error) {
 	if err := validatePolicy(config); err != nil {
 		return nil, err
 	}
+	client := newUpstreamClient(8 * time.Second)
+	trialClient := &http.Client{Transport: client.Transport, CheckRedirect: client.CheckRedirect, Timeout: 70 * time.Second}
+	return &Service{store: store, config: config, client: client, skillTrialClient: trialClient}, nil
+}
+
+func newUpstreamClient(timeout time.Duration) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	client := &http.Client{
+	return &http.Client{
 		Transport: transport,
-		Timeout:   8 * time.Second,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+		Timeout:   timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	trialClient := &http.Client{Transport: transport, CheckRedirect: client.CheckRedirect, Timeout: 70 * time.Second}
-	return &Service{store: store, config: config, client: client, skillTrialClient: trialClient}, nil
 }
 
 type TrialRequest struct {

@@ -16,12 +16,7 @@ func CheckUpstreams(ctx context.Context, sources SourcePolicy) error {
 	if err := validatePolicy(Config{Sources: sources}); err != nil {
 		return err
 	}
-	client := &http.Client{
-		Timeout: 5 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	client := newUpstreamClient(5 * time.Second)
 	for _, source := range []string{"prod", "testing"} {
 		if len(sources[source]) == 0 {
 			return fmt.Errorf("Gateway has no Stride API origin for %s", source)

@@ -2,7 +2,7 @@ name: Resolve Go release paths
 description: Extend the release manifest with each Go image's local build dependencies.
 inputs:
   base:
-    description: Base commit for detection of deleted Go build inputs.
+    description: Base commit used to include previous Go build inputs.
     required: false
 outputs:
   path:

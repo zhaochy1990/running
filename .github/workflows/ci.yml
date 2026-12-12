@@ -105,6 +105,8 @@ jobs:
         uses: ./.github/actions/go-release-manifest
         with:
           base: ${{ github.event.pull_request.base.sha }}
+      - name: Check Go release path detection
+        run: bash .github/actions/go-release-manifest/verify.sh
       - id: plan
         uses: zhaochy1990/configurations/calver-release@v1
         with:
