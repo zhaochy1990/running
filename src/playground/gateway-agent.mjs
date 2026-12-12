@@ -19,7 +19,7 @@ async function loginAdmin({ adminOrigin, clientId, email, password }) {
     signal: AbortSignal.timeout(15_000),
   });
   if (!response.ok) throw new Error(`Admin login failed: HTTP ${response.status}`);
-  const { access_token } = await response.json();
+  const { access_token } = (await response.json().catch(() => null)) ?? {};
   if (typeof access_token !== "string" || !access_token.trim()) throw new Error("Admin login returned no access token");
   return access_token;
 }
