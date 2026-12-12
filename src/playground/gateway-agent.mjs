@@ -1,4 +1,5 @@
 import { pathToFileURL } from "node:url";
+import { runGatewaySkill } from "./run-gateway-skill.mjs";
 
 const gatewayQuestionLimit = 8000;
 
@@ -36,8 +37,25 @@ export async function createGatewayAgent({ adminOrigin, adminToken, deepseekApiK
       signal: AbortSignal.timeout(85_000),
     });
     const result = await response.json();
-    if (!response.ok && !result.trial_id) throw new Error(`Gateway HTTP ${response.status}: ${result.error ?? "unknown error"}`);
+    if (!response.ok && !(path === "/tool-trials" && result.call_id)) {
+      throw new Error(`Gateway HTTP ${response.status}: ${result.error ?? "unknown error"}`);
+    }
     return result;
+  }
+
+  async function complete(messages, options = {}) {
+    const response = await fetch("https://api.deepseek.com/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${deepseekApiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "deepseek-flash", thinking: { type: "disabled" }, messages, ...options }),
+      redirect: "error",
+      signal: AbortSignal.timeout(45_000),
+    });
+    if (!response.ok) throw new Error(`DeepSeek returned HTTP ${response.status}`);
+    const result = await response.json();
+    const choice = result.choices?.[0];
+    if (!choice?.message || choice.finish_reason === "length") throw new Error("DeepSeek returned an incomplete message");
+    return choice.message;
   }
 
   const snapshots = await Promise.all(
@@ -60,49 +78,21 @@ export async function createGatewayAgent({ adminOrigin, adminToken, deepseekApiK
 
   return async function ask({ question, context, history = [] }) {
     const trialQuestion = includeRecentHistory(question, history);
-    const response = await fetch("https://api.deepseek.com/chat/completions", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${deepseekApiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model: "deepseek-flash",
-        thinking: { type: "disabled" },
-        response_format: { type: "json_object" },
-        messages: [
-          {
-            role: "system",
-            content: '根据本轮问题从目录选一个技能。之前的问题只用于理解指代。只输出 JSON，如 {"skill_id":"目录中的 ID"}，无匹配时输出 {"skill_id":null}。',
-          },
-          { role: "user", content: JSON.stringify({ catalog, previousQuestions: history.map((turn) => turn.question), question }) },
-        ],
-      }),
-      redirect: "error",
-      signal: AbortSignal.timeout(45_000),
-    });
-    if (!response.ok) throw new Error(`DeepSeek selection returned HTTP ${response.status}`);
-    const selection = await response.json();
-    const id = JSON.parse(selection.choices[0].message.content).skill_id;
+    const selection = await complete(
+      [
+        {
+          role: "system",
+          content: '根据本轮问题从目录选一个技能。之前的问题只用于理解指代。只输出 JSON，如 {"skill_id":"目录中的 ID"}，无匹配时输出 {"skill_id":null}。',
+        },
+        { role: "user", content: JSON.stringify({ catalog, previousQuestions: history.map((turn) => turn.question), question }) },
+      ],
+      { response_format: { type: "json_object" } },
+    );
+    const id = JSON.parse(selection.content).skill_id;
     if (id === null) return { outcome: "no_matching_skill" };
     const skill = skills.get(id);
     if (!skill) throw new Error("Model selected an unconfigured skill");
-
-    const result = await gateway("/skill-trials", { skill_id: id, skill_version: skill.version, context, question: trialQuestion });
-    if (result.skill_id !== id || result.skill_version !== skill.version || result.digest !== skill.digest || result.data_source_id !== "testing") {
-      throw new Error(`Unexpected Gateway trial binding for ${id}@${skill.version}`);
-    }
-    if (
-      result.trace.some((call) => {
-        const sourceVersionMissingOnFailure = call.data_source_version === undefined && call.outcome !== "ok" && call.outcome !== "empty";
-        return (
-          call.data_source_id !== result.data_source_id ||
-          (call.data_source_version !== result.data_source_version && !sourceVersionMissingOnFailure) ||
-          call.turn_id !== result.trial_id ||
-          !skill.dependencies.some((tool) => tool.available && tool.tool_id === call.tool_id && tool.version === call.tool_version)
-        );
-      })
-    ) {
-      throw new Error(`Unexpected Gateway tool trace in trial ${result.trial_id}`);
-    }
-    return result;
+    return runGatewaySkill({ skill, question: trialQuestion, context, complete, gateway });
   };
 }
 
@@ -126,11 +116,18 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     deepseekApiKey: DEEPSEEK_API_KEY,
     skillVersions: { "poc-run-review": 1, "poc-recovery": 1 },
   });
-  const { reply, skill_id, skill_version, trial_id, outcome } = await ask({
+  const {
+    reply,
+    skill_id,
+    skill_version,
+    trace = [],
+    outcome,
+  } = await ask({
     question,
     context: { user_id: TESTING_ATHLETE_ID, as_of: TESTING_AS_OF },
   });
-  if (skill_id) console.log(`${skill_id}@${skill_version} · ${trial_id}`);
+  if (skill_id) console.log(`${skill_id}@${skill_version}`);
+  for (const call of trace) console.log(`${call.tool_id}@${call.tool_version} · ${call.outcome} · ${call.call_id}`);
   console.log(reply ?? outcome);
   if (outcome !== "ok") process.exitCode = 1;
 }
