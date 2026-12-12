@@ -55,7 +55,7 @@ func TestListActivities_FilterOrderPaginate(t *testing.T) {
 		Date: time.Date(2026, 3, 5, 2, 0, 0, 0, time.UTC), DistanceM: f(12000), DurationS: f(3600),
 	}, nil, nil, nil)
 	seedActivity(t, st, uid, &Activity{
-		LabelID: "str-1", SportType: 402, SportName: sptr("Strength"),
+		LabelID: "str-1", SportName: sptr("Mixed Strength Session"),
 		Date: time.Date(2026, 3, 4, 2, 0, 0, 0, time.UTC), DistanceM: f(0), DurationS: f(1800),
 	}, nil, nil, nil)
 

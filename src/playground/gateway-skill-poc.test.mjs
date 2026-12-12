@@ -64,6 +64,7 @@ test("selects each turn, carries visible conversation and verifies testing calls
     turns.map((turn) => turn.trace[0].tool_id),
     ["query_0", "query_1"],
   );
+  assert.deepEqual(turns.map(({ reply }) => reply), ["本轮结论", "本轮结论"]);
 });
 
 test("rejects writable packages before submitting a trial", async () => {
@@ -71,6 +72,22 @@ test("rejects writable packages before submitting a trial", async () => {
   snapshots[0].dependencies[0].access = "write";
   await assert.rejects(replay(options), /not read-only/);
   assert.equal(submitted.length, 0);
+});
+
+test("keeps the latest question when a previous reply exceeds the Gateway byte limit", async () => {
+  const { options, submitted } = fixture();
+  const gateway = options.gateway;
+  options.gateway = async (path, body) => {
+    const result = await gateway(path, body);
+    if (body) {
+      assert.ok(Buffer.byteLength(body.question) <= 8000);
+      result.reply = "长".repeat(2700);
+    }
+    return result;
+  };
+  await replay(options);
+  assert.match(submitted[1].question, /复盘刚才的跑步/);
+  assert.ok(submitted[1].question.endsWith("我恢复得怎么样？"));
 });
 
 test("rejects a trace with an unexpected source", async () => {

@@ -2,6 +2,24 @@ import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
 
 const skillPin = /^([a-z][a-z0-9_-]{0,63})@([1-9]\d*)$/;
+const maxTrialQuestionBytes = 8000;
+
+function trialQuestion(question, history) {
+  if (Buffer.byteLength(question) > maxTrialQuestionBytes) throw new Error("Question exceeds Gateway's 8000-byte limit");
+  const withHistory = (turns) => `已完成的对话仅供理解指代，本轮结论使用本轮工具证据。\n${JSON.stringify(turns)}\n\n本轮问题：${question}`;
+  let recent = [];
+  for (const turn of history.toReversed()) {
+    const withReply = [turn, ...recent];
+    if (Buffer.byteLength(withHistory(withReply)) <= maxTrialQuestionBytes) {
+      recent = withReply;
+      continue;
+    }
+    const withoutReply = [{ question: turn.question }, ...recent];
+    if (Buffer.byteLength(withHistory(withoutReply)) <= maxTrialQuestionBytes) recent = withoutReply;
+    break;
+  }
+  return recent.length ? withHistory(recent) : question;
+}
 
 export async function replay({ pins, questions, context, gateway, selectSkill, onTurn }) {
   const snapshots = await Promise.all(
@@ -37,7 +55,7 @@ export async function replay({ pins, questions, context, gateway, selectSkill, o
       skill_id: id,
       skill_version: skill.version,
       context,
-      question: history.length ? `已完成的对话仅供理解指代，本轮结论使用本轮工具证据。\n${JSON.stringify(history)}\n\n本轮问题：${question}` : question,
+      question: trialQuestion(question, history),
     });
     const { reply, trace, evidence, trial_id, outcome, error, data_source_id, data_source_version, skill_id, skill_version, digest } = result;
     if (skill_id !== id || skill_version !== skill.version || digest !== skill.digest || data_source_id !== "testing") {
@@ -54,7 +72,7 @@ export async function replay({ pins, questions, context, gateway, selectSkill, o
     ) {
       throw new Error(`Unexpected Gateway tool trace in trial ${trial_id}`);
     }
-    onTurn({ question, trial_id, skill_id, skill_version, digest, data_source_id, data_source_version, outcome, error, evidence, trace });
+    onTurn({ question, reply, trial_id, skill_id, skill_version, digest, data_source_id, data_source_version, outcome, error, evidence, trace });
     if (outcome !== "ok" || !reply?.trim()) throw new Error(`Gateway trial ${trial_id} returned ${outcome}`);
     history.push({ question, reply });
   }
