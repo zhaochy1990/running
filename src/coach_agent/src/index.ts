@@ -105,6 +105,16 @@ export {
   runRollingProjection,
   storedWeeklyDocOf,
 } from "./graph/rolling/index.js";
+export {
+  createSkillTrialRunner,
+  type SkillSnapshot,
+  type SkillTrialEnvelope,
+  type SkillTrialReply,
+  type SkillTrialRunner,
+  type SkillTrialToolResult,
+  skillSnapshotSchema,
+  skillTrialEnvelopeSchema,
+} from "./skills-runtime/trial.js";
 export type { AskUserQuestionPayload } from "./tools/askUserQuestions.js";
 export { ASK_USER_QUESTION_KIND } from "./tools/askUserQuestions.js";
 export type { ActivityFeelWriter } from "./tools/feel.js";

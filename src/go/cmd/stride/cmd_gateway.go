@@ -33,8 +33,10 @@ func runGateway() error {
 	defer stop()
 
 	config := gateway.Config{
-		CoachSource: os.Getenv("STRIDE_GATEWAY_COACH_DATA_SOURCE"),
-		CoachToken:  os.Getenv("STRIDE_GATEWAY_COACH_TOKEN"),
+		CoachSource:        os.Getenv("STRIDE_GATEWAY_COACH_DATA_SOURCE"),
+		CoachToken:         os.Getenv("STRIDE_GATEWAY_COACH_TOKEN"),
+		SkillTrialCoachURL: os.Getenv("STRIDE_GATEWAY_SKILL_COACH_URL"),
+		SkillTrialToken:    os.Getenv("STRIDE_GATEWAY_SKILL_TRIAL_TOKEN"),
 	}
 	if err := json.Unmarshal([]byte(os.Getenv("STRIDE_GATEWAY_SOURCE_POLICY")), &config.Sources); err != nil || len(config.Sources) == 0 {
 		return fmt.Errorf("STRIDE_GATEWAY_SOURCE_POLICY must specify allowed Stride API origins and credential references")
@@ -86,7 +88,7 @@ func runGateway() error {
 	if addr == "" {
 		addr = ":8080"
 	}
-	server := &http.Server{Addr: addr, Handler: router, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 20 * time.Second}
+	server := &http.Server{Addr: addr, Handler: router, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 80 * time.Second}
 	done := make(chan error, 1)
 	go func() { done <- server.ListenAndServe() }()
 	select {

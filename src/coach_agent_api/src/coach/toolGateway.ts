@@ -1,6 +1,14 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
-import { type Activity, type ActivityFeelWriter, CalibrationSourceSchema, type DataProvider, deriveSyncCoverage } from "@stride/coach-agent";
+import {
+  type Activity,
+  type ActivityFeelWriter,
+  CalibrationSourceSchema,
+  type DataProvider,
+  deriveSyncCoverage,
+  type SkillSnapshot,
+  skillSnapshotSchema,
+} from "@stride/coach-agent";
 import { getLogger } from "@stride/common";
 import { addDays, shanghaiDay } from "@stride/contract";
 import { z } from "zod";
@@ -91,6 +99,19 @@ export class CoachToolGateway implements ActivityFeelWriter {
     private readonly config: GatewayConfig,
     private readonly fetchImpl: typeof fetch = fetch,
   ) {}
+
+  async getPublishedSkill(id: string, version: number, signal?: AbortSignal): Promise<SkillSnapshot> {
+    const timeout = AbortSignal.timeout(8_000);
+    const response = await this.fetchImpl(`${this.config.baseUrl.replace(/\/$/, "")}/internal/coach/skills/${encodeURIComponent(id)}/versions/${version}`, {
+      headers: { "x-gateway-token": this.config.token },
+      redirect: "error",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+    if (!response.ok) throw new Error(`Gateway could not read skill ${id} v${version} (${response.status})`);
+    const snapshot = skillSnapshotSchema.parse(await response.json());
+    if (snapshot.skill_id !== id || snapshot.version !== version) throw new Error("Gateway returned a different skill version");
+    return snapshot;
+  }
 
   runForTurn<T>(invocation: Record<string, unknown>, run: () => T): T {
     const turn = z

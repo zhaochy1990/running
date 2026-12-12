@@ -31,11 +31,13 @@ var (
 type SourcePolicy map[string]map[string][]string
 
 type Config struct {
-	Sources       SourcePolicy
-	CoachSource   string
-	CoachToken    string
-	CoachVersions map[string]uint64
-	AdminGrants   map[string]map[string]AdminGrant
+	Sources            SourcePolicy
+	CoachSource        string
+	CoachToken         string
+	CoachVersions      map[string]uint64
+	AdminGrants        map[string]map[string]AdminGrant
+	SkillTrialCoachURL string
+	SkillTrialToken    string
 }
 
 type AdminGrant struct {
@@ -119,6 +121,16 @@ type compiledTool struct {
 }
 
 func validatePolicy(config Config) error {
+	if (config.SkillTrialCoachURL == "") != (config.SkillTrialToken == "") {
+		return fmt.Errorf("skill trials require a Coach origin and token")
+	}
+	if config.SkillTrialCoachURL != "" {
+		origin, err := url.Parse(config.SkillTrialCoachURL)
+		if err != nil || origin.Hostname() == "" || origin.User != nil ||
+			(origin.Scheme != "http" && origin.Scheme != "https") || config.SkillTrialCoachURL != origin.Scheme+"://"+origin.Host {
+			return fmt.Errorf("skill trial Coach URL must be an HTTP(S) origin")
+		}
+	}
 	origins := map[string]string{}
 	for source, hosts := range config.Sources {
 		if source != "prod" && source != "testing" {

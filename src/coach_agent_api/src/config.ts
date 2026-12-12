@@ -122,6 +122,10 @@ const schema: convict.Schema<RawApiConfig> = {
     token: { format: String, default: "", env: "STRIDE_COACH_TOOL_GATEWAY_TOKEN", sensitive: true },
     versions: { format: String, default: defaultGatewayVersions, env: "STRIDE_COACH_TOOL_GATEWAY_VERSIONS" },
   },
+  skill_trials: {
+    gateway_url: { format: String, default: "", env: "STRIDE_COACH_SKILL_GATEWAY_URL" },
+    token: { format: String, default: "", env: "STRIDE_COACH_SKILL_TRIAL_TOKEN", sensitive: true },
+  },
   share: {
     wxacode_base_url: {
       doc: "Auth service origin exposing POST /api/internal/wxacode (#714); empty disables wxacode generation (share rows keep wxacode_url NULL)",
@@ -206,6 +210,17 @@ export function loadApiConfig(options: LoadApiConfigOptions): ApiConfig {
     ? z.record(z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/), z.number().int().positive()).parse(JSON.parse(gateway.versions || defaultGatewayVersions))
     : undefined;
 
+  const trials = raw.skill_trials;
+  if (Boolean(trials.gateway_url) !== Boolean(trials.token)) {
+    throw new Error("skill_trials.gateway_url and skill_trials.token must be configured together");
+  }
+  if (trials.gateway_url) {
+    const url = new URL(trials.gateway_url);
+    if (!["http:", "https:"].includes(url.protocol) || url.origin !== trials.gateway_url) {
+      throw new Error("skill_trials.gateway_url must be an HTTP(S) origin");
+    }
+  }
+
   return {
     host: raw.api.host,
     port: raw.api.port,
@@ -214,6 +229,7 @@ export function loadApiConfig(options: LoadApiConfigOptions): ApiConfig {
     planJobs: { amqpUrl: raw.plan_jobs.amqp_url, queues: raw.plan_jobs.queues },
     goApi: { baseUrl: raw.go_api.base_url, internalToken: raw.go_api.internal_token },
     ...(versions ? { toolGateway: { baseUrl: gateway.base_url, token: gateway.token, versions } } : {}),
+    ...(trials.gateway_url ? { skillTrials: { gatewayUrl: trials.gateway_url, token: trials.token } } : {}),
     share: {
       wxacodeBaseUrl: raw.share.wxacode_base_url,
       wxacodeInternalToken: raw.share.wxacode_internal_token,
