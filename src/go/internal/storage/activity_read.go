@@ -16,6 +16,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sort"
 	"strings"
@@ -53,9 +54,9 @@ func (a *Activity) IsRunning() bool {
 // strengthActivityPredicate is the literal strength-sport predicate for the list
 // filter (sport_category=strength). Mirrors the Python _build_activity_list_filter
 // strength branch.
-const strengthActivityPredicate = `(sport_type IN (402, 800) ` +
-	`OR sport = 'strength' ` +
-	`OR lower(coalesce(sport_name, '')) LIKE '%strength%')`
+const strengthActivityPredicate = `(%[1]ssport_type IN (402, 800) ` +
+	`OR %[1]ssport = 'strength' ` +
+	`OR lower(coalesce(%[1]ssport_name, '')) LIKE '%%strength%%')`
 
 // shanghaiMonthExpr is the MySQL analogue of the Python _activity_month_sql
 // (substr(SHANGHAI_DAY_SQL, 1, 7)): the Shanghai-local YYYY-MM of a UTC instant.
@@ -244,7 +245,7 @@ func activityListScope(db *gorm.DB, uid string, p ActivityListParams) *gorm.DB {
 	case "run":
 		q = q.Where(runningActivityPredicate)
 	case "strength":
-		q = q.Where(strengthActivityPredicate)
+		q = q.Where(fmt.Sprintf(strengthActivityPredicate, ""))
 	}
 	if p.MinDistanceKm != nil && *p.MinDistanceKm > 0 {
 		q = q.Where("coalesce(distance_m, 0) >= ?", *p.MinDistanceKm*1000.0)

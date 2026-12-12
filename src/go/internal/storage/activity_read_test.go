@@ -55,7 +55,7 @@ func TestListActivities_FilterOrderPaginate(t *testing.T) {
 		Date: time.Date(2026, 3, 5, 2, 0, 0, 0, time.UTC), DistanceM: f(12000), DurationS: f(3600),
 	}, nil, nil, nil)
 	seedActivity(t, st, uid, &Activity{
-		LabelID: "str-1", SportType: 402, SportName: sptr("Strength"),
+		LabelID: "str-1", SportName: sptr("Mixed Strength Session"),
 		Date: time.Date(2026, 3, 4, 2, 0, 0, 0, time.UTC), DistanceM: f(0), DurationS: f(1800),
 	}, nil, nil, nil)
 
@@ -78,6 +78,16 @@ func TestListActivities_FilterOrderPaginate(t *testing.T) {
 	}
 	if runOnly.Total != 3 {
 		t.Fatalf("run total = %d, want 3", runOnly.Total)
+	}
+
+	coachRows, err := st.CoachActivitySummaries(ctx, uid, CoachActivityPageFilter{
+		From: time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC), Before: time.Date(2026, 3, 6, 0, 0, 0, 0, time.UTC), ExcludeStrength: true,
+	})
+	if err != nil {
+		t.Fatalf("coach list excluding strength: %v", err)
+	}
+	if len(coachRows) != 3 || coachRows[0].LabelID != "run-1" || coachRows[1].LabelID != "run-2" || coachRows[2].LabelID != "run-3" {
+		t.Fatalf("coach list excluding strength = %+v, want runs only", coachRows)
 	}
 
 	// min_distance_km=5 keeps only run-2 (8k) and run-3 (12k).
