@@ -4,6 +4,26 @@ import { runGatewaySkill } from "./run-gateway-skill.mjs";
 const gatewayQuestionLimit = 8000;
 const athleteUUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 
+async function loginAdmin({ adminOrigin, clientId, email, password }) {
+  if (!email || !password) throw new Error("Set STRIDE_ADMIN_EMAIL and STRIDE_ADMIN_PASSWORD or supply STRIDE_ADMIN_TOKEN");
+  const loginURL = new URL("/api/auth/login", adminOrigin);
+  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(loginURL.hostname);
+  if (loginURL.protocol !== "https:" && !(loginURL.protocol === "http:" && loopback)) {
+    throw new Error("Admin password login requires HTTPS or a loopback address");
+  }
+  const response = await fetch(loginURL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Client-Id": clientId },
+    body: JSON.stringify({ email, password }),
+    redirect: "error",
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!response.ok) throw new Error(`Admin login failed: HTTP ${response.status}`);
+  const { access_token } = await response.json();
+  if (typeof access_token !== "string" || !access_token.trim()) throw new Error("Admin login returned no access token");
+  return access_token;
+}
+
 function includeRecentHistory(question, history) {
   if (!question.trim() || Buffer.byteLength(question) > gatewayQuestionLimit) {
     throw new Error("Question must contain 1 to 8000 UTF-8 bytes");
@@ -113,18 +133,29 @@ const question = "我上周日跑的怎么样？";
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const {
     STRIDE_ADMIN_ORIGIN = "https://admin.stride-running.cn",
+    STRIDE_ADMIN_CLIENT_ID = "app_34d7a7c6b07f418b90734beb",
+    STRIDE_ADMIN_EMAIL,
+    STRIDE_ADMIN_PASSWORD,
     STRIDE_ADMIN_TOKEN,
     DEEPSEEK_API_KEY,
     TESTING_ATHLETE_ID,
     TESTING_AS_OF = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai", dateStyle: "short" }).format(),
   } = process.env;
-  if (!STRIDE_ADMIN_TOKEN || !DEEPSEEK_API_KEY || !TESTING_ATHLETE_ID) {
-    throw new Error("Set STRIDE_ADMIN_TOKEN, DEEPSEEK_API_KEY and TESTING_ATHLETE_ID before running this example");
+  if (!DEEPSEEK_API_KEY || !TESTING_ATHLETE_ID) {
+    throw new Error("Set DEEPSEEK_API_KEY and TESTING_ATHLETE_ID before running this example");
   }
 
+  const adminToken =
+    STRIDE_ADMIN_TOKEN ||
+    (await loginAdmin({
+      adminOrigin: STRIDE_ADMIN_ORIGIN,
+      clientId: STRIDE_ADMIN_CLIENT_ID,
+      email: STRIDE_ADMIN_EMAIL,
+      password: STRIDE_ADMIN_PASSWORD,
+    }));
   const ask = await createGatewayAgent({
     adminOrigin: STRIDE_ADMIN_ORIGIN,
-    adminToken: STRIDE_ADMIN_TOKEN,
+    adminToken,
     deepseekApiKey: DEEPSEEK_API_KEY,
     skillVersions: { "poc-run-review": 1, "poc-recovery": 1 },
   });
