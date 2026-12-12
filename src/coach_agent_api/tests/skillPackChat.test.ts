@@ -1,0 +1,853 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import test from "node:test";
+import {
+  type Checkpoint,
+  type CheckpointMetadata,
+  type CheckpointTuple,
+  type CoachAgentConfig,
+  InMemoryStore,
+  MemorySaver,
+  type RunnableConfig,
+  skillBindingSchema,
+  type SkillBinding,
+  type SkillSnapshot,
+} from "@stride/coach-agent";
+import { createApp } from "../src/app.js";
+import { CoachInvokerImpl } from "../src/coach/coachInvoker.js";
+import { CoachToolGateway } from "../src/coach/toolGateway.js";
+import type { Persistence } from "../src/persistence/index.js";
+import { turnCheckpointMetadata } from "../src/persistence/checkpointer.js";
+import { gatewayActivityRow as activityRow } from "./fixtures/gatewayActivity.js";
+import { tryToPublicResponse } from "../src/publicResponse.js";
+import { CoordinatedTurnRunner } from "../src/turn/coordinator.js";
+import { InMemoryTurnState, type TurnRecovery } from "../src/turn/receiptStore.js";
+
+process.env.STRIDE_TEST_SKILL_KEY = "test-key";
+
+const athleteA = "b94ccbc1-f3bd-4135-a9b4-5657674622ed";
+const athleteB = "ddda710b-51b0-4d93-bc91-3090bf59c99f";
+const digestA = "a".repeat(64);
+const digestB = "b".repeat(64);
+const bindingOf = (skills: SkillBinding["skills"]): SkillBinding => ({
+  version: createHash("sha256").update(JSON.stringify(skills)).digest("hex"),
+  skills,
+});
+
+interface WireMessage {
+  role: string;
+  content: unknown;
+  tool_calls?: Array<{ id: string; type: string; function: { name: string; arguments: string } }>;
+  tool_call_id?: string;
+}
+
+interface ToolView {
+  name: string;
+  args: Record<string, unknown>;
+  output: unknown;
+}
+
+interface TurnView {
+  question: string;
+  results: ToolView[];
+}
+
+type ModelAnswer = { content: string; tool_calls?: Array<{ id: string; name: string; args: unknown }> };
+
+const text = (content: string): ModelAnswer => ({ content });
+const call = (name: string, args: unknown, id = `call-${name}`): ModelAnswer => ({ content: "", tool_calls: [{ id, name, args }] });
+
+function blocks(content: unknown): string {
+  if (typeof content === "string") return content;
+  return (content as Array<{ text?: string }> | null | undefined)?.map((block) => block.text ?? "").join("\n") ?? "";
+}
+
+function turnView(messages: WireMessage[]): TurnView {
+  const results: ToolView[] = [];
+  const pending = new Map<string, { name: string; args: Record<string, unknown> }>();
+  let question = "";
+  for (const message of messages) {
+    for (const toolCall of message.tool_calls ?? []) pending.set(toolCall.id, { name: toolCall.function.name, args: JSON.parse(toolCall.function.arguments) as Record<string, unknown> });
+    if (message.role === "tool") {
+      const source = pending.get(message.tool_call_id ?? "");
+      if (!source) continue;
+      try {
+        results.push({ ...source, output: JSON.parse(blocks(message.content)) });
+      } catch {
+        results.push({ ...source, output: { error: blocks(message.content) } });
+      }
+    }
+    if (message.role === "user") {
+      try {
+        question = (JSON.parse(blocks(message.content)) as { message?: string }).message ?? blocks(message.content);
+      } catch {
+        question = blocks(message.content);
+      }
+    }
+  }
+  return { question, results };
+}
+
+interface CoachCall {
+  tool_id: string;
+  tool_version: number;
+  skill_id?: string;
+  skill_version?: number;
+  context_ref: { user_id: string; asof?: string };
+  turn_id: string;
+  input: Record<string, unknown>;
+}
+
+interface AthleteData {
+  activities: Record<string, unknown>[];
+  load: unknown[];
+  recovery: unknown[] | null;
+  baseline: unknown;
+}
+
+
+function runReview(version: number, digest: string, guidance = "先定位活动，再读详情。"): SkillSnapshot {
+  return {
+    skill_id: "run-review",
+    version,
+    digest,
+    name: "跑步复盘",
+    summary: "复盘一次跑步的分段",
+    scenarios: ["单次跑步复盘"],
+    files: { "SKILL.md": guidance },
+    references: [],
+    required_evidence: ["get_activity_details"],
+    dependencies: [
+      { tool_id: "get_activity_details", version: 1, required: true, available: true, access: "read" },
+      { tool_id: "get_activities_by_date_range", version: 1, required: false, available: true, access: "read" },
+      { tool_id: "get_sync_coverage", version: 1, required: false, available: true, access: "read" },
+    ],
+  };
+}
+
+const trainingStatus: SkillSnapshot = {
+  skill_id: "training-status",
+  version: 1,
+  digest: digestA,
+  name: "训练状态与恢复分析",
+  summary: "结合负荷与恢复指标",
+  scenarios: ["恢复情况"],
+  files: { "SKILL.md": "先看负荷，再看恢复。" },
+  references: [],
+  required_evidence: ["get_daily_training_load"],
+  dependencies: [
+    { tool_id: "get_daily_training_load", version: 1, required: true, available: true, access: "read" },
+    { tool_id: "get_daily_recovery", version: 1, required: true, available: true, access: "read" },
+    { tool_id: "get_vendor_hrv_baseline", version: 1, required: true, available: true, access: "read" },
+    { tool_id: "get_sync_coverage", version: 1, required: false, available: true, access: "read" },
+  ],
+};
+
+class FakeGateway {
+  readonly calls: CoachCall[] = [];
+  readonly rejected: Array<{ call_id: string; tool_id: string; skill_id?: string; error: string }> = [];
+  readonly published = new Map<string, SkillSnapshot>([
+    ["run-review@1", runReview(1, digestA)],
+    ["run-review@2", runReview(2, digestB, "新版指导")],
+    ["training-status@1", trainingStatus],
+  ]);
+  readonly granted: Record<string, number> = {
+    get_activity_details: 1,
+    get_activities_by_date_range: 1,
+    get_sync_coverage: 1,
+    get_daily_training_load: 1,
+    get_daily_recovery: 1,
+    get_vendor_hrv_baseline: 1,
+    set_activity_feel: 1,
+  };
+  readonly outages = new Set<string>();
+  readonly athletes = new Map<string, AthleteData>();
+  private callCount = 0;
+
+  constructor() {
+    this.athletes.set(athleteA, {
+      activities: [
+        activityRow("A1", athleteA, { avgHr: 158, sportNote: "marker-xq1" }),
+        activityRow("A2", athleteA, { date: "2026-12-05T22:10:00.000Z", name: "晨跑", sport: "run_outdoor" }),
+        activityRow("A-STR", athleteA, { date: "2026-12-06T12:00:00.000Z", name: "力量", sport: "strength", isStrength: true }),
+      ],
+      load: [{ date: "2026-12-11", trainingDose: 80, acuteLoad: 62, chronicLoad: 71, form: 9, loadRatio: 0.87, coverageStatus: "complete" }],
+      recovery: [{ date: "2026-12-11", rhr: 48, hrv: 42 }],
+      baseline: { date: "2026-12-11", low: 26, high: 32, provider: "coros" },
+    });
+    this.athletes.set(athleteB, {
+      activities: [activityRow("B1", athleteB, { name: "轻松跑", distanceM: 8000 })],
+      load: [{ date: "2026-12-11", trainingDose: 20, acuteLoad: 30, chronicLoad: 55, form: 25, loadRatio: 0.55, coverageStatus: "complete" }],
+      recovery: null,
+      baseline: null,
+    });
+  }
+
+  private outputFor(request: CoachCall): { output: unknown; outcome: "ok" | "empty" } {
+    const athlete = this.athletes.get(request.context_ref.user_id) ?? { activities: [], load: [], recovery: null, baseline: null };
+    const input = request.input;
+    const list = (rows: unknown[]) => (rows.length ? { output: rows, outcome: "ok" as const } : { output: rows, outcome: "empty" as const });
+    switch (request.tool_id) {
+      case "get_activities_by_date_range": {
+        const from = String(input.dateFrom);
+        const to = String(input.dateTo);
+        const shanghaiDay = (value: unknown) => new Date(Date.parse(String(value)) + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+        const rows = athlete.activities.filter((row) => shanghaiDay(row.date) >= from && shanghaiDay(row.date) <= to);
+        return list(rows.map((row) => ({ ...row, kilometerSplits: [] })));
+      }
+      case "get_activity_details": {
+        const row = athlete.activities.find((candidate) => candidate.labelId === input.labelId);
+        return row ? { output: { coach: row }, outcome: "ok" } : { output: null, outcome: "empty" };
+      }
+      case "get_daily_training_load":
+        return list(athlete.load);
+      case "get_daily_recovery":
+        return list(athlete.recovery ?? []);
+      case "get_vendor_hrv_baseline":
+        return athlete.baseline ? { output: athlete.baseline, outcome: "ok" } : { output: null, outcome: "empty" };
+      case "get_sync_coverage":
+        return { output: null, outcome: "empty" };
+      case "set_activity_feel": {
+        const row = athlete.activities.find((candidate) => candidate.labelId === input.labelId);
+        if (row) row.feelNote = input.feelNote;
+        return { output: null, outcome: "ok" };
+      }
+      default:
+        throw new Error(`unexpected tool ${request.tool_id}`);
+    }
+  }
+
+  handle(request: IncomingMessage, response: ServerResponse, body: unknown, url: string): void {
+    if (request.headers["x-gateway-token"] !== "fixture") {
+      response.writeHead(401).end(JSON.stringify({ error: "unauthorized" }));
+      return;
+    }
+    const skill = /\/internal\/coach\/skills\/([^/]+)\/versions\/(\d+)$/.exec(url);
+    if (skill) {
+      const snapshot = this.published.get(`${skill[1]}@${skill[2]}`);
+      response.writeHead(snapshot ? 200 : 404).end(JSON.stringify(snapshot ?? { error: "not_found" }));
+      return;
+    }
+    const callRequest = body as CoachCall;
+    this.calls.push(callRequest);
+    const callId = `gw-${++this.callCount}`;
+    const record = { ...callRequest, skill_id: callRequest.skill_id ?? "", skill_version: callRequest.skill_version ?? 0 };
+    const reject = (status: number, error: string, detail: string) => {
+      this.rejected.push({ call_id: callId, tool_id: callRequest.tool_id, ...(callRequest.skill_id ? { skill_id: callRequest.skill_id } : {}), error });
+      response.writeHead(status).end(
+        JSON.stringify({
+          call_id: callId,
+          ...record,
+          draft_revision: 0,
+          data_source_id: "testing",
+          data_source_version: 1,
+          entry_point: "coach",
+          actor_id: callRequest.context_ref.user_id,
+          started_at: new Date().toISOString(),
+          duration_ms: 1,
+          outcome: error,
+          output_validation: "not_checked",
+          error,
+          detail,
+        }),
+      );
+    };
+    if (this.granted[callRequest.tool_id] !== callRequest.tool_version) {
+      reject(403, "forbidden", "tool version is not granted to Coach");
+      return;
+    }
+    if (callRequest.skill_id) {
+      const snapshot = this.published.get(`${callRequest.skill_id}@${callRequest.skill_version}`);
+      const declared = snapshot?.dependencies.some((dependency) => dependency.tool_id === callRequest.tool_id && dependency.version === callRequest.tool_version && dependency.available);
+      if (!declared) {
+        reject(403, "forbidden", "tool is not declared by the skill");
+        return;
+      }
+    }
+    if (this.outages.has(callRequest.tool_id)) {
+      reject(502, "upstream_error", "");
+      return;
+    }
+    const { output, outcome } = this.outputFor(callRequest);
+    response.writeHead(200).end(
+      JSON.stringify({
+        call_id: callId,
+        ...record,
+        draft_revision: 0,
+        data_source_id: "testing",
+        data_source_version: 1,
+        entry_point: "coach",
+        actor_id: callRequest.context_ref.user_id,
+        started_at: new Date().toISOString(),
+        duration_ms: 1,
+        outcome,
+        output_validation: "valid",
+        upstream_status: 200,
+        output,
+      }),
+    );
+  }
+}
+
+interface ModelBehaviour {
+  intent: string;
+  skillOf: (question: string) => string | null;
+  packTurn: (view: TurnView) => ModelAnswer;
+  plainTurn: () => ModelAnswer;
+  failPackRequestAt?: number;
+  onPackRequest?: (requestIndex: number) => void;
+}
+
+async function readJson(request: IncomingMessage): Promise<unknown> {
+  let raw = "";
+  for await (const chunk of request) raw += chunk instanceof Buffer ? chunk.toString("utf8") : Buffer.from(chunk).toString("utf8");
+  return raw ? JSON.parse(raw) : undefined;
+}
+
+async function startStack(behaviour: ModelBehaviour) {
+  const gateway = new FakeGateway();
+  let packRequests = 0;
+  const llmRequests: Array<{ kind: string; body: Record<string, unknown> }> = [];
+  const listen = (server: Server) => new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const gatewayServer = createServer(async (request, response) => gateway.handle(request, response, await readJson(request), request.url ?? ""));
+  const llmServer = createServer(async (request, response) => {
+    const body = (await readJson(request)) as Record<string, unknown>;
+    const messages = body.messages as WireMessage[];
+    const system = messages.filter((message) => message.role === "system").map((message) => blocks(message.content)).join("\n");
+    const tools = ((body.tools as Array<{ function: { name: string } }>) ?? []).map((entry) => entry.function.name);
+    let kind = "plain";
+    let answer: ModelAnswer;
+    if (system.includes("classify their intent")) {
+      kind = "intent";
+      answer = text(JSON.stringify({ intent: behaviour.intent }));
+    } else if (system.includes("选择本轮要加载的技能包")) {
+      kind = "skill";
+      const payload = JSON.parse(blocks(messages.at(-1)?.content)) as { question: string };
+      answer = text(JSON.stringify({ skill_id: behaviour.skillOf(payload.question) }));
+    } else if (tools.includes("ask_athlete")) {
+      kind = "pack";
+      packRequests += 1;
+      behaviour.onPackRequest?.(packRequests);
+      if (behaviour.failPackRequestAt === packRequests) {
+        response.writeHead(400).end(JSON.stringify({ error: { message: "model rejected the request", type: "invalid_request_error" } }));
+        llmRequests.push({ kind, body });
+        return;
+      }
+      answer = behaviour.packTurn(turnView(messages));
+    } else {
+      answer = behaviour.plainTurn();
+    }
+    llmRequests.push({ kind, body });
+    const id = `chatcmpl-${llmRequests.length}`;
+    if (body.stream === true) {
+      const chunks: Record<string, unknown>[] = [{ choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] }];
+      (answer.tool_calls ?? []).forEach((toolCall, index) => {
+        chunks.push({
+          choices: [
+            {
+              index: 0,
+              delta: { tool_calls: [{ index, id: toolCall.id, type: "function", function: { name: toolCall.name, arguments: JSON.stringify(toolCall.args) } }] },
+              finish_reason: null,
+            },
+          ],
+        });
+      });
+      if (answer.content) chunks.push({ choices: [{ index: 0, delta: { content: answer.content }, finish_reason: null }] });
+      chunks.push({ choices: [{ index: 0, delta: {}, finish_reason: answer.tool_calls?.length ? "tool_calls" : "stop" }] });
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      for (const chunk of chunks) {
+        response.write(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created: 0, model: "deepseek-test", ...chunk })}\n\n`);
+      }
+      response.write("data: [DONE]\n\n");
+      response.end();
+      return;
+    }
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(
+      JSON.stringify({
+        id,
+        object: "chat.completion",
+        created: 0,
+        model: "deepseek-test",
+        choices: [
+          {
+            index: 0,
+            message: {
+              role: "assistant",
+              content: answer.content,
+              ...(answer.tool_calls
+                ? { tool_calls: answer.tool_calls.map((toolCall) => ({ id: toolCall.id, type: "function", function: { name: toolCall.name, arguments: JSON.stringify(toolCall.args) } })) }
+                : {}),
+            },
+            finish_reason: answer.tool_calls?.length ? "tool_calls" : "stop",
+          },
+        ],
+        usage: { prompt_tokens: 10, completion_tokens: 4, total_tokens: 14 },
+      }),
+    );
+  });
+  await listen(gatewayServer);
+  await listen(llmServer);
+
+  const endpoint = `http://127.0.0.1:${(llmServer.address() as AddressInfo).port}`;
+  const model = { name: "spy", model: "deepseek-test", endpoint, api_key_env: "STRIDE_TEST_SKILL_KEY", api_kind: "chat-completions", max_tokens: 2048, timeout_s: 20 };
+  const roles = ["qa", "orchestrator", "weekly_plan", "master_plan", "phasing", "race_strategy", "custom_workout", "workout_manage", "reviewer", "commentary"];
+  const coachConfig = { models: [model], agents: roles.map((name) => ({ name, model: "spy" })) } as unknown as CoachAgentConfig;
+  const toolGateway = new CoachToolGateway({
+    baseUrl: `http://127.0.0.1:${(gatewayServer.address() as AddressInfo).port}`,
+    token: "fixture",
+    versions: { set_activity_feel: 1 },
+  });
+  const legacyReads: string[] = [];
+  const legacyProvider = new Proxy(
+    {},
+    {
+      get: (_target, key) => () => {
+        legacyReads.push(String(key));
+        throw new Error(`legacy read must not run: ${String(key)}`);
+      },
+    },
+  );
+  const checkpointer = new RecoveringMemorySaver();
+  let binding: SkillBinding | undefined;
+  const receipts = new InMemoryTurnState();
+  const coordinator = new CoordinatedTurnRunner(
+    {
+      get: (threadId, clientTurnId) => receipts.get(threadId, clientTurnId),
+      put: (threadId, clientTurnId, receipt) => receipts.put(threadId, clientTurnId, receipt),
+      prune: (threadId, keep) => receipts.prune(threadId, keep),
+      recover: (threadId, clientTurnId) => checkpointer.recoverTurn(threadId, clientTurnId),
+    },
+    receipts,
+    { resolve: async () => binding },
+  );
+  const invoker = new CoachInvokerImpl(
+    toolGateway.bindDataProvider(legacyProvider as never),
+    coachConfig,
+    { checkpointer, store: new InMemoryStore() } as unknown as Persistence,
+    toolGateway,
+    toolGateway,
+    toolGateway.skillReader(),
+  );
+  await invoker.initialize();
+  const app = createApp({
+    jwtVerifier: {
+      async verify(header) {
+        return { userId: header === "Bearer athlete-b" ? athleteB : athleteA, isAdmin: false };
+      },
+    },
+    coachInvoker: invoker,
+    turnCoordinator: coordinator,
+  });
+
+  return {
+    gateway,
+    llmRequests,
+    legacyReads,
+    setBinding: (next: SkillBinding | undefined) => {
+      binding = next;
+    },
+    send: async (options: { message: string; clientTurnId: string; session?: string; bearer?: string }) => {
+      const response = await app.request("/api/users/me/coach/chat", {
+        method: "POST",
+        headers: { authorization: `Bearer ${options.bearer ?? "athlete-a"}`, "content-type": "application/json" },
+        body: JSON.stringify({ session_id: options.session ?? "s1", client_turn_id: options.clientTurnId, message: options.message }),
+      });
+      const raw = await response.text();
+      return { status: response.status, body: (raw.startsWith("{") ? JSON.parse(raw) : {}) as Record<string, unknown> };
+    },
+    stream: async (options: { message: string; clientTurnId: string }) => {
+      const response = await app.request("/api/users/me/coach/chat", {
+        method: "POST",
+        headers: { authorization: "Bearer athlete-a", "content-type": "application/json", accept: "text/event-stream" },
+        body: JSON.stringify({ session_id: "s1", client_turn_id: options.clientTurnId, message: options.message }),
+      });
+      const events = (await response.text())
+        .split("\n\n")
+        .filter((block) => block.trim().length > 0)
+        .map((block) => {
+          const lines = block.split("\n");
+          const event = lines.find((line) => line.startsWith("event: "))?.slice("event: ".length) ?? "message";
+          const data = lines.find((line) => line.startsWith("data: "))?.slice("data: ".length) ?? "{}";
+          return { event, data: JSON.parse(data) as Record<string, unknown> };
+        });
+      return { status: response.status, events, done: events.find((event) => event.event === "done")?.data };
+    },
+    callsFor: (clientTurnId: string) =>
+      gateway.calls
+        .filter((call) => call.turn_id.endsWith(`:${clientTurnId}`))
+        .map(({ tool_id, tool_version, skill_id, skill_version, context_ref }) => ({
+          tool_id,
+          tool_version,
+          skill: skill_id ? `${skill_id}@${skill_version}` : undefined,
+          user_id: context_ref.user_id,
+        })),
+    close: async () => {
+      await Promise.all([gatewayServer, llmServer].map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
+    },
+  };
+}
+
+class RecoveringMemorySaver extends MemorySaver {
+  put(config: RunnableConfig, checkpoint: Checkpoint, metadata: CheckpointMetadata): Promise<RunnableConfig> {
+    return super.put(config, checkpoint, turnCheckpointMetadata(config, metadata));
+  }
+
+  async recoverTurn(threadId: string, clientTurnId: string): Promise<TurnRecovery | undefined> {
+    const tuples: CheckpointTuple[] = [];
+    for await (const tuple of this.list({ configurable: { thread_id: threadId } })) tuples.push(tuple);
+    const meta = (item: CheckpointTuple) => (item.metadata ?? {}) as Record<string, unknown>;
+    const tagged = tuples.filter((item) => meta(item).client_turn_id === clientTurnId && typeof meta(item).turn_fingerprint === "string");
+    const newest = tagged[0];
+    if (!newest) return undefined;
+    const fingerprint = meta(newest).turn_fingerprint as string;
+    for (const item of tagged) {
+      if (meta(item).turn_fingerprint !== fingerprint) continue;
+      const parentId = item.parentConfig?.configurable?.checkpoint_id;
+      const baseline = messagesOf(tuples.find((candidate) => candidate.config.configurable?.checkpoint_id === parentId)?.checkpoint).length;
+      const reply = tryToPublicResponse({ messages: messagesOf(item.checkpoint).slice(baseline) });
+      if (reply) return { kind: "complete", receipt: { fingerprint, response: reply } };
+    }
+    const binding = skillBindingSchema.safeParse(meta(newest).skill_binding);
+    return { kind: "incomplete", fingerprint, ...(binding.success ? { binding: binding.data } : {}) };
+  }
+}
+
+function messagesOf(checkpoint: Checkpoint | undefined): unknown[] {
+  const messages = checkpoint?.channel_values.messages;
+  return Array.isArray(messages) ? messages : [];
+}
+
+const bothPacks = () => bindingOf([
+  { id: "run-review", version: 1 },
+  { id: "training-status", version: 1 },
+]);
+
+const reviewByDate = (view: TurnView): ModelAnswer => {
+  const listed = view.results.find((result) => result.name === "get_activities_by_date_range");
+  if (!listed) return call("get_activities_by_date_range", { startDay: "2026-12-06", endDay: "2026-12-06" });
+  const detail = view.results.find((result) => result.name === "get_activity_details");
+  if (!detail) {
+    const rows = (listed.output as { activities: Array<{ labelId: string; isRunning: boolean }> }).activities;
+    const target = rows.find((row) => row.isRunning && row.labelId === "A1") ?? rows.find((row) => row.isRunning);
+    return target ? call("get_activity_details", { labelId: target.labelId }) : call("ask_athlete", { message: "那天没有查到跑步记录，要复盘哪一天？" }, "ask");
+  }
+  const activity = (detail.output as { activity: { avgHr: number } | null }).activity;
+  return text(activity ? `复盘完成，平均心率 ${activity.avgHr}。` : "没有找到这条活动。");
+};
+
+const recoveryFlow = (view: TurnView): ModelAnswer => {
+  if (!view.results.some((result) => result.name === "get_daily_training_load")) return call("get_daily_training_load", { startDay: "2026-11-28" });
+  const recovery = view.results.find((result) => result.name === "get_recovery_status" && result.output && typeof result.output === "object" && "lastNight" in result.output);
+  if (!recovery) return call("get_recovery_status", {});
+  const status = recovery.output as { lastNight: { hrv: number | null; vsBaseline: string }; rhrTrend: { deltaBpm?: number; reason?: string } };
+  return text(`恢复：昨晚 HRV ${status.lastNight.hrv ?? "缺数"}（${status.lastNight.vsBaseline}），静息心率变化 ${status.rhrTrend.deltaBpm ?? status.rhrTrend.reason}。`);
+};
+
+const selectionForReviewThenRecovery = (question: string) => (question.includes("恢复") ? "training-status" : "run-review");
+
+test("a review turn then a recovery turn each load the right pack and read this turn's evidence through the Gateway", async () => {
+  const stack = await startStack({
+    intent: "training_question",
+    skillOf: selectionForReviewThenRecovery,
+    packTurn: (view) => (view.question.includes("恢复") ? recoveryFlow(view) : reviewByDate(view)),
+    plainTurn: () => {
+      throw new Error("the regular QA agent must not answer a pack turn");
+    },
+  });
+  try {
+    stack.setBinding(bothPacks());
+    const review = await stack.send({ clientTurnId: "turn-1", message: "复盘12月6日那跑" });
+    assert.equal(review.status, 200);
+    assert.equal(review.body.message, "复盘完成，平均心率 158。");
+    assert.deepEqual(stack.callsFor("turn-1"), [
+      { tool_id: "get_activities_by_date_range", tool_version: 1, skill: "run-review@1", user_id: athleteA },
+      { tool_id: "get_activity_details", tool_version: 1, skill: "run-review@1", user_id: athleteA },
+    ]);
+    const recovery = await stack.stream({ clientTurnId: "turn-2", message: "结合刚才那次跑，我恢复得怎么样？" });
+    assert.equal(recovery.done?.message, "恢复：昨晚 HRV 42（above），静息心率变化 insufficient_rhr_data。");
+    assert.deepEqual(
+      recovery.events.map((event) => event.event === "status" ? `tool:${String(event.data.tool)}` : event.event),
+      [
+        "tool:get_daily_training_load",
+        "tool:get_daily_training_load",
+        "tool:undefined",
+        "tool:get_recovery_status",
+        "tool:get_recovery_status",
+        "tool:undefined",
+        "done",
+      ],
+      "tool progress keeps flowing for pack turns; the reply itself arrives with done",
+    );
+    assert.equal(recovery.events.some((event) => event.event === "error" || event.event === "text_delta"), false);
+    assert.deepEqual(stack.callsFor("turn-2"), [
+      { tool_id: "get_daily_training_load", tool_version: 1, skill: "training-status@1", user_id: athleteA },
+      { tool_id: "get_daily_recovery", tool_version: 1, skill: "training-status@1", user_id: athleteA },
+      { tool_id: "get_vendor_hrv_baseline", tool_version: 1, skill: "training-status@1", user_id: athleteA },
+    ]);
+    assert.equal(stack.llmRequests.filter((request) => request.kind === "skill").length, 2, "each turn selects its pack");
+
+    const secondTurnPrompts = stack.llmRequests.filter((request) => request.kind === "pack").slice(3);
+    assert.equal(secondTurnPrompts.length, 3);
+    const secondTurnWire = (secondTurnPrompts[0]?.body.messages as WireMessage[]).map((message) => message.role);
+    assert.deepEqual(secondTurnWire, ["system", "user", "assistant", "user"], "the recovery turn sees the finished review, not its tool traffic");
+    assert.equal(JSON.stringify(secondTurnPrompts).includes("marker-xq1"), false, "earlier tool evidence never enters the recovery turn");
+    assert.deepEqual(stack.legacyReads, []);
+  } finally {
+    await stack.close();
+  }
+});
+
+test("a known activity id reads the details directly while a date needs the locator first", async () => {
+  const stack = await startStack({
+    intent: "training_question",
+    skillOf: () => "run-review",
+    packTurn: (view) => {
+      const named = /活动 (A\d)/.exec(view.question)?.[1];
+      if (named) return view.results.length ? text("按编号复盘完成。") : call("get_activity_details", { labelId: named });
+      return reviewByDate(view);
+    },
+    plainTurn: () => text("普通问答"),
+  });
+  try {
+    stack.setBinding(bothPacks());
+    const byId = await stack.send({ clientTurnId: "by-id", message: "复盘活动 A2" });
+    assert.equal(byId.body.message, "按编号复盘完成。");
+    assert.deepEqual(
+      stack.gateway.calls.map(({ tool_id, input, context_ref }) => [tool_id, input.labelId, context_ref.user_id]),
+      [["get_activity_details", "A2", athleteA]],
+      "a named activity skips the locator and still reads under the athlete's own identity",
+    );
+  } finally {
+    await stack.close();
+  }
+});
+
+test("several candidates, a missing record and an empty day are reported instead of guessed", async () => {
+  const stack = await startStack({
+    intent: "training_question",
+    skillOf: () => "run-review",
+    packTurn: (view) => {
+      if (!view.results.some((result) => result.name === "get_activities_by_date_range")) return call("get_activities_by_date_range", { startDay: "2026-12-06", endDay: "2026-12-06" });
+      const rows = (view.results[0]?.output as { activities: Array<{ labelId: string; isRunning: boolean; isStrength?: true }> }).activities;
+      if (view.question.includes("哪一次")) {
+        const names = rows.map((row) => `${row.labelId}${row.isRunning ? "" : "（非跑步）"}`).join("、");
+        return call("ask_athlete", { message: `12月6日有多次记录：${names}。你想复盘哪一次？` }, "ask");
+      }
+      return reviewByDate(view);
+    },
+    plainTurn: () => text("普通问答"),
+  });
+  try {
+    stack.setBinding(bothPacks());
+    const ambiguous = await stack.send({ clientTurnId: "many", message: "复盘12月6日那一次，是哪一次？" });
+    assert.equal(ambiguous.body.message, "12月6日有多次记录：A1、A2、A-STR（非跑步）。你想复盘哪一次？");
+    assert.equal(stack.callsFor("many").some((call) => call.tool_id === "get_activity_details"), false);
+
+    const athleteData = stack.gateway.athletes.get(athleteA);
+    if (athleteData) athleteData.activities = [];
+    const empty = await stack.send({ clientTurnId: "empty", message: "复盘12月20日那跑" });
+    assert.equal(empty.body.message, "那天没有查到跑步记录，要复盘哪一天？");
+    assert.deepEqual(stack.callsFor("empty"), [{ tool_id: "get_activities_by_date_range", tool_version: 1, skill: "run-review@1", user_id: athleteA }]);
+    assert.equal(stack.gateway.rejected.length, 0);
+  } finally {
+    await stack.close();
+  }
+});
+
+test("an upstream failure is reported as unavailable evidence and never filled from earlier turns", async () => {
+  const stack = await startStack({ intent: "training_question", skillOf: () => "training-status", packTurn: recoveryFlow, plainTurn: () => text("普通问答") });
+  try {
+    stack.setBinding(bindingOf([{ id: "training-status", version: 1 }]));
+    await stack.send({ clientTurnId: "ok", message: "恢复怎么样" });
+    assert.equal(stack.llmRequests.at(-1)?.kind, "pack");
+    stack.gateway.outages.add("get_daily_recovery");
+    const failed = await stack.send({ clientTurnId: "down", message: "恢复怎么样" });
+    assert.equal(failed.body.message, "这次没有取到恢复数据，暂时无法据此判断，可以稍后再试。");
+    assert.deepEqual(
+      stack.callsFor("down").map((call) => call.tool_id),
+      ["get_daily_training_load", "get_daily_recovery", "get_vendor_hrv_baseline", "get_daily_recovery", "get_vendor_hrv_baseline"],
+      "load is read once; the failing recovery read is attempted twice and then reported",
+    );
+    assert.ok(stack.gateway.rejected.some((call) => call.tool_id === "get_daily_recovery" && call.skill_id === "training-status"));
+  } finally {
+    await stack.close();
+  }
+});
+
+test("a question about training load only never reads recovery and survives a recovery outage", async () => {
+  const stack = await startStack({
+    intent: "training_question",
+    skillOf: () => "training-status",
+    packTurn: (view) => (view.results.some((result) => result.name === "get_daily_training_load") ? text("最近四周负荷平稳。") : call("get_daily_training_load", { startDay: "2026-11-14" })),
+    plainTurn: () => text("普通问答"),
+  });
+  try {
+    stack.setBinding(bindingOf([{ id: "training-status", version: 1 }]));
+    stack.gateway.outages.add("get_daily_recovery");
+    const answer = await stack.send({ clientTurnId: "load-only", message: "最近训练负荷怎么样？" });
+    assert.equal(answer.body.message, "最近四周负荷平稳。");
+    assert.deepEqual(
+      stack.callsFor("load-only").map((call) => call.tool_id),
+      ["get_daily_training_load"],
+      "recovery is a conditional read, so its outage does not touch a load question",
+    );
+  } finally {
+    await stack.close();
+  }
+});
+
+test("a recovery question ends by naming the HRV baseline when that read keeps failing", async () => {
+  const stack = await startStack({ intent: "training_question", skillOf: () => "training-status", packTurn: recoveryFlow, plainTurn: () => text("普通问答") });
+  try {
+    stack.setBinding(bindingOf([{ id: "training-status", version: 1 }]));
+    stack.gateway.outages.add("get_vendor_hrv_baseline");
+    const answer = await stack.send({ clientTurnId: "baseline-down", message: "最近恢复怎么样？" });
+    assert.equal(answer.body.message, "这次没有取到厂商 HRV 基线，暂时无法据此判断，可以稍后再试。");
+    assert.deepEqual(
+      stack.callsFor("baseline-down").map((call) => call.tool_id),
+      ["get_daily_training_load", "get_daily_recovery", "get_vendor_hrv_baseline", "get_daily_recovery", "get_vendor_hrv_baseline"],
+    );
+  } finally {
+    await stack.close();
+  }
+});
+
+test("two athletes asking the same question only ever read their own evidence", async () => {
+  const stack = await startStack({ intent: "training_question", skillOf: () => "run-review", packTurn: reviewByDate, plainTurn: () => text("普通问答") });
+  try {
+    stack.setBinding(bothPacks());
+    const [first, second] = await Promise.all([
+      stack.send({ clientTurnId: "a-turn", message: "复盘12月6日那跑" }),
+      stack.send({ clientTurnId: "b-turn", message: "复盘12月6日那跑", bearer: "athlete-b" }),
+    ]);
+    assert.equal(first.body.message, "复盘完成，平均心率 158。");
+    assert.equal(second.body.message, "复盘完成，平均心率 166。");
+    assert.deepEqual(stack.callsFor("a-turn").map((call) => call.user_id), [athleteA, athleteA]);
+    assert.deepEqual(stack.callsFor("b-turn").map((call) => call.user_id), [athleteB, athleteB]);
+    assert.equal(stack.callsFor("b-turn").some((call) => call.user_id === athleteA), false);
+  } finally {
+    await stack.close();
+  }
+});
+
+test("a turn keeps the pack version pinned at its start while the effective assignment changes around it", async () => {
+  const original = bindingOf([{ id: "run-review", version: 1 }]);
+  const enabled = bindingOf([{ id: "run-review", version: 2 }]);
+  const control: { assign: (binding: SkillBinding | undefined) => void } = { assign: () => {} };
+  const stack = await startStack({
+    intent: "training_question",
+    skillOf: () => "run-review",
+    packTurn: reviewByDate,
+    plainTurn: () => text("普通问答"),
+    onPackRequest: (index) => {
+      if (index === 1) control.assign(enabled);
+    },
+  });
+  control.assign = stack.setBinding;
+  try {
+    stack.setBinding(original);
+    const inflight = await stack.stream({ clientTurnId: "inflight", message: "复盘12月6日那跑" });
+    assert.equal(inflight.done?.message, "复盘完成，平均心率 158。");
+    assert.deepEqual(
+      stack.callsFor("inflight").map((call) => call.skill),
+      ["run-review@1", "run-review@1"],
+      "the streaming turn keeps the version it started with",
+    );
+    assert.ok(
+      stack.llmRequests.filter((request) => request.kind === "pack").every((request) => !JSON.stringify(request.body.messages).includes("新版指导")),
+      "the in-flight turn never sees the new pack content",
+    );
+
+    const retry = await stack.send({ clientTurnId: "inflight", message: "复盘12月6日那跑" });
+    assert.equal(retry.body.message, "复盘完成，平均心率 158。");
+    assert.equal(stack.callsFor("inflight").length, 2, "retrying the original request replays it without reading again");
+
+    stack.setBinding(enabled);
+    const next = await stack.send({ clientTurnId: "next", message: "复盘12月6日那跑" });
+    assert.equal(next.body.message, "复盘完成，平均心率 158。");
+    assert.deepEqual(
+      stack.callsFor("next").map((call) => call.skill),
+      ["run-review@2", "run-review@2"],
+    );
+    assert.ok(JSON.stringify(stack.llmRequests.filter((request) => request.kind === "pack").at(-1)?.body.messages).includes("新版指导"));
+
+    stack.setBinding(original);
+    const restored = await stack.send({ clientTurnId: "restored", message: "复盘12月6日那跑" });
+    assert.equal(restored.body.message, "复盘完成，平均心率 158。");
+    assert.deepEqual(
+      stack.callsFor("restored").map((call) => call.skill),
+      ["run-review@1", "run-review@1"],
+    );
+  } finally {
+    await stack.close();
+  }
+});
+
+test("a retry of a failed turn resumes on its pinned pack and selection without asking the models again", async () => {
+  const original = bindingOf([{ id: "run-review", version: 1 }]);
+  const stack = await startStack({
+    intent: "training_question",
+    skillOf: () => "run-review",
+    packTurn: reviewByDate,
+    plainTurn: () => text("普通问答"),
+    failPackRequestAt: 2,
+  });
+  try {
+    stack.setBinding(original);
+    const failed = await stack.send({ clientTurnId: "crash", message: "复盘12月6日那跑", session: "s-resume" });
+    assert.equal(failed.status, 500);
+    assert.equal(stack.callsFor("crash").length, 1, "the turn stopped after its first read");
+    const decisions = stack.llmRequests.filter((request) => request.kind === "intent" || request.kind === "skill").length;
+
+    stack.setBinding(bindingOf([{ id: "run-review", version: 2 }]));
+    const resumed = await stack.send({ clientTurnId: "crash", message: "复盘12月6日那跑", session: "s-resume" });
+    assert.equal(resumed.body.message, "复盘完成，平均心率 158。");
+    assert.deepEqual(
+      stack.callsFor("crash").map((call) => call.skill),
+      ["run-review@1", "run-review@1", "run-review@1"],
+      "the resumed run re-reads under the originally pinned pack",
+    );
+    assert.equal(stack.llmRequests.filter((request) => request.kind === "intent" || request.kind === "skill").length, decisions);
+  } finally {
+    await stack.close();
+  }
+});
+
+test("general questions and feel capture keep working beside the packs", async () => {
+  const stack = await startStack({
+    intent: "training_question",
+    skillOf: (question) => (question.includes("复盘") ? "run-review" : null),
+    packTurn: (view) => {
+      const reviewed = reviewByDate(view);
+      if (reviewed.tool_calls?.length) return reviewed;
+      if (!view.results.some((result) => result.name === "set_activity_feel")) return call("set_activity_feel", { labelId: "A1", feelNote: "后半程有点顶" }, "feel");
+      return text("体感已记录。");
+    },
+    plainTurn: () => text("乳酸阈值跑是一种……"),
+  });
+  try {
+    stack.setBinding(bothPacks());
+    const general = await stack.send({ clientTurnId: "general", message: "什么是乳酸阈值跑？" });
+    assert.equal(general.body.message, "乳酸阈值跑是一种……");
+    assert.equal(stack.callsFor("general").length, 0);
+    assert.equal(stack.llmRequests.filter((request) => request.kind === "pack").length, 0);
+
+    const feel = await stack.send({ clientTurnId: "feel", message: "复盘12月6日那跑，体感是后半程有点顶" });
+    assert.equal(feel.body.message, "体感已记录。");
+    assert.deepEqual(
+      stack.callsFor("feel").map((call) => [call.tool_id, call.skill]),
+      [
+        ["get_activities_by_date_range", "run-review@1"],
+        ["get_activity_details", "run-review@1"],
+        ["set_activity_feel", undefined],
+      ],
+    );
+    assert.equal((stack.gateway.athletes.get(athleteA)?.activities[0] as { feelNote?: unknown } | undefined)?.feelNote, "后半程有点顶");
+    assert.deepEqual(stack.legacyReads, []);
+  } finally {
+    await stack.close();
+  }
+});

@@ -23,6 +23,7 @@ export interface RawApiConfig {
   go_api: { base_url: string; internal_token: string };
   tool_gateway: { base_url: string; token: string; versions: string };
   skill_trials: { gateway_url: string; token: string };
+  qa_skills: { versions: string };
   /** Coach chat sharing (#715). wxacode is optional: empty base_url disables it (fail-soft by design). */
   share: {
     wxacode_base_url: string;
@@ -42,6 +43,11 @@ export interface RawApiConfig {
   turn_lock: { wait_seconds: number };
 }
 
+export interface QaSkillAssignment {
+  version: string;
+  skills: { id: string; version: number }[];
+}
+
 export interface ApiConfig {
   host: string;
   port: number;
@@ -52,6 +58,7 @@ export interface ApiConfig {
   goApi: { baseUrl: string; internalToken: string };
   toolGateway?: GatewayConfig;
   skillTrials?: { gatewayUrl: string; token: string };
+  qaSkills?: QaSkillAssignment;
   /** Coach chat sharing (#715); wxacodeBaseUrl empty = wxacode generation disabled. */
   share: {
     wxacodeBaseUrl: string;

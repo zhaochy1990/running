@@ -1,0 +1,19 @@
+name: 跑步复盘
+summary: 复盘一次已完成的跑步或间歇训练课：定位是哪一次活动、读取详情，按训练结构和工作段分析配速、心率与完成质量。
+scenarios:
+  - 复盘某一次跑步、间歇或节奏训练课的分段和完成质量
+  - 承接上一次跑步复盘的追问
+required_tools:
+  - id: get_activity_details
+    version: 1
+optional_tools:
+  - id: get_activities_by_date_range
+    version: 1
+  - id: get_sync_coverage
+    version: 1
+required_evidence:
+  - get_activity_details
+references:
+  - references/work-segments.md
+scripts: []
+schemas: []

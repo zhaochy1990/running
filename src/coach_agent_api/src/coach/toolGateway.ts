@@ -1,11 +1,15 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import {
+  type ActiveSkillPack,
   type Activity,
   type ActivityFeelWriter,
   CalibrationSourceSchema,
+  currentSkillPack,
   type DataProvider,
   deriveSyncCoverage,
+  type SkillPackCall,
+  type SkillPackReader,
   type SkillSnapshot,
   skillSnapshotSchema,
 } from "@stride/coach-agent";
@@ -84,7 +88,11 @@ const envelope = z.object({
   outcome: z.enum(["ok", "empty"]),
   output_validation: z.literal("valid"),
   output: z.unknown(),
+  data_source_id: z.string().optional(),
+  data_source_version: z.number().int().optional(),
 });
+
+const failureEnvelope = z.object({ error: z.string().optional(), call_id: z.string().optional() });
 
 interface ToolTurn {
   userId: string;
@@ -94,6 +102,7 @@ interface ToolTurn {
 
 export class CoachToolGateway implements ActivityFeelWriter {
   private readonly turns = new AsyncLocalStorage<ToolTurn>();
+  private readonly skillSnapshots = new Map<string, Promise<SkillSnapshot>>();
 
   constructor(
     private readonly config: GatewayConfig,
@@ -276,6 +285,23 @@ export class CoachToolGateway implements ActivityFeelWriter {
     return deriveSyncCoverage(payload.pipeline, payload.coverage, payload.steps, payload.analysis, historical);
   };
 
+  skillReader(): SkillPackReader {
+    return {
+      read: (id, version) => {
+        const key = `${id}@${version}`;
+        let pending = this.skillSnapshots.get(key);
+        if (!pending) {
+          pending = this.getPublishedSkill(id, version).catch((error: unknown) => {
+            this.skillSnapshots.delete(key);
+            throw error;
+          });
+          this.skillSnapshots.set(key, pending);
+        }
+        return pending;
+      },
+    };
+  }
+
   bindDataProvider(provider: DataProvider): DataProvider {
     const methods = {
       getActivityDetail: ["get_activity_details", this.getActivityDetail],
@@ -302,7 +328,7 @@ export class CoachToolGateway implements ActivityFeelWriter {
     return new Proxy(provider, {
       get: (target, key) => {
         const override = methods[key as keyof typeof methods];
-        if (this.turns.getStore() && override && this.config.versions[override[0]]) return override[1];
+        if (this.turns.getStore() && override && (this.config.versions[override[0]] || currentSkillPack()?.dependency(override[0]))) return override[1];
         const current: unknown = Reflect.get(target, key);
         return typeof current === "function" ? current.bind(target) : current;
       },
@@ -535,16 +561,37 @@ export class CoachToolGateway implements ActivityFeelWriter {
 
   async execute(tool: string, input: Record<string, unknown>, userId?: string): Promise<unknown> {
     const turn = this.turns.getStore();
-    const version = this.config.versions[tool];
+    const pack = currentSkillPack();
+    const pinned = pack?.dependency(tool);
+    const throughPack = Boolean(pack && pinned?.available && pinned.access === "read");
+    const version = throughPack ? pinned?.version : this.config.versions[tool];
     if (!turn || !version || (userId !== undefined && userId !== turn.userId)) {
       throw new Error(`Gateway call lacks a grant or trusted turn for ${tool}`);
     }
+    const attempt: SkillPackCall = { tool_id: tool, tool_version: version, outcome: "failed" };
+    try {
+      const output = await this.call(tool, version, throughPack ? pack : undefined, input, turn, attempt);
+      return output;
+    } finally {
+      if (throughPack) pack?.record(attempt);
+    }
+  }
+
+  private async call(
+    tool: string,
+    version: number,
+    pack: ActiveSkillPack | undefined,
+    input: Record<string, unknown>,
+    turn: ToolTurn,
+    attempt: SkillPackCall,
+  ): Promise<unknown> {
     const response = await this.fetchImpl(`${this.config.baseUrl.replace(/\/$/, "")}/internal/coach/tool-calls`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-gateway-token": this.config.token },
       body: JSON.stringify({
         tool_id: tool,
         tool_version: version,
+        ...(pack ? { skill_id: pack.snapshot.skill_id, skill_version: pack.snapshot.version } : {}),
         context_ref: { user_id: turn.userId, asof: turn.asof },
         turn_id: turn.id,
         input,
@@ -554,7 +601,8 @@ export class CoachToolGateway implements ActivityFeelWriter {
     });
     const payload: unknown = await response.json();
     if (!response.ok) {
-      const failure = z.object({ error: z.string().optional(), call_id: z.string().optional() }).safeParse(payload);
+      const failure = failureEnvelope.safeParse(payload);
+      if (failure.data?.call_id !== undefined) attempt.call_id = failure.data.call_id;
       log.warn({ status: response.status, tool, callId: failure.data?.call_id, turnId: turn.id, code: failure.data?.error }, "Gateway tool call failed");
       throw new Error(`Gateway tool ${tool} failed (${response.status}, ${failure.data?.error ?? "unknown_error"})`);
     }
@@ -562,7 +610,14 @@ export class CoachToolGateway implements ActivityFeelWriter {
     if (result.tool_id !== tool || result.tool_version !== version || result.output === undefined) {
       throw new Error(`Gateway returned a different tool contract for ${tool}`);
     }
-    log.info({ tool, callId: result.call_id, turnId: turn.id, version }, "Gateway tool call completed");
+    attempt.call_id = result.call_id;
+    attempt.outcome = result.outcome;
+    if (result.data_source_id !== undefined) attempt.data_source_id = result.data_source_id;
+    if (result.data_source_version !== undefined) attempt.data_source_version = result.data_source_version;
+    log.info(
+      { tool, callId: result.call_id, turnId: turn.id, version, ...(pack ? { skill: pack.snapshot.skill_id, skillVersion: pack.snapshot.version } : {}) },
+      "Gateway tool call completed",
+    );
     return result.output;
   }
 }

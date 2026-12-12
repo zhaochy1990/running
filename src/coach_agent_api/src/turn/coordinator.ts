@@ -2,12 +2,12 @@ import { createHash } from "node:crypto";
 import { getLogger } from "@stride/common";
 import type { TurnRequest } from "../dto/turn.js";
 import { TurnConflictError } from "./errors.js";
-import type { ThreadLock, TurnReceiptStore } from "./receiptStore.js";
+import type { ThreadLock, TurnBindingSource, TurnReceiptStore } from "./receiptStore.js";
 
 const logger = getLogger("turn/coordinator");
 
 export interface TurnCoordinator {
-  run<T extends Record<string, unknown>>(request: TurnRequest, operation: (resumeFromCheckpoint: boolean) => Promise<T>): Promise<T>;
+  run<T extends Record<string, unknown>>(request: TurnRequest, operation: (resumeFromCheckpoint: boolean, turn: TurnRequest) => Promise<T>): Promise<T>;
 
   getFingerprint(payload: unknown): string;
 }
@@ -16,9 +16,10 @@ export class CoordinatedTurnRunner implements TurnCoordinator {
   constructor(
     private readonly receipts: TurnReceiptStore,
     private readonly lock: ThreadLock,
+    private readonly bindings?: TurnBindingSource,
   ) {}
 
-  run<T extends Record<string, unknown>>(request: TurnRequest, operation: (resumeFromCheckpoint: boolean) => Promise<T>): Promise<T> {
+  run<T extends Record<string, unknown>>(request: TurnRequest, operation: (resumeFromCheckpoint: boolean, turn: TurnRequest) => Promise<T>): Promise<T> {
     return this.lock.runExclusive(request.threadId, async () => {
       const existing = await this.receipts.get(request.threadId, request.clientTurnId);
       if (existing) {
@@ -43,7 +44,8 @@ export class CoordinatedTurnRunner implements TurnCoordinator {
         return recovered.receipt.response as T;
       }
 
-      const response = await operation(recovered?.kind === "incomplete");
+      const binding = recovered?.binding ?? (await this.bindings?.resolve());
+      const response = await operation(recovered?.kind === "incomplete", { ...request, ...(binding ? { binding } : {}) });
       await this.receipts.put(request.threadId, request.clientTurnId, {
         fingerprint: request.fingerprint,
         response,

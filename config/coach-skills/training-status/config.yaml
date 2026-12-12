@@ -1,0 +1,21 @@
+name: 训练状态与恢复分析
+summary: 回答一段时间内的训练负荷、疲劳状态与恢复情况（HRV、静息心率），结合同步覆盖与数据截止日期作答。
+scenarios:
+  - 最近一段时间的训练状态、疲劳与负荷
+  - 恢复情况、HRV 或静息心率的变化，包括从一次跑步复盘转向整体恢复的追问
+required_tools:
+  - id: get_daily_training_load
+    version: 1
+  - id: get_daily_recovery
+    version: 1
+  - id: get_vendor_hrv_baseline
+    version: 1
+optional_tools:
+  - id: get_sync_coverage
+    version: 1
+required_evidence:
+  - get_daily_training_load
+references:
+  - references/coverage.md
+scripts: []
+schemas: []
