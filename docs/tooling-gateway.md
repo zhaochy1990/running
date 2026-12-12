@@ -58,3 +58,40 @@ GATEWAY_TEST_MYSQL_DSN='<isolated-mysql-dsn>' go test ./internal/gateway
 ```
 
 验收栈用独立的 prod 与 testing 副本，以同一运动员和活动 ID 验证写入只落选定数据源。部署后按现有生产验收约束执行。
+
+## 技能包管理
+
+Admin Dashboard 的「Coach 管理 → 技能包」用于保存草稿、校验依赖、试跑和发布。草稿保存携带上次读到的 `revision`，新包使用 0。发布版本使用已保存的草稿修订号，固定包文件、工具版本、必需证据和 SHA-256 摘要。Coach 可用 Gateway 服务凭据读取 `GET /internal/coach/skills/{id}/versions/{version}`。Agent 的技能分配由独立的配置发布管理。
+
+包内必须有 `SKILL.md` 和 `config.yaml`。可选文件须在相应清单中列出。示例配置：
+
+```yaml
+name: 跑者恢复分析
+summary: 依据测试运动员的每日恢复数据回答问题
+scenarios: [训练后恢复]
+required_tools:
+  - id: get_daily_recovery
+    version: 1
+optional_tools:
+  - id: get_vendor_hrv_baseline
+    version: 1
+required_evidence:
+  - get_daily_recovery
+references:
+  - references/coverage.md
+scripts: []
+schemas: []
+```
+
+必需工具和证据声明影响发布校验。不可用的可选工具会产生警告。Schema 引用只在包内解析。Coach 按需读取清单内的参考文件。脚本作为快照文件保存。
+
+试跑需要已发布的 `testing` 数据源、管理员对测试运动员及工具的现有权限，以及 Gateway 与 Coach API 间的专用共享凭据。每次试跑创建独立上下文，只装配快照固定且管理员有权使用的工具版本。写入工具的影响限于配置的 `testing` 数据源和指定的测试运动员。输出校验通过的空结果可以满足证据，调用错误会在证据和调用记录中单独显示。
+
+| 服务 | 环境变量 | 用途 |
+| --- | --- | --- |
+| stride-gateway | `STRIDE_GATEWAY_SKILL_COACH_URL` | TS Coach API 内网 origin |
+| stride-gateway | `STRIDE_GATEWAY_SKILL_TRIAL_TOKEN` | 专用试跑共享凭据 |
+| stride-coach-api | `STRIDE_COACH_SKILL_GATEWAY_URL` | Gateway 内网 origin |
+| stride-coach-api | `STRIDE_COACH_SKILL_TRIAL_TOKEN` | 同一个试跑共享凭据 |
+
+Kubernetes 从 `stride-gateway-skill-trials` Secret 读取 `coach-url`、`gateway-url` 和 `token`。本地 Compose 使用相同 URL 变量及 `STRIDE_SKILL_TRIAL_TOKEN`。每个服务同时配置对应的 URL 和凭据。

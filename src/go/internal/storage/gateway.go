@@ -25,6 +25,7 @@ type GatewayRevision struct {
 	ID          string          `json:"-" gorm:"size:64;primaryKey"`
 	Revision    uint64          `json:"revision" gorm:"primaryKey;autoIncrement:false"`
 	Config      json.RawMessage `json:"config" gorm:"type:json;not null"`
+	Snapshot    json.RawMessage `json:"snapshot,omitempty" gorm:"type:json"`
 	SavedBy     string          `json:"saved_by" gorm:"size:191;not null"`
 	SavedAt     time.Time       `json:"saved_at" gorm:"not null"`
 	PublishedAt *time.Time      `json:"published_at"`
@@ -40,7 +41,7 @@ type GatewayCall struct {
 	SourceVersion uint64    `json:"data_source_version,omitempty" gorm:"not null"`
 	EntryPoint    string    `json:"entry_point" gorm:"size:16;not null"`
 	ActorID       string    `json:"actor_id,omitempty" gorm:"size:191;not null"`
-	TurnID        string    `json:"turn_id,omitempty" gorm:"size:191;not null"`
+	TurnID        string    `json:"turn_id,omitempty" gorm:"size:191;index;not null"`
 	StartedAt     time.Time `json:"started_at" gorm:"index;not null"`
 	DurationMS    int64     `json:"duration_ms" gorm:"not null"`
 	Outcome       string    `json:"outcome" gorm:"size:40;not null"`
@@ -55,7 +56,7 @@ type gatewayConfirmation struct {
 }
 
 func (s *Store) AutoMigrateGateway(ctx context.Context) error {
-	return s.db.WithContext(ctx).AutoMigrate(&GatewayCatalogEntry{}, &GatewayRevision{}, &GatewayCall{}, &gatewayConfirmation{})
+	return s.db.WithContext(ctx).AutoMigrate(&GatewayCatalogEntry{}, &GatewayRevision{}, &GatewayCall{}, &gatewayConfirmation{}, &GatewaySkillTrial{})
 }
 
 type GatewayCatalogItem struct {
@@ -136,6 +137,14 @@ func (s *Store) SaveGatewayDraft(ctx context.Context, kind, id, actor string, pr
 }
 
 func (s *Store) PublishGatewayDraft(ctx context.Context, kind, id, actor string, revision uint64) error {
+	return s.publishGatewayDraft(ctx, kind, id, actor, revision, nil)
+}
+
+func (s *Store) PublishGatewaySkill(ctx context.Context, kind, id, actor string, revision uint64, snapshot json.RawMessage) error {
+	return s.publishGatewayDraft(ctx, kind, id, actor, revision, snapshot)
+}
+
+func (s *Store) publishGatewayDraft(ctx context.Context, kind, id, actor string, revision uint64, snapshot json.RawMessage) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		update := tx.Model(&GatewayCatalogEntry{}).
 			Where("kind = ? AND id = ? AND draft_revision = ? AND active_version < ?", kind, id, revision, revision).
@@ -146,8 +155,20 @@ func (s *Store) PublishGatewayDraft(ctx context.Context, kind, id, actor string,
 		if update.RowsAffected != 1 {
 			return ErrGatewayConflict
 		}
-		return tx.Model(&GatewayRevision{}).Where("kind = ? AND id = ? AND revision = ?", kind, id, revision).
-			Updates(map[string]any{"published_at": time.Now().UTC(), "published_by": actor}).Error
+		fields := map[string]any{"published_at": time.Now().UTC(), "published_by": actor}
+		if len(snapshot) > 0 {
+			fields["snapshot"] = snapshot
+		}
+		publish := tx.Model(&GatewayRevision{}).
+			Where("kind = ? AND id = ? AND revision = ? AND published_at IS NULL", kind, id, revision).
+			Updates(fields)
+		if publish.Error != nil {
+			return publish.Error
+		}
+		if publish.RowsAffected != 1 {
+			return ErrGatewayConflict
+		}
+		return nil
 	})
 }
 

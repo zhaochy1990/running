@@ -71,13 +71,13 @@ func (s *Service) Router(admin gin.HandlerFunc, adminID func(*gin.Context) strin
 		}
 		c.JSON(200, call)
 	})
+	s.registerSkillRoutes(group, router, adminID)
 	router.POST("/internal/coach/tool-calls", s.callFromCoach)
 	return router
 }
 
 func (s *Service) callFromCoach(c *gin.Context) {
-	token := c.GetHeader("X-Gateway-Token")
-	if s.config.CoachToken == "" || subtle.ConstantTimeCompare([]byte(token), []byte(s.config.CoachToken)) != 1 {
+	if !s.authorizeCoach(c) {
 		c.JSON(401, gin.H{"error": "unauthorized"})
 		return
 	}
@@ -103,6 +103,11 @@ func (s *Service) callFromCoach(c *gin.Context) {
 		TrialRequest: trial, actor: req.ContextRef.UserID, turnID: req.TurnID, entryPoint: "coach", asof: req.ContextRef.AsOf,
 	})
 	c.JSON(status, out)
+}
+
+func (s *Service) authorizeCoach(c *gin.Context) bool {
+	token := c.GetHeader("X-Gateway-Token")
+	return s.config.CoachToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(s.config.CoachToken)) == 1
 }
 
 func validConfirmationID(id string) bool {

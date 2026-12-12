@@ -1,4 +1,4 @@
-import type { CoachAgentConfig } from "@stride/coach-agent";
+import { type CoachAgentConfig, createSkillTrialRunner, getAgentConfig } from "@stride/coach-agent";
 import {
   createStridePool,
   GoJobClient,
@@ -24,6 +24,7 @@ import { createPersistence, type Persistence } from "./persistence/index.js";
 import { MySqlWatchCredentialReader } from "./persistence/watchCredentials.js";
 import type { PlanJobsService } from "./routes/planJobs.js";
 import { AuthWxacodeClient } from "./routes/shares.js";
+import { buildSkillTrialModel } from "./routes/skillTrials.js";
 
 export interface CoachApiRuntime {
   app: ReturnType<typeof createApp>;
@@ -123,6 +124,14 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
         jwtVerifier,
         turnCoordinator: persistence.turnCoordinator,
         coachInvoker: coachInvoker,
+        ...(apiConfig.skillTrials
+          ? {
+              skillTrials: {
+                ...apiConfig.skillTrials,
+                run: createSkillTrialRunner(buildSkillTrialModel(getAgentConfig(coachConfig, "qa"))),
+              },
+            }
+          : {}),
         checkpointer: persistence.checkpointer,
         strengthReviewRecords: dataProvider,
         // #891 聊天内绑赛：续轮从线程持久层回填 race target。

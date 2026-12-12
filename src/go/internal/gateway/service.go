@@ -24,9 +24,10 @@ const bodyLimit = 1 << 20
 const outputLimit = 4 << 20
 
 type Service struct {
-	store  *storage.Store
-	config Config
-	client *http.Client
+	store            *storage.Store
+	config           Config
+	client           *http.Client
+	skillTrialClient *http.Client
 }
 
 func New(store *storage.Store, config Config) (*Service, error) {
@@ -42,7 +43,8 @@ func New(store *storage.Store, config Config) (*Service, error) {
 			return http.ErrUseLastResponse
 		},
 	}
-	return &Service{store: store, config: config, client: client}, nil
+	trialClient := &http.Client{Transport: transport, CheckRedirect: client.CheckRedirect, Timeout: 70 * time.Second}
+	return &Service{store: store, config: config, client: client, skillTrialClient: trialClient}, nil
 }
 
 type TrialRequest struct {
@@ -89,6 +91,7 @@ type result struct {
 type execution struct {
 	TrialRequest
 	actor, turnID, entryPoint, asof string
+	sourceVersion                   uint64
 }
 
 func (s *Service) execute(ctx context.Context, request execution) (result, int) {
@@ -134,7 +137,7 @@ func (s *Service) run(ctx context.Context, req execution, call storage.GatewayCa
 	if err != nil {
 		return rejectedLookup(call, err, "tool_version_not_found")
 	}
-	sourceRecord, err := s.store.GatewayConfig(ctx, sourceKind, req.DataSourceID, 0, true)
+	sourceRecord, err := s.store.GatewayConfig(ctx, sourceKind, req.DataSourceID, req.sourceVersion, true)
 	if err != nil {
 		return rejectedLookup(call, err, "data_source_not_published")
 	}
@@ -155,10 +158,10 @@ func (s *Service) run(ctx context.Context, req execution, call storage.GatewayCa
 	if req.Input == nil || tool.input.Validate(req.Input) != nil {
 		return rejected(call, 400, "invalid_input", "input failed schema validation")
 	}
-	if req.entryPoint == "admin" && !s.config.adminAllows(req.actor, req.DataSourceID, tool.Access, userID) {
+	if req.entryPoint != "coach" && !s.config.adminAllows(req.actor, req.DataSourceID, tool.Access, userID) {
 		return rejected(call, 403, "forbidden", "administrator cannot use this operation for the selected source and athlete")
 	}
-	if req.entryPoint == "coach" && tool.contextHasAsOf && req.asof != "" {
+	if req.entryPoint != "admin" && tool.contextHasAsOf && req.asof != "" {
 		req.Context["asof"] = req.asof
 	}
 	if tool.context.Validate(req.Context) != nil {

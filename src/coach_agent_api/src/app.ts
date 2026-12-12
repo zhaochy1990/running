@@ -27,6 +27,7 @@ import { registerLotteryStaffRoutes } from "./routes/lotteryStaff.js";
 import { type PlanJobsService, registerPlanJobRoutes } from "./routes/planJobs.js";
 import { registerRollingScanRoutes } from "./routes/rollingScan.js";
 import { type CoachShareCreateDeps, type CoachShareReadDeps, registerCoachShareReadRoute, registerShareCreateRoute } from "./routes/shares.js";
+import { registerSkillTrialRoutes, type SkillTrialRouteConfig } from "./routes/skillTrials.js";
 import { registerSwaggerRoutes } from "./routes/swagger.js";
 import type { TurnCoordinator } from "./turn/coordinator.js";
 import { createInMemoryTurnCoordinator } from "./turn/index.js";
@@ -47,6 +48,7 @@ export interface AppDependencies {
    * 为空不挂载（secrets 未配置的部署整体跳过，配置即生效）。
    */
   rollingScan?: { scan: RollingScanRunner; internalToken: string };
+  skillTrials?: SkillTrialRouteConfig;
   /** When provided, exposes the admin/self coach-data erasure endpoint. */
   coachDataDeleter?: CoachDataDeleter;
   /** When provided, exposes coach chat sharing (#715): the authed create route (requires `checkpointer`) and the public read route. */
@@ -92,6 +94,7 @@ export function createApp(dependencies: AppDependencies): Hono<AuthEnv> {
 
   registerHealthRoutes(app);
   registerSwaggerRoutes(app);
+  if (dependencies.skillTrials) registerSkillTrialRoutes(app, dependencies.skillTrials);
 
   // 公开分享读取（#715）：与 /health 同级注册在 auth 前缀之外，免登录。
   if (dependencies.coachShares) {
