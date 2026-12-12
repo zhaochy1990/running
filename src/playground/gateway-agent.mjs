@@ -88,13 +88,15 @@ export async function createGatewayAgent({ adminOrigin, adminToken, deepseekApiK
       throw new Error(`Unexpected Gateway trial binding for ${id}@${skill.version}`);
     }
     if (
-      result.trace.some(
-        (call) =>
+      result.trace.some((call) => {
+        const sourceVersionMissingOnFailure = call.data_source_version === undefined && call.outcome !== "ok" && call.outcome !== "empty";
+        return (
           call.data_source_id !== result.data_source_id ||
-          call.data_source_version !== result.data_source_version ||
+          (call.data_source_version !== result.data_source_version && !sourceVersionMissingOnFailure) ||
           call.turn_id !== result.trial_id ||
-          !skill.dependencies.some((tool) => tool.available && tool.tool_id === call.tool_id && tool.version === call.tool_version),
-      )
+          !skill.dependencies.some((tool) => tool.available && tool.tool_id === call.tool_id && tool.version === call.tool_version)
+        );
+      })
     ) {
       throw new Error(`Unexpected Gateway tool trace in trial ${result.trial_id}`);
     }
