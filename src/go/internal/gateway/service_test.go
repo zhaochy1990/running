@@ -114,7 +114,8 @@ func TestActivityTrialAndCoachExecution(t *testing.T) {
 		call("PUT", path, "admin", map[string]any{"revision": 0, "config": source}, 200)
 		call("POST", path+"/publish", "admin", map[string]int{"revision": 1}, 200)
 	}
-	for id, tool := range ActivityTools() {
+	activityTools := ActivityTools()
+	for id, tool := range activityTools {
 		path := prefix + "/tools/" + id
 		call("PUT", path, "admin", map[string]any{"revision": 0, "config": tool}, 200)
 		call("POST", path+"/publish", "admin", map[string]int{"revision": 1}, 200)
@@ -127,9 +128,15 @@ func TestActivityTrialAndCoachExecution(t *testing.T) {
 	for i, pin := range versions {
 		equal(t, pin.ToolID, records[i]["tool_id"])
 		equal(t, float64(pin.Version), records[i]["version"])
-		tool := call("GET", prefix+"/tools/"+pin.ToolID+"/versions/1", "admin", nil, 200)
-		equal(t, tool["config"], records[i]["config"])
+		raw, err := json.Marshal(activityTools[pin.ToolID])
+		must(t, err)
+		var expected map[string]any
+		must(t, json.Unmarshal(raw, &expected))
+		equal(t, expected, records[i]["config"])
 	}
+	request("GET", prefix+"/tools/get_activity_details/versions/1", "admin", nil, 404)
+	source := call("GET", prefix+"/data-sources/testing/versions/1", "admin", nil, 200)
+	equal(t, "Testing fixture", source["config"].(map[string]any)["name"])
 	equal(t, "[]", string(request("POST", versionsPath, "admin", []storage.GatewayToolVersion{}, 200)))
 	call("POST", versionsPath, "user", versions, 403)
 	call("POST", versionsPath, "admin", nil, 400)
