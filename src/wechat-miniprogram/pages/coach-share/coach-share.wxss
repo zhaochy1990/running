@@ -101,6 +101,18 @@ page {
   box-shadow: 0 2rpx 6rpx rgba(var(--color-overlay-rgb), 0.05);
 }
 
+.scard-wrap,
+.scard-inline-wrap {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 14rpx;
+}
+
+.bubble-md--below-card {
+  max-width: 100%;
+}
+
 /* ---------- 静态摘要卡（策略卡降级） ---------- */
 
 .scard {

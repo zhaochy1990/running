@@ -5,7 +5,7 @@ import type { ModelConfig } from "../config/config.js";
 import { type ActiveSkill, type SkillPackReader, skillBindingSchema } from "../skills-runtime/activePack.js";
 import type { SkillSnapshot } from "../skills-runtime/trial.js";
 import { completedTurns, normalizeMessageContent, userMessageText } from "./messages.js";
-import { usableSkillPack } from "./qa/skillPackTools.js";
+import { readableSkillChain } from "./qa/skillPackTools.js";
 import { createSkillSelector, type SkillCatalogEntry } from "./qa/skillSelector.js";
 import { RACE_STRATEGY_REQUEST } from "./race_strategy/handoff.js";
 import { type AgentsState, IntentClassificationSchema, type IntentLabel } from "./state.js";
@@ -76,8 +76,8 @@ function readableAssignedSkills(
   return Promise.all(
     binding.data.skills.map(async (skill) => {
       try {
-        const snapshot = await reader.read(skill.id, skill.version);
-        return usableSkillPack(snapshot) ? snapshot : undefined;
+        const root = await reader.read(skill.id, skill.version);
+        return (await readableSkillChain(reader, root))?.[0];
       } catch (error) {
         logger.warn({ skill, error }, "orchestrator: could not read an assigned skill; leaving it out of this turn");
         return undefined;

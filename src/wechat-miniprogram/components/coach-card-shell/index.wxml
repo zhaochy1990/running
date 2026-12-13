@@ -1,0 +1,50 @@
+<view class="ccs-card" bindtap="onBodyTap">
+  <view wx:if="{{badge || meta || icon}}" class="ccs-status-bar">
+    <view wx:if="{{badge}}" class="ccs-badge ccs-badge--{{statusTone}}">
+      <view class="ccs-badge__dot ccs-badge__dot--{{statusTone}}"></view>
+      <text class="ccs-badge__text">{{badge}}</text>
+    </view>
+    <image wx:elif="{{icon}}" class="ccs-head-icon" src="{{icon}}" mode="aspectFit" />
+    <text wx:if="{{meta}}" class="ccs-meta">{{meta}}</text>
+  </view>
+
+  <view class="ccs-head">
+    <image wx:if="{{icon && badge}}" class="ccs-title-icon" src="{{icon}}" mode="aspectFit" />
+    <view class="ccs-titles">
+      <text wx:if="{{title}}" class="ccs-title">{{title}}</text>
+      <text wx:if="{{subtitle}}" class="ccs-subtitle">{{subtitle}}</text>
+    </view>
+  </view>
+
+  <view wx:if="{{metrics.length > 0}}" class="ccs-metrics">
+    <view wx:for="{{metrics}}" wx:key="label" class="ccs-metric">
+      <text class="ccs-metric__label">{{item.label}}</text>
+      <view class="ccs-metric__val-row">
+        <text class="ccs-metric__val ccs-metric__val--{{item.tone || 'default'}}">{{item.value}}</text>
+        <text wx:if="{{item.unit}}" class="ccs-metric__unit">{{item.unit}}</text>
+      </view>
+    </view>
+  </view>
+
+  <slot></slot>
+
+  <view wx:if="{{emptyText}}" class="ccs-empty">
+    <text class="ccs-empty__text">{{emptyText}}</text>
+  </view>
+
+  <view wx:if="{{notes.length > 0}}" class="ccs-notes">
+    <text wx:for="{{notes}}" wx:key="*this" class="ccs-note">· {{item}}</text>
+  </view>
+
+  <view wx:if="{{buttonText || secondaryButtonText}}" class="ccs-actions {{stackedActions ? 'ccs-actions--stacked' : ''}}">
+    <view wx:if="{{buttonText}}" class="ccs-cta ccs-cta--primary" catchtap="onCtaTap">
+      <text class="ccs-cta__text">{{buttonText}}</text>
+      <image class="ccs-cta__arrow" src="/assets/icons/chevron_right_white.svg" mode="aspectFit" />
+    </view>
+    <view wx:if="{{secondaryButtonText}}" class="ccs-cta ccs-cta--ghost" catchtap="onSecondaryTap">
+      <text class="ccs-cta__text ccs-cta__text--ghost">{{secondaryButtonText}}</text>
+    </view>
+  </view>
+
+  <slot name="footer"></slot>
+</view>

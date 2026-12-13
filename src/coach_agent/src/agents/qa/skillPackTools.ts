@@ -1,4 +1,8 @@
-import type { SkillSnapshot } from "../../skills-runtime/trial.js";
+import type { SkillPackReader } from "../../skills-runtime/activePack.js";
+import { readSkillChain } from "../../skills-runtime/chain.js";
+import type { SkillSnapshot } from "../../skills-runtime/snapshot.js";
+
+export { usableSkillPack } from "../../skills-runtime/chain.js";
 
 export const SKILL_PACK_TOOL_SOURCES: Readonly<Record<string, readonly string[]>> = {
   get_activity_details: ["get_activity_details"],
@@ -26,11 +30,19 @@ export function bindableSkillPackTools(snapshot: SkillSnapshot): string[] {
   return Object.keys(SKILL_PACK_TOOL_SOURCES).filter((name) => SKILL_PACK_TOOL_SOURCES[name]?.every((source) => granted.has(source)));
 }
 
-export function usableSkillPack(snapshot: SkillSnapshot): boolean {
-  if (snapshot.version === undefined) return false;
-  if (snapshot.dependencies.some((dependency) => dependency.available && dependency.access !== "read")) return false;
-  const obtainable = new Set(bindableSkillPackTools(snapshot).flatMap((name) => [...(SKILL_PACK_TOOL_SOURCES[name] ?? [])]));
-  return snapshot.required_evidence.every((toolId) => obtainable.has(toolId));
+export function uncoveredToolPins(snapshot: SkillSnapshot): { tool_id: string; version: number }[] {
+  const covered = new Set(bindableSkillPackTools(snapshot).flatMap((name) => [...(SKILL_PACK_TOOL_SOURCES[name] ?? [])]));
+  return snapshot.dependencies
+    .filter((dependency) => dependency.available && dependency.access === "read" && !covered.has(dependency.tool_id))
+    .map((dependency) => ({ tool_id: dependency.tool_id, version: dependency.version }));
+}
+
+export async function readableSkillChain(reader: SkillPackReader, root: SkillSnapshot): Promise<SkillSnapshot[] | undefined> {
+  try {
+    return await readSkillChain(reader, root);
+  } catch {
+    return undefined;
+  }
 }
 
 export function evidenceLabel(toolIds: string[]): string {

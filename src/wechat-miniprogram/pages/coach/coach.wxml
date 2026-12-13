@@ -36,60 +36,33 @@
         wx:key="id"
         wx:if="{{!item.hidden}}"
         id="msg-{{item.id}}"
-        class="coach-msg {{item.role === 'user' ? 'coach-msg--user' : 'coach-msg--assistant'}} {{item.selected ? 'coach-msg--checked' : ''}} {{selectMode && !item.selectable ? 'coach-msg--disabled' : ''}}"
+        class="coach-msg {{item.role === 'user' ? 'coach-msg--user' : 'coach-msg--assistant'}} {{item.card || item.planJob ? 'coach-msg--card' : ''}} {{item.selected ? 'coach-msg--checked' : ''}} {{selectMode && !item.selectable ? 'coach-msg--disabled' : ''}}"
         data-id="{{item.id}}"
         bindlongpress="onMessageLongPress"
         bindtap="onMessageTap"
       >
-        <!-- 多选勾选框（仅选择模式可见；主题色实心填充，#623 定稿） -->
         <view class="coach-msg__check" aria-hidden="true">
           <view class="coach-msg__check-icon"></view>
         </view>
         <view class="coach-msg__main">
-          <!-- 一切卡片消息（coach-card 自带卡片样式）：去气泡外壳，卡片直接
-               落在消息流里避免卡中卡；inlineBody 产物的 markdown 摘要改为跟在
-               卡片下方裸渲染（10-23 用户反馈，全卡片统一） -->
           <view class="coach-msg__bubble {{item.card || item.planJob ? 'coach-msg__bubble--flat' : ''}} {{item.card.type === 'race-strategy-offer' ? 'coach-msg__bubble--strategy-offer' : ''}}">
             <text wx:if="{{item.role === 'user'}}" user-select="true">{{item.content}}</text>
-            <!-- 赛季计划 job 卡（#1024）：本地合成的进度/结果/失败卡，非 checkpoint 消息 -->
-            <plan-job-card
-              wx:elif="{{item.planJob}}"
-              id="plan-job-{{item.id}}"
-              job="{{item.planJob}}"
-              data-id="{{item.id}}"
-              bindretry="onPlanJobRetry"
-              bindview="onPlanJobView"
-              bindedit="onPlanJobEdit"
-              bindresume="onPlanJobResume"
-            />
-            <!-- 训练计划创建表单卡（#1024）：表单与 CTA 在组件内，提交经 bindsubmit -->
-            <block wx:elif="{{item.card && item.card.type === 'master-plan-form'}}">
-              <master-plan-form-card
-                id="plan-form-{{item.id}}"
-                data-id="{{item.id}}"
-                icon="{{item.card.icon}}"
-                title="{{item.card.title}}"
-                subtitle="{{item.card.subtitle}}"
-                badge="{{item.card.badge}}"
-                form="{{item.card.data}}"
-                bindsubmit="onPlanFormSubmit"
-              />
-            </block>
-            <!-- 结构化产物（done.card 经 utils/coachCards 翻译）：通知卡片替代 markdown 正文；
-                 inlineBody 产物（master-plan 摘要即卡片）卡片头部下方继续渲染 markdown 摘要 -->
-            <block wx:elif="{{item.card}}">
-              <coach-card
-                wx:if="{{item.card.type !== 'race-strategy-offer' || (index === messages.length - 1 && !sending && !selectMode)}}"
-                icon="{{item.card.icon}}"
-                title="{{item.card.title}}"
-                subtitle="{{item.card.subtitle}}"
-                badge="{{item.card.badge}}"
-                buttonText="{{item.card.buttonText}}"
-                secondaryButtonText="{{item.card.secondaryButtonText}}"
+            <block wx:elif="{{item.planJob || item.card}}">
+              <coach-artifact
+                wx:if="{{item.planJob || item.card.type !== 'race-strategy-offer' || (index === messages.length - 1 && !sending && !selectMode)}}"
+                id="artifact-{{item.id}}"
+                card="{{item.card || null}}"
+                planJob="{{item.planJob || null}}"
                 data-id="{{item.id}}"
                 bindopen="onCardOpen"
                 bindcta="onCardCta"
                 bindsecondary="onCardSecondary"
+                bindsubopen="onCardSubOpen"
+                bindformsubmit="onPlanFormSubmit"
+                bindjobretry="onPlanJobRetry"
+                bindjobview="onPlanJobView"
+                bindjobedit="onPlanJobEdit"
+                bindjobresume="onPlanJobResume"
               />
               <mp-html
                 wx:if="{{item.html}}"

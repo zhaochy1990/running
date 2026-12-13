@@ -1,0 +1,35 @@
+<view wx:if="{{spec}}" class="cch-wrap">
+  <view class="cch-head">
+    <view class="cch-title-row">
+      <text class="cch-title">{{spec.title}}</text>
+      <text wx:if="{{spec.unit}}" class="cch-unit">{{spec.unit}}</text>
+    </view>
+    <text wx:if="{{spec.subtitle}}" class="cch-sub">{{spec.subtitle}}</text>
+  </view>
+  <view wx:if="{{legend.length > 0}}" class="cch-legend">
+    <view wx:for="{{legend}}" wx:key="name" class="cch-legend__item">
+      <view class="cch-legend__swatch" style="background: {{item.color}};"></view>
+      <text class="cch-legend__label">{{item.name}}</text>
+    </view>
+  </view>
+
+  <view wx:if="{{fallback}}" class="cch-fallback">
+    <text class="cch-fallback__text">图表数据点不足，已保留上方指标与正文结论。</text>
+  </view>
+
+  <view wx:elif="{{kind === 'segments'}}" class="cch-seg-list">
+    <view wx:for="{{segmentRows}}" wx:key="label" class="cch-seg-row">
+      <text class="cch-seg-label">{{item.label}}</text>
+      <view class="cch-seg-track">
+        <view class="cch-seg-bar cch-seg-bar--{{item.kind}}" style="width: {{item.widthPct}}%;"></view>
+      </view>
+      <text class="cch-seg-val">{{item.valueText}}</text>
+    </view>
+  </view>
+
+  <view wx:elif="{{kind === 'series'}}" class="cch-stage">
+    <image wx:if="{{chartImage}}" class="cch-img" src="{{chartImage}}" mode="widthFix" />
+    <view wx:else class="cch-placeholder" style="height: {{heightPx}}px;"></view>
+    <canvas type="2d" id="chart-canvas" class="cch-offscreen-canvas" style="width: 320px; height: {{heightPx}}px;"></canvas>
+  </view>
+</view>

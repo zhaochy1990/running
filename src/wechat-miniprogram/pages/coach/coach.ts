@@ -391,6 +391,7 @@ interface CoachPageHandlers {
   onCardCta(e: WechatMiniprogram.TouchEvent): void;
   /** 卡片次级 CTA（custom-workout 推送到手表）。 */
   onCardSecondary(e: WechatMiniprogram.TouchEvent): void;
+  onCardSubOpen(e: WechatMiniprogram.CustomEvent<{ url?: string }>): void;
   onMenuTap(): void;
   onCloseDrawer(): void;
   onSearchTap(): void;
@@ -687,18 +688,18 @@ Page<CoachPageData, CoachPageHandlers>({
     strengthReviewReady: false,
     // mp-html 样式：容器兜底 + 结构化 tag 样式，与 declaration / roadmap-detail
     // 页同源（theme 常量插值，深色视觉零变化；勿随手改色）。
-    containerStyle: `color:${theme.textPrimary};font-size:13px;line-height:20px;`,
+    containerStyle: `color:${theme.textPrimary};font-size:13px;line-height:1.6;`,
     tagStyle: {
       p: `margin:0 0 10px;color:${theme.textPrimary};`,
       ul: `margin:0 0 10px;padding-left:20px;color:${theme.textPrimary};`,
       ol: `margin:0 0 10px;padding-left:20px;color:${theme.textPrimary};`,
       li: `margin:0 0 4px;color:${theme.textPrimary};`,
-      h1: `margin:10px 0 6px;color:${theme.textPrimary};`,
-      h2: `margin:10px 0 6px;color:${theme.textPrimary};`,
-      h3: `margin:10px 0 6px;color:${theme.textPrimary};`,
-      h4: `margin:10px 0 6px;color:${theme.textPrimary};font-weight:600;`,
-      h5: `margin:10px 0 6px;color:${theme.textPrimary};font-weight:600;`,
-      h6: `margin:10px 0 6px;color:${theme.textPrimary};font-weight:600;`,
+      h1: `margin:14px 0 8px;font-size:17px;line-height:1.4;font-weight:700;color:${theme.textMax};`,
+      h2: `margin:14px 0 6px;font-size:15px;line-height:1.45;font-weight:700;color:${theme.textMax};`,
+      h3: `margin:12px 0 6px;font-size:14px;line-height:1.45;font-weight:600;color:${theme.textPrimary};`,
+      h4: `margin:10px 0 4px;font-size:13px;line-height:1.5;font-weight:600;color:${theme.textPrimary};`,
+      h5: `margin:10px 0 4px;font-size:13px;line-height:1.5;font-weight:600;color:${theme.textPrimary};`,
+      h6: `margin:10px 0 4px;font-size:12px;line-height:1.5;font-weight:600;color:${theme.textSecondary};`,
       blockquote:
         `margin:0 0 10px;padding-left:10px;border-left:3px solid rgba(${theme.overlayRgb},0.18);color:${theme.textSecondary};`,
       // pre 底与 declaration / roadmap-detail 同令牌 bgSunken（浅色 pre 底，devops#819）。
@@ -1273,6 +1274,13 @@ Page<CoachPageData, CoachPageHandlers>({
     }
   },
 
+  onCardSubOpen(e: WechatMiniprogram.CustomEvent<{ url?: string }>) {
+    const url = e.detail?.url;
+    if (url) {
+      wx.navigateTo({ url });
+    }
+  },
+
   /** 保存自建课卡片：save_token 幂等 upsert，成功回写「已保存」角标并收掉主
    * CTA（推送按钮保留，保存后仍可推送）；失败不写终态可重试。返回 workout
    * 行（推送链复用同一入口，silent 不弹 toast 以免顶掉推送 loading）。 */
@@ -1646,7 +1654,7 @@ Page<CoachPageData, CoachPageHandlers>({
     const localBindings = localPlanFormIds;
     const failForm = (): void => {
       if (!coachPageActive || this.data.currentSessionId !== sessionId || typeof messageId !== 'number') return;
-      const component = this.selectComponent(`#plan-form-${messageId}`) as { submitFailed?: () => void } | null;
+      const component = this.selectComponent(`#artifact-${messageId}`) as { submitFailed?: () => void } | null;
       component?.submitFailed?.();
     };
     if (activeHistoryLoad?.sessionId === sessionId) {
@@ -2053,7 +2061,7 @@ Page<CoachPageData, CoachPageHandlers>({
       messages: existing ? messages.map((m) => m.id === existing.id ? opened : m) : [...messages, opened],
     }, () => {
       if (!coachPageActive || this.data.currentSessionId !== sessionId || reopenedForms.get(formMessage.id) !== record.jobId) return;
-      const component = this.selectComponent(`#plan-form-${formMessage.id}`) as { reopenForm?: (values?: MasterPlanFormValues) => void } | null;
+      const component = this.selectComponent(`#artifact-${formMessage.id}`) as { reopenForm?: (values?: MasterPlanFormValues) => void } | null;
       component?.reopenForm?.(restoreValues ? values : undefined);
       this.setData({ scrollIntoId: `msg-${formMessage.id}` });
       this.refreshAllSelected();

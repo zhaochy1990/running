@@ -85,6 +85,7 @@ function packSnapshot(): SkillSnapshot {
     dependencies: [
       { tool_id: "get_activity_details", version: 3, required: true, available: true, access: "read" },
       { tool_id: "get_activities_by_date_range", version: 1, required: false, available: true, access: "read" },
+      { tool_id: "get_daily_recovery", version: 1, required: false, available: true, access: "read" },
     ],
   };
 }
@@ -161,4 +162,52 @@ test("the skill reader fetches each published pack version once and drops failur
   failing = false;
   assert.equal((await reader.read("run-review", 5)).skill_id, "run-review");
   assert.equal(reads, 3);
+});
+
+test("the pack tool reader fetches each published contract once and raw pack tools run at the pinned version with the skill tag", async () => {
+  const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const gateway = new CoachToolGateway({ baseUrl: "http://stride-gateway:8080", token: "fixture", versions: {} }, async (url, init) => {
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    requests.push({ url: String(url), body });
+    if (String(url).endsWith("/internal/coach/tool-versions")) {
+      return Response.json([{ tool_id: "get_daily_recovery", version: 1, description: "恢复日序列", access: "read", input_schema: { type: "object", properties: { dateFrom: { type: "string" } } } }]);
+    }
+    return Response.json({ call_id: "raw-call", tool_id: "get_daily_recovery", tool_version: 1, outcome: "empty", output_validation: "valid", output: [] });
+  });
+  const packGateway = gateway.packGateway();
+  const pins = [{ tool_id: "get_daily_recovery", version: 1 }];
+  const [first, second] = await Promise.all([packGateway.contracts(pins), packGateway.contracts(pins)]);
+  assert.deepEqual(first, [
+    { tool_id: "get_daily_recovery", version: 1, description: "恢复日序列", access: "read", input_schema: { type: "object", properties: { dateFrom: { type: "string" } } } },
+  ]);
+  assert.deepEqual(second, first);
+  assert.equal(requests.filter((request) => request.url.endsWith("/internal/coach/tool-versions")).length, 1);
+
+  const pack = new ActiveSkillPack(packSnapshot(), "b".repeat(64));
+  await gateway.runForTurn(turn(athlete, "raw-turn"), () =>
+    runWithSkillPack(pack, async () => {
+      assert.deepEqual(await packGateway.call("get_daily_recovery", { dateFrom: "2026-11-29", dateTo: "2026-12-12" }), []);
+    }),
+  );
+  const call = requests.find((request) => request.url.endsWith("/internal/coach/tool-calls"));
+  assert.deepEqual(call?.body, {
+    tool_id: "get_daily_recovery",
+    tool_version: 1,
+    skill_id: "run-review",
+    skill_version: 2,
+    context_ref: { user_id: athlete },
+    turn_id: call?.body.turn_id,
+    input: { dateFrom: "2026-11-29", dateTo: "2026-12-12" },
+  });
+  assert.deepEqual(pack.calls, [{ tool_id: "get_daily_recovery", tool_version: 1, call_id: "raw-call", outcome: "empty" }]);
+});
+
+test("a contract response that does not match the requested pins is refused", async () => {
+  const gateway = new CoachToolGateway({ baseUrl: "http://stride-gateway:8080", token: "fixture", versions: {} }, async () =>
+    Response.json([{ tool_id: "get_daily_recovery", version: 2, description: "其他版本", access: "read", input_schema: { type: "object" } }]),
+  );
+  await assert.rejects(
+    gateway.packGateway().contracts([{ tool_id: "get_daily_recovery", version: 1 }]),
+    /Gateway returned different tool contracts/,
+  );
 });

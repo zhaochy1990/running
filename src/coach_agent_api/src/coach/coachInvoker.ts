@@ -1,4 +1,12 @@
-import { type ActivityFeelWriter, type CoachAgentConfig, createCoachAgent, type DataProvider, getAgentConfig, type SkillPackReader } from "@stride/coach-agent";
+import {
+  type ActivityFeelWriter,
+  type CoachAgentConfig,
+  createCoachAgent,
+  type DataProvider,
+  getAgentConfig,
+  type PackToolGateway,
+  type SkillPackReader,
+} from "@stride/coach-agent";
 import type { Persistence } from "../persistence/index.js";
 import { warnOnDegradedReply } from "../publicResponse.js";
 import type { CoachToolGateway } from "./toolGateway.js";
@@ -41,6 +49,7 @@ export class CoachInvokerImpl implements CoachInvoker {
     activityFeelWriter?: ActivityFeelWriter,
     private readonly gateway?: CoachToolGateway,
     private readonly skillPacks?: SkillPackReader,
+    private readonly packToolGateway?: PackToolGateway,
   ) {
     this.dataProvider = dataProvider;
     this.coachConfig = coachConfig;
@@ -112,6 +121,7 @@ export class CoachInvokerImpl implements CoachInvoker {
       raceTargetGateway: this.persistence.threadRaceTargets,
       ...(this.activityFeelWriter ? { activityFeelWriter: this.activityFeelWriter } : {}),
       ...(this.skillPacks ? { skillPacks: this.skillPacks } : {}),
+      ...(this.packToolGateway ? { packToolGateway: this.packToolGateway } : {}),
     });
     this.agent = coach as unknown as CoachGraph;
   }

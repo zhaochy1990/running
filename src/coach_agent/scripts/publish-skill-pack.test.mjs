@@ -42,6 +42,7 @@ test("the run review pack reuses analyze-activity and pins the accepted read too
   assert.deepEqual(pins(manifest, "required_tools"), ["get_activity_details@1"]);
   assert.deepEqual(pins(manifest, "optional_tools"), ["get_activities_by_date_range@1", "get_sync_coverage@1"]);
   assert.deepEqual(manifest.required_evidence, ["get_activity_details"]);
+  assert.equal(manifest.output_cards, undefined);
   for (const [tool, guidance] of [
     ["get_activity_details", "直接调用 `get_activity_details`"],
     ["get_activities_by_date_range", "`get_activities_by_date_range`"],
@@ -61,6 +62,7 @@ test("the training status pack reuses analyze-body-status, requires load every t
   assert.deepEqual(pins(manifest, "required_tools"), ["get_daily_training_load@1", "get_daily_recovery@1", "get_vendor_hrv_baseline@1"]);
   assert.deepEqual(pins(manifest, "optional_tools"), ["get_sync_coverage@1"]);
   assert.deepEqual(manifest.required_evidence, ["get_daily_training_load"]);
+  assert.deepEqual(manifest.output_cards, ["training-status"]);
   assert.ok(pack.files["SKILL.md"].includes("只问训练负荷时不查恢复"));
   for (const tool of [...pins(manifest, "required_tools"), ...pins(manifest, "optional_tools")]) {
     assert.ok(firstBatchTools.has(tool.split("@")[0]), `${tool} belongs to the first Gateway batch`);
@@ -68,6 +70,21 @@ test("the training status pack reuses analyze-body-status, requires load every t
   }
   assert.ok(pack.files["SKILL.md"].includes("`get_recovery_status`"));
   assert.ok(pack.files["SKILL.md"].includes("`get_daily_training_load` 是作答前必须取得的证据，每轮都要重新执行"));
+});
+
+test("the training recap pack pins the two first-batch packs and delegates instead of reading data", async () => {
+  const pack = await readSkillPack(join(packsRoot, "training-recap"));
+  const manifest = YAML.parse(pack.files["config.yaml"]);
+  assert.deepEqual(manifest.skill_dependencies, [
+    { id: "run-review", version: 1 },
+    { id: "training-status", version: 2 },
+  ]);
+  assert.deepEqual(manifest.output_cards, ["skill-pack-results"]);
+  assert.equal(manifest.required_tools, undefined);
+  assert.equal(manifest.required_evidence, undefined);
+  for (const sub of ["run-review", "training-status"]) {
+    assert.ok(pack.files["SKILL.md"].includes(`\`${sub}\``), `SKILL.md delegates to ${sub}`);
+  }
 });
 
 test("a new pack is saved from revision 0 and published with its digest and dependencies", async () => {

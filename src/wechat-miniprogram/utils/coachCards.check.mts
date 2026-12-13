@@ -149,8 +149,30 @@ const customWorkoutCard = {
   eq(view.buttonText, '保存到10月20日', 'custom-workout primary cta');
   eq(view.secondaryButtonText, '推送到手表', 'custom-workout secondary cta');
   eq(view.url, '', 'custom-workout action cta has no navigation');
-  eq(view.inlineBody, true, 'custom-workout inline body');
+  eq(view.inlineBody, false, 'custom-workout card replaces the duplicate body');
   eq(view.data, customWorkoutCard, 'custom-workout data');
+  eq(view.metrics, undefined, 'custom-workout card omits redundant metric tiles');
+  eq(
+    view.notes,
+    ['3组 × 4km @ 3\'50"–4\'00"/km（组休 3分钟）', '6组 × 400m @ 3\'25"–3\'35"/km（组休 1分30秒）'],
+    'multi-segment workout displays segment breakdown',
+  );
+  const steadyWorkout = {
+    ...customWorkoutCard,
+    name: '14km 有氧跑',
+    summary: '14 公里有氧跑',
+    spec: {
+      ...customWorkoutCard.spec,
+      blocks: [
+        {
+          repeat: 1,
+          steps: [{ step_kind: 'work', duration: { kind: 'distance_m', value: 14000 }, target: { kind: 'pace_s_km', low: 300, high: 310 }, note: null }],
+        },
+      ],
+    },
+  };
+  const steadyView = buildCoachCard({ $type: 'custom-workout', data: steadyWorkout }, undefined);
+  eq(steadyView?.notes, undefined, 'single-segment steady run omits segment notes');
   // 形状不对（缺 blocks / 坏日期 / 空 save_token）→ null 降级
   eq(buildCoachCard({ $type: 'custom-workout', data: { ...customWorkoutCard, spec: { ...customWorkoutCard.spec, blocks: [] } } }, undefined), null, 'custom-workout empty blocks rejected');
   eq(buildCoachCard({ $type: 'custom-workout', data: { ...customWorkoutCard, date: '10月20日' } }, undefined), null, 'custom-workout bad date rejected');
@@ -317,5 +339,103 @@ eq(looksLikeJsonText('Returning structured response: {"disposition":"return_dire
 eq(looksLikeJsonText('正'.repeat(130) + '"disposition"'), false, 'disposition beyond 120 chars not flagged');
 eq(looksLikeJsonText('## 杭州马拉松 · 比赛策略'), false, 'markdown not flagged');
 eq(looksLikeJsonText('  \n{"a": 1}'), true, 'leading whitespace json');
+
+{
+  const runReviewData = {
+    schema_version: 1,
+    activity: {
+      label_id: '481762315784454443',
+      name: '半马节奏测试',
+      date: '2026-11-15',
+      sport: '户外跑',
+      distance_km: 21.46,
+      duration_s: 6910,
+      avg_pace_s_km: 321,
+      avg_hr: 164,
+      max_hr: 171,
+      avg_cadence: 181,
+      ascent_m: 23,
+      stride_dose: 142,
+    },
+    segments: [
+      { index: 1, label: '第1公里', distance_m: 1000, duration_s: 320, pace_s_km: 320, avg_hr: 155, kind: 'split' },
+      { index: 2, label: '第2公里', distance_m: 1000, duration_s: 315, pace_s_km: 315, avg_hr: 162, kind: 'split' },
+    ],
+    segment_source: 'kilometer_splits',
+    data_as_of: '2026-12-12',
+    missing_notes: [],
+    evidence: [{ tool_id: 'get_activity_details', version: 1, status: 'satisfied', call_id: 'call-1' }],
+  };
+  const view = buildCoachCard({ $type: 'run-review', data: runReviewData }, undefined);
+  eq(view?.type, 'run-review', 'run-review type');
+  eq(view?.url, '/pages/activity-detail/activity-detail?labelId=481762315784454443', 'run-review detail url');
+  eq(view?.buttonText, '查看活动详情', 'run-review cta');
+  eq(view?.inlineBody, true, 'run-review keeps inline markdown');
+  eq(view?.charts?.length, 1, 'run-review includes segment chart');
+  eq(buildCoachCard({ $type: 'run-review', data: { ...runReviewData, schema_version: 2 } }, undefined), null, 'unknown schema_version degrades');
+  eq(buildCoachCard({ $type: 'run-review', data: { ...runReviewData, evidence: [] } }, undefined), null, 'empty evidence degrades');
+
+  const statusData = {
+    schema_version: 1,
+    as_of: '2026-12-12',
+    date_range: { from: '2026-11-04', to: '2026-11-17' },
+    load: {
+      available: true,
+      data_through: '2026-11-16',
+      unit: '分',
+      latest: { date: '2026-11-16', acute_load: 68, chronic_load: 59, form: -9, load_ratio: 1.15, training_dose: 95 },
+      series: [
+        { date: '2026-11-15', training_dose: 142, acute_load: 72, chronic_load: 60, form: -12 },
+        { date: '2026-11-16', training_dose: 0, acute_load: null, chronic_load: null, form: null },
+        { date: '2026-11-17', training_dose: 45, acute_load: 68, chronic_load: 59, form: -9 },
+      ],
+    },
+    recovery: {
+      available: true,
+      data_through: '2026-11-17',
+      hrv_unit: 'ms',
+      rhr_unit: 'bpm',
+      hrv_baseline: { low: 45, high: 65, provider: 'coros', date: '2026-11-17' },
+      latest: { date: '2026-11-17', hrv: 54, rhr: 48 },
+      series: [
+        { date: '2026-11-15', hrv: 52, rhr: 49 },
+        { date: '2026-11-16', hrv: null, rhr: 49 },
+        { date: '2026-11-17', hrv: 54, rhr: 48 },
+      ],
+    },
+    coverage_note: '同步分析截止 2026-11-16',
+    missing_notes: ['训练负荷序列中有 1 天缺测'],
+    evidence: [{ tool_id: 'get_daily_training_load', version: 1, status: 'satisfied', call_id: 'call-load' }],
+  };
+  const statusView = buildCoachCard({ $type: 'training-status', data: statusData }, undefined);
+  eq(statusView?.type, 'training-status', 'training-status type');
+  eq(statusView?.url, '/pages/training-status/training-status', 'training-status url');
+  eq(statusView?.charts?.length, 3, 'load + hrv + rhr charts');
+  eq(statusView?.notes?.length, 2, 'coverage + missing notes');
+
+  const composed = buildCoachCard(
+    {
+      $type: 'skill-pack-results',
+      data: {
+        packs: [
+          { skill_id: 'training-recap', name: '训练小结', version: 2, digest: 'a'.repeat(64), path: ['training-recap'], outcome: 'ok', evidence: [] },
+          {
+            skill_id: 'run-review',
+            name: '跑步复盘',
+            version: 1,
+            digest: 'b'.repeat(64),
+            path: ['training-recap', 'run-review'],
+            outcome: 'ok',
+            card: { $type: 'run-review', data: runReviewData },
+            evidence: [{ tool_id: 'get_activity_details', version: 1, status: 'satisfied', call_id: 'call-1' }],
+          },
+        ],
+      },
+    },
+    undefined,
+  );
+  eq(composed?.type, 'skill-pack-results', 'composed card type');
+  eq(composed?.subCards?.length, 1, 'composed card exposes verified child card');
+}
 
 console.log('coachCards.check passed');

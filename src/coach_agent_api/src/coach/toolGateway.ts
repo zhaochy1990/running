@@ -8,9 +8,11 @@ import {
   currentSkillPack,
   type DataProvider,
   deriveSyncCoverage,
+  type PackToolGateway,
   type SkillPackCall,
   type SkillPackReader,
   type SkillSnapshot,
+  type SkillTrialTool,
   skillSnapshotSchema,
 } from "@stride/coach-agent";
 import { getLogger } from "@stride/common";
@@ -94,6 +96,21 @@ const envelope = z.object({
 
 const failureEnvelope = z.object({ error: z.string().optional(), call_id: z.string().optional() });
 
+const toolContract = z.object({
+  tool_id: z.string(),
+  version: z.number().int(),
+  description: z.string(),
+  access: z.string(),
+  input_schema: z.looseObject({ type: z.literal("object") }),
+});
+
+interface ToolPin {
+  tool_id: string;
+  version: number;
+}
+
+const pinKey = (pin: ToolPin) => `${pin.tool_id}@${pin.version}`;
+
 interface ToolTurn {
   userId: string;
   id: string;
@@ -103,6 +120,7 @@ interface ToolTurn {
 export class CoachToolGateway implements ActivityFeelWriter {
   private readonly turns = new AsyncLocalStorage<ToolTurn>();
   private readonly skillSnapshots = new Map<string, Promise<SkillSnapshot>>();
+  private readonly toolContracts = new Map<string, Promise<SkillTrialTool>>();
 
   constructor(
     private readonly config: GatewayConfig,
@@ -300,6 +318,47 @@ export class CoachToolGateway implements ActivityFeelWriter {
         return pending;
       },
     };
+  }
+
+  packGateway(): PackToolGateway {
+    return { contracts: (pins) => this.packContracts(pins), call: (tool, input) => this.execute(tool, input) };
+  }
+
+  private async packContracts(pins: ToolPin[]): Promise<SkillTrialTool[]> {
+    const unique = new Map(pins.map((pin) => [pinKey(pin), pin]));
+    const missing = [...unique.values()].filter((pin) => !this.toolContracts.has(pinKey(pin)));
+    if (missing.length) {
+      const pending = this.fetchContracts(missing);
+      for (const pin of missing) {
+        const contract = pending
+          .then((contracts) => contracts.find((entry) => entry.tool_id === pin.tool_id && entry.version === pin.version))
+          .then((entry) => {
+            if (!entry) throw new Error("Gateway returned different tool contracts");
+            return entry;
+          });
+        this.toolContracts.set(pinKey(pin), contract);
+        contract.catch(() => this.toolContracts.delete(pinKey(pin)));
+      }
+    }
+    const contracts: SkillTrialTool[] = [];
+    for (const pin of pins) {
+      const contract = this.toolContracts.get(pinKey(pin));
+      if (!contract) throw new Error("Gateway tool contract is unavailable");
+      contracts.push(await contract);
+    }
+    return contracts;
+  }
+
+  private async fetchContracts(pins: ToolPin[]): Promise<SkillTrialTool[]> {
+    const response = await this.fetchImpl(`${this.config.baseUrl.replace(/\/$/, "")}/internal/coach/tool-versions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-gateway-token": this.config.token },
+      body: JSON.stringify(pins),
+      redirect: "error",
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!response.ok) throw new Error(`Gateway could not read tool contracts (${response.status})`);
+    return z.array(toolContract).parse(await response.json()) as SkillTrialTool[];
   }
 
   bindDataProvider(provider: DataProvider): DataProvider {
@@ -569,11 +628,13 @@ export class CoachToolGateway implements ActivityFeelWriter {
       throw new Error(`Gateway call lacks a grant or trusted turn for ${tool}`);
     }
     const attempt: SkillPackCall = { tool_id: tool, tool_version: version, outcome: "failed" };
+    let verifiedOutput: unknown;
     try {
       const output = await this.call(tool, version, throughPack ? pack : undefined, input, turn, attempt);
+      verifiedOutput = output;
       return output;
     } finally {
-      if (throughPack) pack?.record(attempt);
+      if (throughPack) pack?.record(attempt, verifiedOutput);
     }
   }
 

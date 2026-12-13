@@ -26,6 +26,7 @@ export type {
 } from "./agents/coachAgent.js";
 export { CoachContext, createCoachAgent } from "./agents/coachAgent.js";
 export { flushLangfuse, isLangfuseEnabled } from "./agents/langfuse.js";
+export type { PackToolGateway } from "./agents/qa/skillPackAgent.js";
 export type { SkillCatalogEntry, SkillSelectionInput } from "./agents/qa/skillSelector.js";
 export { assertWeeksLinkedToPhases, masterPlanToContent } from "./agents/training/content.js";
 export type { CoachTurnScopeValue } from "./agents/turnScope.js";

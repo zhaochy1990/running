@@ -1,6 +1,7 @@
 {
   "navigationStyle": "custom",
   "usingComponents": {
-    "mp-html": "/components/mp-html/index"
+    "mp-html": "/components/mp-html/index",
+    "coach-artifact": "/components/coach-artifact/index"
   }
 }

@@ -13,6 +13,7 @@ import { normalizeMessageContent } from "./messages.js";
 import { getOrchestratorNode } from "./orchestrator.js";
 import { getOtherAgent } from "./other/agent.js";
 import { getQaAgent } from "./qa/agent.js";
+import type { PackToolGateway } from "./qa/skillPackAgent.js";
 import { getSkillPackAgent, makeSkillPackQaNode } from "./qa/skillPackAgent.js";
 import { getRaceStrategyAgent } from "./race_strategy/agent.js";
 import { raceStrategyViewReply, readRaceStrategyHandoff } from "./race_strategy/handoff.js";
@@ -61,6 +62,7 @@ export function getAgentNode(
   feelWriter?: ActivityFeelWriter,
   raceTargetGateway?: RaceTargetBindingGateway,
   skillPacks?: SkillPackReader,
+  packToolGateway?: PackToolGateway,
 ): GraphNode<typeof AgentsState> {
   if (agentName === "orchestrator") {
     const agentConfig = getAgentConfig(config, "orchestrator");
@@ -84,7 +86,15 @@ export function getAgentNode(
     const qaAgent = getQaAgent(dataProvider, agentConfig, feelWriter) as unknown as InnerAgent;
     const plainQa = makeAgentNode(qaAgent, projectQaReply);
     if (!skillPacks) return plainQa;
-    return makeSkillPackQaNode({ packAgent: getSkillPackAgent(dataProvider, agentConfig, feelWriter), plainQa, project: projectQaReply, reader: skillPacks });
+    return makeSkillPackQaNode({
+      runtime: getSkillPackAgent(dataProvider, agentConfig, {
+        ...(feelWriter ? { feelWriter } : {}),
+        ...(packToolGateway ? { packGateway: packToolGateway } : {}),
+      }),
+      plainQa,
+      project: projectQaReply,
+      reader: skillPacks,
+    });
   }
 
   if (agentName === "race_strategy") {

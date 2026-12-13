@@ -14,6 +14,126 @@ import type { CoachHistoryMessage, CoachSessionTarget } from '../services/coach'
 import type { MasterPlanCard, MasterPlanFormCard } from '../services/master-plan';
 import type { RaceStrategy } from '../services/race-strategy';
 import type { CustomWorkoutCard, WorkoutOpCard } from '../types/plan';
+import type { CoachChartSpec, SegmentChartItem } from './coachChartLayout';
+import { theme } from './theme';
+
+export interface CoachCardMetric {
+  label: string;
+  value: string;
+  unit?: string;
+  tone?: 'default' | 'accent' | 'positive' | 'warning';
+}
+
+export interface RunReviewSegmentWire {
+  index: number;
+  label: string;
+  distance_m: number | null;
+  duration_s: number | null;
+  pace_s_km: number | null;
+  avg_hr: number | null;
+  kind: 'work' | 'recovery' | 'split';
+}
+
+export interface SkillPackEvidenceWire {
+  tool_id: string;
+  version: number;
+  status: 'satisfied' | 'failed' | 'missing';
+  call_id?: string;
+}
+
+export interface RunReviewCardData {
+  schema_version: 1;
+  activity: {
+    label_id: string;
+    name: string;
+    date: string;
+    sport: string;
+    distance_km: number | null;
+    duration_s: number | null;
+    avg_pace_s_km: number | null;
+    avg_hr: number | null;
+    max_hr: number | null;
+    avg_cadence: number | null;
+    ascent_m: number | null;
+    stride_dose: number | null;
+  };
+  segments: RunReviewSegmentWire[];
+  segment_source: 'laps' | 'kilometer_splits' | 'none';
+  data_as_of: string;
+  missing_notes: string[];
+  evidence: SkillPackEvidenceWire[];
+}
+
+export interface TrainingStatusLoadPointWire {
+  date: string;
+  training_dose: number | null;
+  acute_load: number | null;
+  chronic_load: number | null;
+  form: number | null;
+}
+
+export interface TrainingStatusRecoveryPointWire {
+  date: string;
+  hrv: number | null;
+  rhr: number | null;
+}
+
+export interface TrainingStatusCardData {
+  schema_version: 1;
+  as_of: string;
+  date_range: { from: string; to: string };
+  load?: {
+    available: boolean;
+    data_through: string | null;
+    unit: string;
+    latest: {
+      date: string;
+      acute_load: number | null;
+      chronic_load: number | null;
+      form: number | null;
+      load_ratio: number | null;
+      training_dose: number | null;
+    } | null;
+    series: TrainingStatusLoadPointWire[];
+  };
+  recovery?: {
+    available: boolean;
+    data_through: string | null;
+    hrv_unit: string;
+    rhr_unit: string;
+    hrv_baseline: { low: number; high: number; provider: string; date: string } | null;
+    latest: { date: string; hrv: number | null; rhr: number | null } | null;
+    series: TrainingStatusRecoveryPointWire[];
+  };
+  coverage_note: string | null;
+  missing_notes: string[];
+  evidence: SkillPackEvidenceWire[];
+}
+
+export interface SkillPackResultItemWire {
+  skill_id: string;
+  name: string;
+  version: number | null;
+  digest: string;
+  path: string[];
+  outcome: 'ok' | 'evidence_incomplete';
+  summary?: string;
+  card?: CoachCardWire;
+  evidence: SkillPackEvidenceWire[];
+}
+
+export interface SkillPackResultsCardData {
+  packs: SkillPackResultItemWire[];
+}
+
+export interface CoachCardPackSummary {
+  skill_id: string;
+  name: string;
+  versionLabel: string;
+  pathLabel: string;
+  outcome: 'ok' | 'evidence_incomplete';
+  evidenceCount: number;
+}
 
 /** done.card 的 wire 形态镜像（$type = 双端约定的渲染器 key）。 */
 export interface CoachCardWire {
@@ -47,6 +167,15 @@ export interface CoachCardView {
    * 摘要留在会话里。
    */
   inlineBody: boolean;
+  meta?: string;
+  statusTone?: 'accent' | 'success' | 'warning' | 'neutral';
+  metrics?: CoachCardMetric[];
+  charts?: CoachChartSpec[];
+  notes?: string[];
+  emptyText?: string;
+  packs?: CoachCardPackSummary[];
+  subCards?: CoachCardView[];
+  stackedActions?: boolean;
 }
 
 /** 策略内容的形状校验（RaceStrategySchema 的鸭子类型版；数值口径由后端 zod 把关）。
@@ -225,14 +354,7 @@ export function buildCoachCard(card: unknown, target: CoachSessionTarget | undef
     if (!isCustomWorkoutCardLike(wire.data)) return null;
     const card = wire.data;
     const dayLabel = shanghaiMonthDayLabel(card.date);
-    // 双 CTA（devops#587）：主「保存到X月X日」（save_token 幂等 upsert）、次
-    // 「推送到手表」（未保存先保存再推，聊天页直调端点后回写角标）。
-    //
-    // 改内容重发卡（devops#698 reissue）：复用原 save_token，保存即原地更新
-    // 同一行。副标题明示覆盖对象（prompt 硬约束「调整课默认沿用原课名」，此处
-    // 的 date/name 即原课的日期与课名）——防 agent 选错源课的误覆盖，用户点
-    // 保存前看得见要覆盖的是哪节课；混合改期请求 date 为新日期，保存时日期
-    // 一并更新（upsert 冲突列含 date），CTA 显示的就是落库日期。
+    const notes = customWorkoutSegmentNotes(card);
     if (card.reissue === true) {
       return {
         type: wire.$type,
@@ -240,11 +362,12 @@ export function buildCoachCard(card: unknown, target: CoachSessionTarget | undef
         title: '训练课已调整',
         subtitle: `将更新 ${dayLabel} · ${card.name}`,
         badge: '待保存',
+        ...(notes ? { notes } : {}),
         buttonText: `保存到${dayLabel}`,
         secondaryButtonText: '推送到手表',
         url: '',
         data: card,
-        inlineBody: true,
+        inlineBody: false,
       };
     }
     return {
@@ -253,11 +376,12 @@ export function buildCoachCard(card: unknown, target: CoachSessionTarget | undef
       title: '训练课已创建',
       subtitle: `${dayLabel} · ${card.summary}`,
       badge: '待保存',
+      ...(notes ? { notes } : {}),
       buttonText: `保存到${dayLabel}`,
       secondaryButtonText: '推送到手表',
       url: '',
       data: card,
-      inlineBody: true,
+      inlineBody: false,
     };
   }
   if (wire.$type === 'workout-op') {
@@ -298,7 +422,421 @@ export function buildCoachCard(card: unknown, target: CoachSessionTarget | undef
       inlineBody: false,
     };
   }
+  if (wire.$type === 'run-review') {
+    if (!isRunReviewCardLike(wire.data)) return null;
+    return buildRunReviewCardView(wire.data);
+  }
+  if (wire.$type === 'training-status') {
+    if (!isTrainingStatusCardLike(wire.data)) return null;
+    return buildTrainingStatusCardView(wire.data);
+  }
+  if (wire.$type === 'skill-pack-results') {
+    if (!isSkillPackResultsCardLike(wire.data)) return null;
+    return buildSkillPackResultsCardView(wire.data, target);
+  }
   return null;
+}
+
+function isYmdString(value: unknown): value is string {
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
+}
+
+function isEvidenceListLike(value: unknown): value is SkillPackEvidenceWire[] {
+  if (!Array.isArray(value)) return false;
+  return value.every((entry) => {
+    if (entry == null || typeof entry !== 'object') return false;
+    const row = entry as Record<string, unknown>;
+    return (
+      typeof row.tool_id === 'string' &&
+      row.tool_id.length > 0 &&
+      typeof row.version === 'number' &&
+      Number.isInteger(row.version) &&
+      row.version > 0 &&
+      (row.status === 'satisfied' || row.status === 'failed' || row.status === 'missing') &&
+      (row.status !== 'satisfied' || (typeof row.call_id === 'string' && row.call_id.length > 0))
+    );
+  });
+}
+
+function isRunReviewCardLike(value: unknown): value is RunReviewCardData {
+  if (value == null || typeof value !== 'object') return false;
+  const v = value as Record<string, unknown>;
+  const act = v.activity as Record<string, unknown> | undefined;
+  return (
+    v.schema_version === 1 &&
+    act != null &&
+    typeof act === 'object' &&
+    typeof act.label_id === 'string' &&
+    act.label_id.length > 0 &&
+    typeof act.name === 'string' &&
+    act.name.length > 0 &&
+    isYmdString(act.date) &&
+    Array.isArray(v.segments) &&
+    isYmdString(v.data_as_of) &&
+    Array.isArray(v.missing_notes) &&
+    isEvidenceListLike(v.evidence) &&
+    v.evidence.length > 0
+  );
+}
+
+function isTrainingStatusCardLike(value: unknown): value is TrainingStatusCardData {
+  if (value == null || typeof value !== 'object') return false;
+  const v = value as Record<string, unknown>;
+  const range = v.date_range as Record<string, unknown> | undefined;
+  const load = v.load as Record<string, unknown> | undefined;
+  const recovery = v.recovery as Record<string, unknown> | undefined;
+  const hasLoad = load != null && typeof load === 'object' && typeof load.available === 'boolean' && Array.isArray(load.series);
+  const hasRecovery = recovery != null && typeof recovery === 'object' && typeof recovery.available === 'boolean' && Array.isArray(recovery.series);
+  return (
+    v.schema_version === 1 &&
+    isYmdString(v.as_of) &&
+    range != null &&
+    typeof range === 'object' &&
+    isYmdString(range.from) &&
+    isYmdString(range.to) &&
+    range.from <= range.to &&
+    (hasLoad || hasRecovery) &&
+    Array.isArray(v.missing_notes) &&
+    isEvidenceListLike(v.evidence) &&
+    v.evidence.length > 0
+  );
+}
+
+function isSkillPackResultsCardLike(value: unknown): value is SkillPackResultsCardData {
+  if (value == null || typeof value !== 'object') return false;
+  const v = value as Record<string, unknown>;
+  if (!Array.isArray(v.packs) || v.packs.length === 0) return false;
+  return v.packs.every((entry) => {
+    if (entry == null || typeof entry !== 'object') return false;
+    const row = entry as Record<string, unknown>;
+    return (
+      typeof row.skill_id === 'string' &&
+      row.skill_id.length > 0 &&
+      typeof row.name === 'string' &&
+      row.name.length > 0 &&
+      Array.isArray(row.path) &&
+      row.path.length > 0 &&
+      (row.outcome === 'ok' || row.outcome === 'evidence_incomplete') &&
+      isEvidenceListLike(row.evidence)
+    );
+  });
+}
+
+function formatPaceSeconds(seconds: number | null): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds <= 0) return '—';
+  const rounded = Math.round(seconds);
+  const mins = Math.floor(rounded / 60);
+  const secs = rounded % 60;
+  return `${mins}'${String(secs).padStart(2, '0')}"`;
+}
+
+function formatDurationCompact(seconds: number | null): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds <= 0) return '—';
+  const total = Math.round(seconds);
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hours > 0) return `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+const SPORT_LABELS: Readonly<Record<string, string>> = {
+  running: '跑步',
+  run: '跑步',
+  run_outdoor: '户外跑',
+  outdoor_running: '户外跑',
+  run_indoor: '室内跑',
+  indoor_running: '室内跑',
+  run_treadmill: '跑步机',
+  treadmill: '室内跑',
+  run_track: '场地跑',
+  track_running: '场地跑',
+  track: '场地跑',
+  run_trail: '越野跑',
+  trail_running: '越野跑',
+  trail: '越野跑',
+};
+
+function sportDisplayName(sport: string): string {
+  const key = sport.trim().toLowerCase();
+  return SPORT_LABELS[key] ?? sport;
+}
+
+function sampleSegmentItems(items: SegmentChartItem[], limit: number): SegmentChartItem[] {
+  if (items.length <= limit) return items;
+  const picked: SegmentChartItem[] = [];
+  for (let i = 0; i < limit; i += 1) {
+    const idx = Math.round((i * (items.length - 1)) / (limit - 1));
+    picked.push(items[idx]);
+  }
+  return picked;
+}
+
+function buildRunReviewCardView(data: RunReviewCardData): CoachCardView {
+  const act = data.activity;
+  const metrics: CoachCardMetric[] = [
+    { label: '距离', value: act.distance_km != null ? act.distance_km.toFixed(2) : '—', unit: act.distance_km != null ? 'km' : undefined },
+    { label: '用时', value: formatDurationCompact(act.duration_s) },
+    { label: '均配速', value: formatPaceSeconds(act.avg_pace_s_km), unit: act.avg_pace_s_km != null ? '/km' : undefined, tone: 'accent' },
+    { label: '均心率', value: act.avg_hr != null ? String(Math.round(act.avg_hr)) : '—', unit: act.avg_hr != null ? 'bpm' : undefined },
+  ];
+  if (act.stride_dose != null && act.avg_cadence != null) {
+    metrics.push(
+      { label: '训练负荷', value: String(Math.round(act.stride_dose)), unit: '分' },
+      { label: '均步频', value: String(Math.round(act.avg_cadence)), unit: 'spm' },
+    );
+  } else if (act.stride_dose != null && act.ascent_m != null) {
+    metrics.push(
+      { label: '训练负荷', value: String(Math.round(act.stride_dose)), unit: '分' },
+      { label: '累计爬升', value: String(Math.round(act.ascent_m)), unit: 'm' },
+    );
+  }
+  const allSegmentItems: SegmentChartItem[] = data.segments
+    .filter((segment) => segment.pace_s_km != null && segment.pace_s_km > 0)
+    .map((segment) => ({
+      label: segment.label,
+      paceSeconds: segment.pace_s_km,
+      paceText: formatPaceSeconds(segment.pace_s_km),
+      avgHr: segment.avg_hr,
+      kind: segment.kind,
+    }));
+  const displayItems = sampleSegmentItems(allSegmentItems, 8);
+  const charts: CoachChartSpec[] =
+    displayItems.length >= 2
+      ? [
+          {
+            kind: 'segments',
+            title: data.segment_source === 'laps' ? '工作段对比' : '逐公里配速对比',
+            unit: 'min/km',
+            subtitle: allSegmentItems.length > displayItems.length ? `抽样 ${displayItems.length} / 共 ${data.segments.length} 段` : `共 ${data.segments.length} 段`,
+            items: displayItems,
+          },
+        ]
+      : [];
+  const labelId = encodeURIComponent(act.label_id);
+  return {
+    type: 'run-review',
+    icon: '/assets/icons/directions_run.svg',
+    title: act.name,
+    subtitle: `${act.date} · ${sportDisplayName(act.sport)}`,
+    badge: '跑步复盘',
+    meta: `数据截止 ${data.data_as_of}`,
+    statusTone: 'accent',
+    metrics,
+    charts,
+    notes: data.missing_notes,
+    buttonText: '查看活动详情',
+    secondaryButtonText: '',
+    url: `/pages/activity-detail/activity-detail?labelId=${labelId}`,
+    data,
+    inlineBody: true,
+    stackedActions: true,
+  };
+}
+
+function buildTrainingStatusCardView(data: TrainingStatusCardData): CoachCardView {
+  const hasLoad = data.load != null;
+  const hasRecovery = data.recovery != null;
+  const title = hasLoad && hasRecovery ? '训练状态与恢复' : hasRecovery ? '恢复趋势分析' : '训练负荷趋势';
+  const metrics: CoachCardMetric[] = [];
+  const charts: CoachChartSpec[] = [];
+
+  if (data.load && data.load.available) {
+    const latest = data.load.latest;
+    metrics.push(
+      { label: '急性负荷', value: latest?.acute_load != null ? String(Math.round(latest.acute_load)) : '—', unit: latest?.acute_load != null ? data.load.unit : undefined },
+      { label: '慢性负荷', value: latest?.chronic_load != null ? String(Math.round(latest.chronic_load)) : '—', unit: latest?.chronic_load != null ? data.load.unit : undefined },
+      {
+        label: '状态 Form',
+        value: latest?.form != null ? (latest.form > 0 ? `+${Math.round(latest.form)}` : String(Math.round(latest.form))) : '—',
+        unit: latest?.form != null ? data.load.unit : undefined,
+        tone: latest?.form != null ? (latest.form >= 0 ? 'positive' : latest.form < -20 ? 'warning' : 'default') : 'default',
+      },
+    );
+    if (data.load.series.length >= 2) {
+      charts.push({
+        kind: 'series',
+        title: '训练负荷趋势（急性 / 慢性）',
+        unit: data.load.unit,
+        subtitle: data.load.data_through ? `截止 ${data.load.data_through}` : undefined,
+        dates: data.load.series.map((p) => p.date),
+        lines: [
+          { name: '急性', color: theme.accent, values: data.load.series.map((p) => p.acute_load) },
+          { name: '慢性', color: theme.info, values: data.load.series.map((p) => p.chronic_load) },
+        ],
+      });
+    }
+  }
+
+  if (data.recovery && data.recovery.available) {
+    const latest = data.recovery.latest;
+    const base = data.recovery.hrv_baseline;
+    metrics.push(
+      { label: '最新 HRV', value: latest?.hrv != null ? String(Math.round(latest.hrv)) : '—', unit: latest?.hrv != null ? data.recovery.hrv_unit : undefined, tone: 'accent' },
+      { label: '静息心率', value: latest?.rhr != null ? String(Math.round(latest.rhr)) : '—', unit: latest?.rhr != null ? data.recovery.rhr_unit : undefined },
+    );
+    if (base) {
+      metrics.push({ label: 'HRV 基线', value: `${Math.round(base.low)}–${Math.round(base.high)}`, unit: data.recovery.hrv_unit });
+    }
+    if (data.recovery.series.length >= 2) {
+      const hrvCount = data.recovery.series.filter((p) => p.hrv != null).length;
+      if (hrvCount >= 2) {
+        charts.push({
+          kind: 'series',
+          title: 'HRV 夜间趋势',
+          unit: data.recovery.hrv_unit,
+          subtitle: base ? `基线 ${Math.round(base.low)}–${Math.round(base.high)} ${data.recovery.hrv_unit}` : undefined,
+          dates: data.recovery.series.map((p) => p.date),
+          lines: [{ name: 'HRV', color: theme.success, values: data.recovery.series.map((p) => p.hrv) }],
+          band: base ? { low: base.low, high: base.high, label: `正常区间 ${Math.round(base.low)}–${Math.round(base.high)} ${data.recovery.hrv_unit}` } : null,
+        });
+      }
+      const rhrCount = data.recovery.series.filter((p) => p.rhr != null).length;
+      if (rhrCount >= 2) {
+        charts.push({
+          kind: 'series',
+          title: '静息心率趋势',
+          unit: data.recovery.rhr_unit,
+          subtitle: data.recovery.data_through ? `截止 ${data.recovery.data_through}` : undefined,
+          dates: data.recovery.series.map((p) => p.date),
+          lines: [{ name: '静息心率', color: theme.warning, values: data.recovery.series.map((p) => p.rhr) }],
+        });
+      }
+    }
+  }
+
+  const throughDates = [data.load?.data_through, data.recovery?.data_through].filter((d): d is string => Boolean(d)).sort();
+  const dataThrough = throughDates.length > 0 ? throughDates[throughDates.length - 1] : null;
+  const anyAvailable = Boolean(data.load?.available || data.recovery?.available);
+  const notes = [...(data.coverage_note ? [data.coverage_note] : []), ...data.missing_notes];
+
+  return {
+    type: 'training-status',
+    icon: '/assets/icons/calendar_month.svg',
+    title,
+    subtitle: `${data.date_range.from} 至 ${data.date_range.to}`,
+    badge: '训练状态',
+    meta: dataThrough ? `数据截止 ${dataThrough}` : `查询基准 ${data.as_of}`,
+    statusTone: anyAvailable ? 'success' : 'warning',
+    metrics,
+    charts,
+    emptyText: anyAvailable ? undefined : '所查窗口内暂无可用的负荷或恢复数据',
+    notes,
+    buttonText: '查看训练状态',
+    secondaryButtonText: '',
+    url: '/pages/training-status/training-status',
+    data,
+    inlineBody: true,
+    stackedActions: true,
+  };
+}
+
+function buildSkillPackResultsCardView(data: SkillPackResultsCardData, target: CoachSessionTarget | undefined): CoachCardView {
+  const root = data.packs[0];
+  const subPacks = data.packs.slice(1);
+  const subCards: CoachCardView[] = [];
+  for (const pack of subPacks) {
+    if (pack.card) {
+      const built = buildCoachCard(pack.card, target);
+      if (built) subCards.push(built);
+    }
+  }
+  const packs: CoachCardPackSummary[] = data.packs.map((pack) => ({
+    skill_id: pack.skill_id,
+    name: pack.name,
+    versionLabel: pack.version != null ? `v${pack.version}` : '草稿',
+    pathLabel: pack.path.join(' › '),
+    outcome: pack.outcome,
+    evidenceCount: pack.evidence.filter((e) => e.status === 'satisfied').length,
+  }));
+  return {
+    type: 'skill-pack-results',
+    icon: '/assets/icons/calendar_month.svg',
+    title: root.name,
+    subtitle: subPacks.length > 0 ? `已综合 ${subPacks.map((p) => p.name).join('、')}` : root.skill_id,
+    badge: '组合分析',
+    statusTone: 'accent',
+    packs,
+    subCards,
+    buttonText: '',
+    secondaryButtonText: '',
+    url: '',
+    data,
+    inlineBody: true,
+  };
+}
+
+const STEP_KIND_LABELS: Readonly<Record<string, string>> = {
+  warmup: '热身',
+  work: '主课',
+  recovery: '恢复',
+  cooldown: '放松',
+  rest: '休息',
+};
+
+function formatWorkoutDuration(duration: { kind?: string; value?: number | null } | null | undefined): string {
+  if (!duration || typeof duration.value !== 'number' || !Number.isFinite(duration.value) || duration.value <= 0) return '';
+  if (duration.kind === 'distance_m') {
+    return duration.value >= 1000 ? `${Math.round((duration.value / 1000) * 100) / 100}km` : `${Math.round(duration.value)}m`;
+  }
+  if (duration.kind === 'time_s') {
+    const mins = Math.floor(duration.value / 60);
+    const secs = Math.round(duration.value % 60);
+    if (mins > 0 && secs > 0) return `${mins}分${secs}秒`;
+    if (mins > 0) return `${mins}分钟`;
+    return `${secs}秒`;
+  }
+  return '';
+}
+
+function formatWorkoutTarget(target: { kind?: string; low?: number | null; high?: number | null } | null | undefined): string {
+  if (!target || typeof target.low !== 'number' || typeof target.high !== 'number') return '';
+  if (target.kind === 'pace_s_km') {
+    const low = formatPaceSeconds(target.low);
+    const high = formatPaceSeconds(target.high);
+    return low === high ? `${low}/km` : `${low}–${high}/km`;
+  }
+  if (target.kind === 'hr_bpm') {
+    return `${Math.round(target.low)}–${Math.round(target.high)} bpm`;
+  }
+  if (target.kind === 'power_w') {
+    return `${Math.round(target.low)}–${Math.round(target.high)} W`;
+  }
+  return '';
+}
+
+function formatWorkoutRest(rest: { kind?: string; value?: number | null } | null | undefined): string {
+  if (!rest) return '';
+  if (rest.kind === 'time_s') return formatWorkoutDuration(rest);
+  if (rest.kind === 'hr_bpm' && typeof rest.value === 'number' && rest.value > 0) return `心率降至 ${Math.round(rest.value)}`;
+  if (rest.kind === 'manual') return '手动按圈';
+  return '';
+}
+
+function customWorkoutSegmentNotes(card: CustomWorkoutCard): string[] | undefined {
+  const blocks = Array.isArray(card.spec?.blocks) ? card.spec.blocks : [];
+  const multiSegment = blocks.length > 1 || blocks.some((block) => (block.repeat ?? 1) > 1 || (Array.isArray(block.steps) && block.steps.length > 1));
+  if (!multiSegment) return undefined;
+  const lines: string[] = [];
+  for (const block of blocks.slice(0, 6)) {
+    const steps = Array.isArray(block.steps) ? block.steps : [];
+    const repeat = typeof block.repeat === 'number' && block.repeat > 1 ? block.repeat : 1;
+    const stepTexts = steps
+      .map((step) => {
+        const prefix = steps.length === 1 && repeat === 1 && step.step_kind && step.step_kind !== 'work' ? `${STEP_KIND_LABELS[step.step_kind] ?? ''}：` : '';
+        const dur = formatWorkoutDuration(step.duration);
+        const tgt = formatWorkoutTarget(step.target);
+        const rest = formatWorkoutRest(step.rest);
+        const core = [dur, tgt ? `@ ${tgt}` : ''].filter(Boolean).join(' ');
+        if (!core) return '';
+        return `${prefix}${core}${rest ? `（组休 ${rest}）` : ''}`;
+      })
+      .filter(Boolean);
+    if (stepTexts.length > 0) {
+      lines.push(repeat > 1 ? `${repeat}组 × ${stepTexts.join(' + ')}` : stepTexts.join(' + '));
+    }
+  }
+  return lines.length > 0 ? lines : undefined;
 }
 
 function masterPlanSubtitle(plan: MasterPlanCard): string {

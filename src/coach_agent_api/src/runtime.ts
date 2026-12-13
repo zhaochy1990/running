@@ -73,6 +73,7 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
       feelWriter,
       gateway,
       gateway && qaSkills ? gateway.skillReader() : undefined,
+      gateway && qaSkills ? gateway.packGateway() : undefined,
     );
     await coachInvoker.initialize();
 

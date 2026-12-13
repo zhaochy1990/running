@@ -30,7 +30,10 @@ function checkManifest(manifest) {
       }
     }
   }
-  if (!Array.isArray(manifest.required_evidence) || manifest.required_evidence.some((id) => typeof id !== "string")) {
+  if (
+    manifest.required_evidence !== undefined &&
+    (!Array.isArray(manifest.required_evidence) || manifest.required_evidence.some((id) => typeof id !== "string"))
+  ) {
     throw new SkillPackFormatError("config.yaml required_evidence must be a list of tool ids");
   }
   return resources;

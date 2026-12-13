@@ -163,6 +163,7 @@ class FakeGateway {
     set_activity_feel: 1,
   };
   readonly outages = new Set<string>();
+  readonly contractRequests: Array<{ tool_id: string; version: number }[]> = [];
   readonly athletes = new Map<string, AthleteData>();
   private callCount = 0;
 
@@ -230,6 +231,22 @@ class FakeGateway {
       response.writeHead(snapshot ? 200 : 404).end(JSON.stringify(snapshot ?? { error: "not_found" }));
       return;
     }
+    if (url === "/internal/coach/tool-versions") {
+      const pins = body as { tool_id: string; version: number }[];
+      this.contractRequests.push(pins);
+      response.writeHead(200).end(
+        JSON.stringify(
+          pins.map((pin) => ({
+            tool_id: pin.tool_id,
+            version: pin.version,
+            description: `${pin.tool_id} 日序列`,
+            access: "read",
+            input_schema: { type: "object", properties: { dateFrom: { type: "string" }, dateTo: { type: "string" } }, required: ["dateFrom", "dateTo"] },
+          })),
+        ),
+      );
+      return;
+    }
     const callRequest = body as CoachCall;
     this.calls.push(callRequest);
     const callId = `gw-${++this.callCount}`;
@@ -294,7 +311,7 @@ class FakeGateway {
 interface ModelBehaviour {
   intent: string;
   skillOf: (question: string) => string | null;
-  packTurn: (view: TurnView) => ModelAnswer;
+  packTurn: (view: TurnView, system: string) => ModelAnswer;
   plainTurn: () => ModelAnswer;
   failPackRequestAt?: number;
   onPackRequest?: (requestIndex: number) => void;
@@ -335,7 +352,7 @@ async function startStack(behaviour: ModelBehaviour) {
         llmRequests.push({ kind, body });
         return;
       }
-      answer = behaviour.packTurn(turnView(messages));
+      answer = behaviour.packTurn(turnView(messages), system);
     } else {
       answer = behaviour.plainTurn();
     }
@@ -430,6 +447,7 @@ async function startStack(behaviour: ModelBehaviour) {
     toolGateway,
     toolGateway,
     toolGateway.skillReader(),
+    toolGateway.packGateway(),
   );
   await invoker.initialize();
   const app = createApp({
@@ -440,6 +458,7 @@ async function startStack(behaviour: ModelBehaviour) {
     },
     coachInvoker: invoker,
     turnCoordinator: coordinator,
+    checkpointer,
   });
 
   return {
@@ -474,6 +493,12 @@ async function startStack(behaviour: ModelBehaviour) {
           return { event, data: JSON.parse(data) as Record<string, unknown> };
         });
       return { status: response.status, events, done: events.find((event) => event.event === "done")?.data };
+    },
+    history: async (sessionId: string, bearer = "athlete-a") => {
+      const response = await app.request(`/api/users/me/coach/sessions/${sessionId}/messages`, {
+        headers: { authorization: `Bearer ${bearer}` },
+      });
+      return { status: response.status, body: (await response.json().catch(() => null)) as unknown };
     },
     callsFor: (clientTurnId: string) =>
       gateway.calls
@@ -851,3 +876,236 @@ test("general questions and feel capture keep working beside the packs", async (
     await stack.close();
   }
 });
+
+const recapQuestion = "给我一份训练小结：复盘 12 月 6 日那次跑步，再结合恢复数据分析恢复。";
+const recapOf = (version: number, statusVersion: number): SkillSnapshot => ({
+  skill_id: "training-recap",
+  version,
+  digest: version === 1 ? digestA : digestB,
+  name: "训练小结",
+  summary: "汇总一次跑步复盘和恢复分析",
+  scenarios: ["训练小结"],
+  files: { "SKILL.md": "PARENT_GUIDE：先调用 run-review，再调用 training-status，最后汇总。" },
+  references: [],
+  required_evidence: [],
+  dependencies: [],
+  skill_dependencies: [
+    { skill_id: "run-review", version: 1, digest: digestA },
+    { skill_id: "training-status", version: statusVersion, digest: statusVersion === 1 ? digestA : digestB },
+  ],
+});
+const statusOf = (version: number): SkillSnapshot => ({ ...trainingStatus, version, digest: version === 1 ? digestA : digestB });
+
+function recapScript(view: TurnView, system: string): ModelAnswer {
+  const steps = view.results.length;
+  if (system.includes("PARENT_GUIDE")) {
+    if (steps === 0) return call("run-review", { question: "复盘 12 月 6 日那次跑步" }, "c-review");
+    if (steps === 1) return call("training-status", { question: "最近恢复怎么样" }, "c-status");
+    return text("小结：跑步完成质量好，恢复平稳。");
+  }
+  if (system.includes("先定位活动")) {
+    if (steps === 0) return call("get_activities_by_date_range", { startDay: "2026-12-06", endDay: "2026-12-06" }, "r-list");
+    if (steps === 1) return call("get_activity_details", { labelId: "A1" }, "r-detail");
+    return text("跑步复盘：完成质量良好。");
+  }
+  if (steps === 0) return call("get_daily_training_load", { startDay: "2026-11-28" }, "s-load");
+  if (steps === 1) return call("get_recovery_status", {}, "s-recovery");
+  return text("训练状态：负荷平稳，恢复正常。");
+}
+
+test("a parent pack turn runs its sub packs through the Gateway and returns one reply with a composed result", async () => {
+  const stack = await startStack({
+    intent: "training_question",
+    skillOf: (question) => (question.includes("小结") ? "training-recap" : null),
+    packTurn: recapScript,
+    plainTurn: () => {
+      throw new Error("the regular QA agent must not answer a pack turn");
+    },
+  });
+  try {
+    stack.gateway.published.set("training-recap@1", recapOf(1, 1));
+    stack.setBinding(bindingOf([{ id: "training-recap", version: 1 }]));
+    const reply = await stack.send({ clientTurnId: "recap-1", message: recapQuestion });
+    assert.equal(reply.status, 200);
+    assert.equal(reply.body.message, "小结：跑步完成质量好，恢复平稳。");
+    assert.deepEqual(
+      stack.callsFor("recap-1").map((call) => `${call.skill} ${call.tool_id}`),
+      [
+        "run-review@1 get_activities_by_date_range",
+        "run-review@1 get_activity_details",
+        "training-status@1 get_daily_training_load",
+        "training-status@1 get_daily_recovery",
+        "training-status@1 get_vendor_hrv_baseline",
+      ],
+    );
+    const card = reply.body.card as { $type: string; data: { packs: Array<{ skill_id: string; version: number; path: string[]; outcome: string; summary?: string }> } };
+    assert.equal(card.$type, "skill-pack-results");
+    assert.deepEqual(
+      card.data.packs.map((pack) => [pack.path.join(" > "), pack.version, pack.outcome]),
+      [
+        ["training-recap", 1, "ok"],
+        ["training-recap > run-review", 1, "ok"],
+        ["training-recap > training-status", 1, "ok"],
+      ],
+    );
+    assert.equal(card.data.packs[1]?.summary, "跑步复盘：完成质量良好。");
+    assert.equal(card.data.packs[2]?.summary, "训练状态：负荷平稳，恢复正常。");
+    assert.equal(card.data.packs[0]?.summary, undefined, "the root reply is the message itself");
+    assert.equal(stack.gateway.contractRequests.length, 0, "pack tools with Coach adapters need no raw contract");
+    assert.equal(stack.llmRequests.filter((request) => request.kind === "skill").length, 1, "the parent is selected once");
+    assert.deepEqual(stack.legacyReads, []);
+
+    const stored = await stack.history("s1");
+    const assistant = (stored.body as { messages: Array<{ role: string; content: string; card?: unknown }> }).messages.find((message) => message.role === "assistant");
+    assert.equal(assistant?.content, "小结：跑步完成质量好，恢复平稳。");
+    assert.equal((assistant?.card as { $type: string }).$type, "skill-pack-results", "the composed result stays reviewable in history");
+  } finally {
+    await stack.close();
+  }
+});
+
+test("a streaming parent pack turn keeps tool progress and delivers the composed result once", async () => {
+  const stack = await startStack({
+    intent: "training_question",
+    skillOf: () => "training-recap",
+    packTurn: recapScript,
+    plainTurn: () => text("普通问答"),
+  });
+  try {
+    stack.gateway.published.set("training-recap@1", recapOf(1, 1));
+    stack.setBinding(bindingOf([{ id: "training-recap", version: 1 }]));
+    const streamed = await stack.stream({ clientTurnId: "recap-stream", message: recapQuestion });
+    assert.equal(streamed.events.some((event) => event.event === "error"), false);
+    assert.equal(streamed.done?.message, "小结：跑步完成质量好，恢复平稳。");
+    assert.equal((streamed.done?.card as { $type: string }).$type, "skill-pack-results");
+    const finishedTools = streamed.events
+      .filter((event) => event.event === "status" && event.data.tool && event.data.tool_status === "finished")
+      .map((event) => String(event.data.tool));
+    assert.deepEqual(
+      [...new Set(finishedTools)].sort(),
+      ["get_activities_by_date_range", "get_activity_details", "get_daily_training_load", "get_recovery_status", "run-review", "training-status"],
+      "each sub pack and its reads show up as tool progress",
+    );
+    const deltas = streamed.events.filter((event) => event.event === "text_delta").map((event) => String(event.data.delta)).join("");
+    assert.equal(deltas.includes("跑步复盘：完成质量良好。"), false, "sub pack replies never leak into the reply stream");
+    assert.equal(deltas.includes("训练状态：负荷平稳"), false);
+  } finally {
+    await stack.close();
+  }
+});
+
+test("a parent keeps the sub pack versions pinned when the sub pack publishes a new version, and follows an explicit new parent", async () => {
+  const stack = await startStack({
+    intent: "training_question",
+    skillOf: () => "training-recap",
+    packTurn: recapScript,
+    plainTurn: () => text("普通问答"),
+    onPackRequest: (index) => {
+      if (index === 1) stack.setBinding(bindingOf([{ id: "training-recap", version: 2 }]));
+    },
+  });
+  try {
+    stack.gateway.published.set("training-recap@1", recapOf(1, 1));
+    stack.gateway.published.set("training-status@2", statusOf(2));
+    stack.gateway.published.set("training-recap@2", recapOf(2, 2));
+    stack.setBinding(bindingOf([{ id: "training-recap", version: 1 }]));
+    const inflight = await stack.send({ clientTurnId: "recap-inflight", message: recapQuestion });
+    assert.equal(inflight.body.message, "小结：跑步完成质量好，恢复平稳。");
+    assert.deepEqual(
+      stack.callsFor("recap-inflight").map((call) => call.skill),
+      ["run-review@1", "run-review@1", "training-status@1", "training-status@1", "training-status@1"],
+      "the in-flight turn keeps the chain it started with",
+    );
+    const retry = await stack.send({ clientTurnId: "recap-inflight", message: recapQuestion });
+    assert.equal(retry.body.message, "小结：跑步完成质量好，恢复平稳。");
+    assert.equal(stack.callsFor("recap-inflight").length, 5, "retrying the original request replays it");
+
+    const next = await stack.send({ clientTurnId: "recap-next", message: recapQuestion });
+    assert.equal(next.body.message, "小结：跑步完成质量好，恢复平稳。");
+    assert.deepEqual(
+      [...new Set(stack.callsFor("recap-next").map((call) => call.skill))],
+      ["run-review@1", "training-status@2"],
+      "the next new turn follows the newly enabled parent",
+    );
+
+    stack.setBinding(bindingOf([{ id: "training-recap", version: 1 }]));
+    await stack.send({ clientTurnId: "recap-restored", message: recapQuestion });
+    assert.deepEqual(
+      [...new Set(stack.callsFor("recap-restored").map((call) => call.skill))],
+      ["run-review@1", "training-status@1"],
+      "switching back restores the original chain",
+    );
+  } finally {
+    await stack.close();
+  }
+});
+
+test("a parent turn that fails after a sub pack ran resumes on the same chain without selecting again", async () => {
+  const stack = await startStack({
+    intent: "training_question",
+    skillOf: () => "training-recap",
+    packTurn: recapScript,
+    plainTurn: () => text("普通问答"),
+    failPackRequestAt: 5,
+  });
+  try {
+    stack.gateway.published.set("training-recap@1", recapOf(1, 1));
+    stack.setBinding(bindingOf([{ id: "training-recap", version: 1 }]));
+    const failed = await stack.send({ clientTurnId: "recap-crash", message: recapQuestion, session: "s-recap-resume" });
+    assert.equal(failed.status, 500);
+    const decisions = stack.llmRequests.filter((request) => request.kind === "intent" || request.kind === "skill").length;
+
+    const resumed = await stack.send({ clientTurnId: "recap-crash", message: recapQuestion, session: "s-recap-resume" });
+    assert.equal(resumed.body.message, "小结：跑步完成质量好，恢复平稳。");
+    assert.deepEqual(
+      [...new Set(stack.callsFor("recap-crash").map((call) => call.skill))],
+      ["run-review@1", "training-status@1"],
+    );
+    assert.equal(
+      stack.llmRequests.filter((request) => request.kind === "intent" || request.kind === "skill").length,
+      decisions,
+      "the resumed run reuses the selection already stored in the checkpoint",
+    );
+  } finally {
+    await stack.close();
+  }
+});
+
+test("a pack whose evidence tool has no Coach adapter reads it through its published Gateway contract", async () => {
+  const rawSnapshot: SkillSnapshot = {
+    skill_id: "raw-recovery",
+    version: 1,
+    digest: digestA,
+    name: "原始恢复",
+    summary: "直接读取恢复日序列",
+    scenarios: ["恢复"],
+    files: { "SKILL.md": "RAW_GUIDE：查询最近 14 天的恢复日序列。" },
+    references: [],
+    required_evidence: ["get_daily_recovery"],
+    dependencies: [{ tool_id: "get_daily_recovery", version: 1, required: true, available: true, access: "read" }],
+  };
+  const stack = await startStack({
+    intent: "training_question",
+    skillOf: () => "raw-recovery",
+    packTurn: (view) =>
+      view.results.length === 0 ? call("get_daily_recovery", { dateFrom: "2026-11-29", dateTo: "2026-12-12" }, "raw-1") : text("最近 14 天有恢复数据。"),
+    plainTurn: () => text("普通问答"),
+  });
+  try {
+    stack.gateway.published.set("raw-recovery@1", rawSnapshot);
+    stack.setBinding(bindingOf([{ id: "raw-recovery", version: 1 }]));
+    const reply = await stack.send({ clientTurnId: "raw-1", message: "最近恢复怎么样？" });
+    assert.equal(reply.body.message, "最近 14 天有恢复数据。");
+    assert.deepEqual(stack.callsFor("raw-1"), [{ tool_id: "get_daily_recovery", tool_version: 1, skill: "raw-recovery@1", user_id: athleteA }]);
+    assert.deepEqual(stack.gateway.contractRequests, [[{ tool_id: "get_daily_recovery", version: 1 }]]);
+    const offered = (packRequestsOf(stack)[0]?.body.tools as Array<{ function: { name: string; description: string } }>).find((entry) => entry.function.name === "get_daily_recovery");
+    assert.equal(offered?.function.description, "get_daily_recovery 日序列");
+    assert.equal(reply.body.card, undefined, "a single pack turn carries no composed result");
+  } finally {
+    await stack.close();
+  }
+});
+
+function packRequestsOf(stack: Awaited<ReturnType<typeof startStack>>) {
+  return stack.llmRequests.filter((request) => request.kind === "pack");
+}

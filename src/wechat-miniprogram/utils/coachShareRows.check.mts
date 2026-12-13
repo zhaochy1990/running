@@ -98,4 +98,42 @@ eq(vms[5]?.html, '<p>未知产物。</p>', 'msg5 html');
 // 原始 HTML inert
 eq(vms[6]?.html, '<p>&lt;script&gt;alert(1)&lt;/script&gt;</p>', 'msg6 html escaped');
 
+{
+  const qaShare = buildCoachShareMessages([
+    {
+      role: 'assistant',
+      content: '跑步复盘正文。',
+      card: {
+        $type: 'run-review',
+        data: {
+          schema_version: 1,
+          activity: {
+            label_id: 'A1',
+            name: '轻松跑',
+            date: '2026-11-15',
+            sport: '户外跑',
+            distance_km: 10,
+            duration_s: 3600,
+            avg_pace_s_km: 360,
+            avg_hr: 145,
+            max_hr: 155,
+            avg_cadence: 180,
+            ascent_m: 12,
+            stride_dose: 60,
+          },
+          segments: [],
+          segment_source: 'none',
+          data_as_of: '2026-12-12',
+          missing_notes: ['分段记录不足，仅展示整体活动指标'],
+          evidence: [{ tool_id: 'get_activity_details', version: 1, status: 'satisfied', call_id: 'call-1' }],
+        },
+      },
+    },
+  ]);
+  eq(qaShare[0]?.card?.type, 'run-review', 'share preserves readonly run-review card');
+  eq(qaShare[0]?.card?.artifact.buttonText, '', 'share strips owner navigation CTA');
+  eq(qaShare[0]?.card?.artifact.url, '', 'share strips owner url');
+  eq(qaShare[0]?.html, '<p>跑步复盘正文。</p>', 'share keeps markdown conclusion');
+}
+
 console.log('coachShareRows.check: all assertions passed');

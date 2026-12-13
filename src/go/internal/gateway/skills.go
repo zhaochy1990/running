@@ -30,6 +30,13 @@ const maxSkillChainPacks = 16
 const maxSkillChainDepth = 4
 const maxSkillFileBytes = 64 << 10
 const maxSkillManifestBytes = 16 << 10
+const maxSkillOutputCards = 8
+
+var registeredOutputCards = map[string]bool{
+	"run-review":         true,
+	"training-status":    true,
+	"skill-pack-results": true,
+}
 
 var skillFilePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_./-]{0,190}$`)
 
@@ -58,6 +65,7 @@ type skillManifest struct {
 	Scripts           []string                `yaml:"scripts"`
 	Schemas           []string                `yaml:"schemas"`
 	SkillDependencies []skillDependencyConfig `yaml:"skill_dependencies"`
+	OutputCards       []string                `yaml:"output_cards"`
 }
 
 type skillDependency struct {
@@ -91,6 +99,7 @@ type skillSnapshotContent struct {
 	RequiredEvidence  []string          `json:"required_evidence"`
 	Dependencies      []skillDependency `json:"dependencies"`
 	SkillDependencies []skillPackRef    `json:"skill_dependencies,omitempty"`
+	OutputCards       []string          `json:"output_cards,omitempty"`
 }
 
 type skillSnapshot struct {
@@ -308,6 +317,7 @@ func (s *Service) validateSkill(ctx context.Context, id string, revision uint64)
 	v.Snapshot.Scenarios = manifest.Scenarios
 	v.Snapshot.References = append(v.Snapshot.References, manifest.References...)
 	v.Snapshot.RequiredEvidence = append(v.Snapshot.RequiredEvidence, manifest.RequiredEvidence...)
+	v.checkOutputCards(manifest.OutputCards)
 	v.checkResources(manifest)
 	if err := s.resolveSkillDependencies(ctx, &v, manifest); err != nil {
 		return v, err
@@ -398,6 +408,26 @@ func safeManifestNode(node *yaml.Node, depth int) bool {
 		}
 	}
 	return true
+}
+
+func (v *skillValidation) checkOutputCards(cards []string) {
+	if len(cards) == 0 {
+		return
+	}
+	if len(cards) > maxSkillOutputCards {
+		v.issue("config.yaml.output_cards", "too_many_output_cards", "一个包最多声明 8 种输出卡片", "error")
+		return
+	}
+	seen := make(map[string]bool, len(cards))
+	for i, cardType := range cards {
+		location := fmt.Sprintf("config.yaml.output_cards[%d]", i)
+		if !registeredOutputCards[cardType] || seen[cardType] {
+			v.issue(location, "invalid_output_card", "未注册或重复的输出卡片类型: "+cardType, "error")
+			continue
+		}
+		seen[cardType] = true
+		v.Snapshot.OutputCards = append(v.Snapshot.OutputCards, cardType)
+	}
 }
 
 func (v *skillValidation) checkResources(manifest skillManifest) {

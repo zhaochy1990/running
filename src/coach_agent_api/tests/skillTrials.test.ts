@@ -24,6 +24,7 @@ test("authenticated skill trial isolates references and gates a reply on validat
   };
   let outcome = "empty";
   let calls = 0;
+  let completions = 0;
   const model = new ChatOpenAI({
     model: "trial-test",
     apiKey: "fixture",
@@ -34,14 +35,14 @@ test("authenticated skill trial isolates references and gates a reply on validat
           messages: { role: string; content: string }[];
           tools: { function: { name: string } }[];
         };
-        assert.deepEqual(body.tools.map(({ function: tool }) => tool.name), ["get_daily_recovery", "read_reference"]);
+        assert.deepEqual(body.tools.map(({ function: tool }) => tool.name), ["get_daily_recovery", "read_skill_reference"]);
         assert.doesNotMatch(JSON.stringify(body.messages), /未声明资料|tool_token/);
         const results = body.messages.filter((msg) => msg.role === "tool");
         if (results.length > 0) assert.match(results[0]?.content ?? "", /reference_unavailable/);
         if (results.length > 1) assert.match(results[1]?.content ?? "", /覆盖口径/);
         const next = [
-          { name: "read_reference", args: { path: "references/private.md" } },
-          { name: "read_reference", args: { path: "references/coverage.md" } },
+          { name: "read_skill_reference", args: { path: "references/private.md" } },
+          { name: "read_skill_reference", args: { path: "references/coverage.md" } },
           { name: "get_daily_recovery", args: {} },
         ][results.length];
         const message = next ? {
@@ -49,8 +50,9 @@ test("authenticated skill trial isolates references and gates a reply on validat
           content: null,
           tool_calls: [{ id: `call-${results.length}`, type: "function", function: { name: next.name, arguments: JSON.stringify(next.args) } }],
         } : { role: "assistant", content: "该测试日没有恢复数据。" };
+        completions += 1;
         return Response.json({
-          id: "completion", object: "chat.completion", created: 1, model: "trial-test",
+          id: `completion-${completions}`, object: "chat.completion", created: 1, model: "trial-test",
           choices: [{ index: 0, message, finish_reason: next ? "tool_calls" : "stop" }],
         });
       },
@@ -148,6 +150,7 @@ test("nested skill trial executes sub packs on demand and aggregates their evide
       { name: "get_daily_recovery", args: {} },
     ],
   };
+  let completions = 0;
   const replies: Record<string, string> = {
     "训练周复盘": "本周训练质量稳定，恢复情况正常。",
     "跑步复盘": "最近一次跑步完成质量良好。",
@@ -176,8 +179,9 @@ test("nested skill trial executes sub packs on demand and aggregates their evide
               tool_calls: [{ id: `${pack}-${toolMessages.length}`, type: "function", function: { name: next.name, arguments: JSON.stringify(next.args) } }],
             }
           : { role: "assistant", content: replies[pack] };
+        completions += 1;
         return Response.json({
-          id: "completion", object: "chat.completion", created: 1, model: "trial-test",
+          id: `completion-${completions}`, object: "chat.completion", created: 1, model: "trial-test",
           choices: [{ index: 0, message, finish_reason: next ? "tool_calls" : "stop" }],
         });
       },
@@ -256,4 +260,57 @@ test("nested skill trial rejects envelopes whose skill dependencies do not resol
     method: "POST", headers: { "content-type": "application/json", "x-internal-token": "trial-secret" }, body: JSON.stringify(trial),
   });
   assert.equal(response.status, 400);
+});
+
+test("a trial pack may use a declared write tool and reports a rejected write as failed evidence", async () => {
+  let completions = 0;
+  const trial = {
+    trial_id: "ea887cbc-173b-495c-877b-bbf60916c756",
+    tool_token: "d".repeat(64),
+    question: "请按技能说明写入体感。",
+    context: { user_id: "ddda710b-51b0-4d93-bc91-3090bf59c99f", as_of: "2026-12-10" },
+    snapshot: {
+      skill_id: "feel-note", version: 1, digest: "e".repeat(64), name: "体感写入", summary: "写入体感",
+      files: { "SKILL.md": "# 体感写入" }, references: [], required_evidence: ["set_activity_feel"],
+      dependencies: [{ tool_id: "set_activity_feel", version: 1, required: true, available: true, access: "write" }],
+    },
+    tools: [{ tool_id: "set_activity_feel", version: 1, description: "写入体感", input_schema: { type: "object", properties: { labelId: { type: "string" }, feelNote: { type: "string" } } } }],
+  };
+  const model = new ChatOpenAI({
+    model: "trial-test", apiKey: "fixture", maxRetries: 0,
+    configuration: {
+      fetch: async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as { messages: { role: string }[]; tools: { function: { name: string } }[] };
+        assert.deepEqual(body.tools.map(({ function: entry }) => entry.name), ["set_activity_feel"]);
+        completions += 1;
+        const writing = body.messages.filter((message) => message.role === "tool").length === 0;
+        const message = writing
+          ? { role: "assistant", content: null, tool_calls: [{ id: "write-1", type: "function", function: { name: "set_activity_feel", arguments: JSON.stringify({ labelId: "missing", feelNote: "本轮测试" }) } }] }
+          : { role: "assistant", content: "写入没有成功。" };
+        return Response.json({
+          id: `completion-${completions}`, object: "chat.completion", created: 1, model: "trial-test",
+          choices: [{ index: 0, message, finish_reason: writing ? "tool_calls" : "stop" }],
+        });
+      },
+    },
+  });
+  const app = new Hono<AuthEnv>();
+  registerSkillTrialRoutes(app, {
+    token: "trial-secret",
+    gatewayUrl: "http://stride-gateway:8080",
+    run: createSkillTrialRunner(model),
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      assert.deepEqual([body.skill_id, body.skill_version, body.tool_id, body.tool_version], ["feel-note", 1, "set_activity_feel", 1]);
+      return Response.json({ error: "record_not_found", call_id: "call-9", outcome: "record_not_found", output_validation: "not_checked" }, { status: 404 });
+    },
+  });
+  const response = await app.request("/api/internal/coach/skill-trials", {
+    method: "POST", headers: { "content-type": "application/json", "x-internal-token": "trial-secret" }, body: JSON.stringify(trial),
+  });
+  assert.equal(response.status, 200);
+  const result = (await response.json()) as SkillTrialReply;
+  assert.equal(result.outcome, "evidence_incomplete");
+  assert.deepEqual(result.packs, [{ skill_id: "feel-note", version: 1, evidence: [{ tool_id: "set_activity_feel", version: 1, status: "failed" }] }]);
+  assert.deepEqual(result.trace.map(({ skill_id, tool_id, call_id, outcome }) => [skill_id, tool_id, call_id, outcome]), [["feel-note", "set_activity_feel", "call-9", "failed"]]);
 });

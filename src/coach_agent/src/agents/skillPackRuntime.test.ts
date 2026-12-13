@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import test from "node:test";
 import { AIMessage, type BaseMessage, HumanMessage, isToolMessage, ToolMessage } from "@langchain/core/messages";
 import { END, type GraphNode } from "@langchain/langgraph";
+import { SkillPackResultsSchema } from "@stride/contract";
 import type { ModelConfig } from "../config/config.js";
 import type { Activity, DataProvider } from "../data/dataProvider.js";
 import { ActiveSkillPack, currentSkillPack, runWithSkillPack, type SkillPackCall, type SkillPackCallOutcome } from "../skills-runtime/activePack.js";
@@ -13,7 +14,7 @@ import type { ActivityFeelWriter } from "../tools/feel.js";
 import { projectQaReply } from "./agents.js";
 import { getOrchestratorNode } from "./orchestrator.js";
 import { QA_SUBAGENT_PROMPT } from "./qa/agent.js";
-import { getSkillPackAgent, makeSkillPackQaNode } from "./qa/skillPackAgent.js";
+import { getSkillPackAgent, makeSkillPackQaNode, type PackToolGateway } from "./qa/skillPackAgent.js";
 import { usableSkillPack } from "./qa/skillPackTools.js";
 import { createSkillSelector } from "./qa/skillSelector.js";
 import { RACE_STRATEGY_REQUEST } from "./race_strategy/handoff.js";
@@ -46,13 +47,14 @@ test("an active skill pack reports required evidence from this turn's pinned too
   assert.deepEqual(pack.failedTools(), []);
 
   pack.record({ tool_id: "get_activity_details", tool_version: 1, call_id: "call-1", outcome: "failed" });
-  assert.deepEqual(pack.failedTools(), []);
-  pack.record({ tool_id: "get_activity_details", tool_version: 1, outcome: "failed" });
   assert.deepEqual(pack.failedTools(), ["get_activity_details"]);
+  assert.deepEqual(pack.exhaustedTools(), []);
+  pack.record({ tool_id: "get_activity_details", tool_version: 1, outcome: "failed" });
+  assert.deepEqual(pack.exhaustedTools(), ["get_activity_details"]);
 
   pack.record({ tool_id: "get_activity_details", tool_version: 1, call_id: "call-2", outcome: "empty" });
   assert.deepEqual(pack.missingEvidence(), []);
-  assert.deepEqual(pack.failedTools(), []);
+  assert.deepEqual(pack.exhaustedTools(), []);
   assert.deepEqual(pack.calls, [
     { tool_id: "get_activity_details", tool_version: 1, call_id: "call-1", outcome: "failed" },
     { tool_id: "get_activity_details", tool_version: 1, outcome: "failed" },
@@ -78,9 +80,10 @@ test("a required tool outside the required evidence still reports when it keeps 
   assert.deepEqual(pack.missingEvidence(), []);
   pack.record({ tool_id: "get_daily_recovery", tool_version: 1, outcome: "ok" });
   pack.record({ tool_id: "get_vendor_hrv_baseline", tool_version: 1, outcome: "failed" });
-  assert.deepEqual(pack.failedTools(), []);
-  pack.record({ tool_id: "get_vendor_hrv_baseline", tool_version: 1, outcome: "failed" });
   assert.deepEqual(pack.failedTools(), ["get_vendor_hrv_baseline"]);
+  assert.deepEqual(pack.exhaustedTools(), []);
+  pack.record({ tool_id: "get_vendor_hrv_baseline", tool_version: 1, outcome: "failed" });
+  assert.deepEqual(pack.exhaustedTools(), ["get_vendor_hrv_baseline"]);
   pack.record({ tool_id: "get_sync_coverage", tool_version: 1, outcome: "failed" });
   pack.record({ tool_id: "get_sync_coverage", tool_version: 1, outcome: "failed" });
   assert.deepEqual(pack.failedTools(), ["get_vendor_hrv_baseline"]);
@@ -181,7 +184,7 @@ test("the skill selector falls back to no skill for unknown ids and malformed an
   }
 });
 
-test("only published read-only packs whose required evidence a Coach tool can obtain are usable", () => {
+test("only published read-only packs are usable", () => {
   assert.equal(usableSkillPack(skillSnapshot()), true);
   assert.equal(usableSkillPack(skillSnapshot({ version: undefined, draft_revision: 1 })), false);
   assert.equal(
@@ -195,7 +198,7 @@ test("only published read-only packs whose required evidence a Coach tool can ob
     ),
     false,
   );
-  assert.equal(usableSkillPack(skillSnapshot({ required_evidence: ["get_master_plan"] })), false);
+  assert.equal(usableSkillPack(skillSnapshot({ required_evidence: ["get_master_plan"] })), true, "any read tool is reachable through its Gateway contract");
   assert.equal(
     usableSkillPack(
       skillSnapshot({
@@ -214,7 +217,11 @@ test("only published read-only packs whose required evidence a Coach tool can ob
 });
 
 const question = (message: string) => JSON.stringify({ timestamp: "2026-12-12T08:30:00+08:00", message });
-const binding = { version: "b".repeat(64), skills: [{ id: "run-review", version: 1 }] };
+const bindingOf = (skills: Array<{ id: string; version: number }>) => ({
+  version: createHash("sha256").update(JSON.stringify(skills)).digest("hex"),
+  skills,
+});
+const binding = bindingOf([{ id: "run-review", version: 1 }]);
 const readRunReview = async (id: string, version: number) => skillSnapshot({ skill_id: id, version });
 
 function dualSpy(intent: string, skillId: string | null) {
@@ -312,6 +319,43 @@ test("unreadable or non read-only packs leave the turn on plain QA without askin
     );
     assert.equal(writable.update.activeSkill, null);
     assert.equal(spy.bodies.length, 2, "classification only, twice");
+  } finally {
+    await spy.close();
+  }
+});
+
+test("a parent pack that references a writable or unreadable sub pack is never offered to the selector", async () => {
+  const spy = await startLlmSpy(dualSpy("training_question", "bad-recap"));
+  try {
+    const writable = skillSnapshot({
+      skill_id: "writable-sub",
+      dependencies: [{ tool_id: "set_activity_feel", version: 1, required: true, available: true, access: "write" }],
+    });
+    const missing = skillSnapshot({ skill_id: "missing-sub" });
+    const snapshots: Record<string, SkillSnapshot> = {
+      "bad-recap": skillSnapshot({
+        skill_id: "bad-recap",
+        name: "坏链",
+        summary: "引用了不可用的子包",
+        scenarios: ["训练总结"],
+        required_evidence: [],
+        dependencies: [],
+        skill_dependencies: [
+          { skill_id: "writable-sub", version: 1, digest: "a".repeat(64) },
+          { skill_id: "missing-sub", version: 1, digest: "a".repeat(64) },
+        ],
+      }),
+      "writable-sub": writable,
+      "missing-sub": { ...missing, digest: "c".repeat(64) },
+    };
+    const result = await runOrchestrator(
+      spy,
+      { messages: [new HumanMessage(question("给我一份训练总结"))] },
+      { metadata: { skill_binding: bindingOf([{ id: "bad-recap", version: 1 }]) }, context: { userId: athlete, asof: "2026-12-12" } },
+      async (id) => snapshots[id] ?? readRunReview(id, 1),
+    );
+    assert.equal(spy.bodies.length, 1, "only the intent classification runs; the selector never sees the broken parent");
+    assert.equal(result.update.activeSkill, null);
   } finally {
     await spy.close();
   }
@@ -421,14 +465,14 @@ function activityFixture(labelId: string): Activity {
 
 interface FakeGatewayStore {
   store: DataProvider;
-  calls: SkillPackCall[];
+  calls: Array<SkillPackCall & { owner: string | undefined }>;
 }
 
 function fakeGatewayStore(behaviour: { activity?: Activity | null | "fail"; summaryCount?: number; baseline?: "fail" } = {}): FakeGatewayStore {
-  const calls: SkillPackCall[] = [];
+  const calls: FakeGatewayStore["calls"] = [];
   const record = (tool_id: string, outcome: SkillPackCallOutcome, call_id?: string) => {
     const call = { tool_id, tool_version: 1, outcome, ...(call_id ? { call_id } : {}) };
-    calls.push(call);
+    calls.push({ ...call, owner: currentSkillPack()?.snapshot.skill_id });
     currentSkillPack()?.record(call);
   };
   const store = {
@@ -479,11 +523,11 @@ function packNode(
   spy: Awaited<ReturnType<typeof startLlmSpy>>,
   gateway: FakeGatewayStore,
   reader = readRunReview,
-  options: { feelWriter?: ActivityFeelWriter } = {},
+  options: { feelWriter?: ActivityFeelWriter; packGateway?: PackToolGateway } = {},
 ) {
   const plainQa: GraphNode<typeof AgentsState> = async () => ({ messages: [new AIMessage("普通问答")] });
   const node = makeSkillPackQaNode({
-    packAgent: getSkillPackAgent(gateway.store, spy.modelConfig, options.feelWriter),
+    runtime: getSkillPackAgent(gateway.store, spy.modelConfig, options),
     plainQa,
     project: projectQaReply,
     reader: { read: reader },
@@ -546,7 +590,6 @@ test("a skill pack turn offers only the pack's read tools, sees completed turns 
       "get_activity_details",
       "get_sync_coverage",
       "handoff_race_strategy",
-      "read_skill_reference",
     ]);
     const system = systemText(spy.bodies[0] ?? {});
     assert.ok(system.includes("先定位活动，再读详情。"), "the pack guidance is loaded");
@@ -778,7 +821,6 @@ test("the recovery pack re-reads recovery and load through the pack's composite 
       "get_recovery_status",
       "get_sync_coverage",
       "handoff_race_strategy",
-      "read_skill_reference",
     ]);
     assert.deepEqual(
       gateway.calls.map((call) => call.tool_id),
@@ -794,7 +836,7 @@ test("a race strategy handoff raised inside a pack turn routes to the strategy n
   const gateway = fakeGatewayStore();
   try {
     const node = makeSkillPackQaNode({
-      packAgent: getSkillPackAgent(gateway.store, spy.modelConfig),
+      runtime: getSkillPackAgent(gateway.store, spy.modelConfig),
       plainQa: async () => ({ messages: [new AIMessage("普通问答")] }),
       project: projectQaReply,
       reader: { read: readRunReview },
@@ -808,6 +850,260 @@ test("a race strategy handoff raised inside a pack turn routes to the strategy n
     assert.deepEqual(result.update.intent, { intent: "race_strategy" });
     assert.equal(gateway.calls.length, 0, "a handoff needs no pack evidence");
     assert.equal(spy.bodies.length, 1);
+  } finally {
+    await spy.close();
+  }
+});
+
+const recapSnapshot = skillSnapshot({
+  skill_id: "training-recap",
+  name: "训练小结",
+  summary: "汇总一次跑步复盘和恢复分析",
+  files: { "SKILL.md": "PARENT_GUIDE：先调用 run-review，再调用 training-status，最后汇总。" },
+  references: [],
+  required_evidence: [],
+  dependencies: [],
+  skill_dependencies: [
+    { skill_id: "run-review", version: 1, digest: "a".repeat(64) },
+    { skill_id: "training-status", version: 1, digest: "a".repeat(64) },
+  ],
+});
+const reviewSnapshot = skillSnapshot({ files: { "SKILL.md": "REVIEW_GUIDE：定位并复盘一次跑步。" } });
+const statusSnapshot = skillSnapshot({
+  skill_id: "training-status",
+  name: "训练状态与恢复分析",
+  files: { "SKILL.md": "STATUS_GUIDE：读取负荷和恢复。" },
+  required_evidence: ["get_daily_training_load", "get_daily_recovery"],
+  dependencies: [
+    { tool_id: "get_daily_training_load", version: 1, required: true, available: true, access: "read" },
+    { tool_id: "get_daily_recovery", version: 1, required: true, available: true, access: "read" },
+    { tool_id: "get_vendor_hrv_baseline", version: 1, required: true, available: true, access: "read" },
+  ],
+});
+const readRecapChain = async (id: string) =>
+  (({ "training-recap": recapSnapshot, "run-review": reviewSnapshot, "training-status": statusSnapshot }) as Record<string, SkillSnapshot>)[id] ??
+  readRunReview(id, 1);
+const activeRecap = { skill_id: "training-recap", version: 1, digest: "a".repeat(64) };
+
+type PackStep = (body: Record<string, unknown>) => Record<string, unknown>;
+
+function packScript(rules: Record<string, PackStep[]>): (body: Record<string, unknown>) => Record<string, unknown> {
+  return (body) => {
+    const marker = Object.keys(rules).find((key) => systemText(body).includes(key)) ?? "";
+    const step = wireMessages(body).filter((message) => message.role === "tool").length;
+    return (rules[marker]?.[step] ?? (() => choice(`没有更多脚本：${marker}`)))(body);
+  };
+}
+
+const recapScript = packScript({
+  PARENT_GUIDE: [
+    () => toolCall("run-review", { question: "复盘最近一次跑步" }, "c-review"),
+    () => toolCall("training-status", { question: "最近恢复怎么样" }, "c-status"),
+    () => choice("小结：跑步完成质量好，恢复平稳。"),
+  ],
+  REVIEW_GUIDE: [
+    () => toolCall("get_activities_by_date_range", { startDay: "2026-12-06" }, "r-list"),
+    () => toolCall("get_activity_details", { labelId: "A1" }, "r-detail"),
+    () => choice("跑步复盘：完成质量良好。"),
+  ],
+  STATUS_GUIDE: [
+    () => toolCall("get_daily_training_load", { startDay: "2026-11-28" }, "s-load"),
+    () => toolCall("get_recovery_status", {}, "s-recovery"),
+    () => choice("训练状态：负荷平稳，恢复正常。"),
+  ],
+});
+
+const packRequests = (spy: Awaited<ReturnType<typeof startLlmSpy>>, marker: string) => spy.bodies.filter((body) => systemText(body).includes(marker));
+
+function toolResultFor(messages: BaseMessage[], id: string): Record<string, unknown> {
+  const result = messages.find((message) => isToolMessage(message) && message.tool_call_id === id);
+  assert.ok(result, `tool result ${id} exists`);
+  return JSON.parse(String(result.content)) as Record<string, unknown>;
+}
+
+test("a parent pack turn runs its sub packs on demand, pins their versions and aggregates one reply with a structured result", async () => {
+  const spy = await startLlmSpy(recapScript);
+  const gateway = fakeGatewayStore({ summaryCount: 1 });
+  try {
+    const run = packNode(spy, gateway, readRecapChain);
+    const { messages, goto } = await run([...priorTurn, new HumanMessage(question("复盘最近一次跑步，再说说恢复"))], activeRecap);
+    assert.deepEqual(goto, [END]);
+    assert.equal(messages.at(-1)?.text, "小结：跑步完成质量好，恢复平稳。");
+    assert.deepEqual(
+      messages.slice(priorTurn.length + 1).map((message) => message.getType()),
+      ["ai", "tool", "ai", "tool", "ai"],
+      "sub pack conversations stay inside tool results",
+    );
+    assert.deepEqual(toolResultFor(messages, "c-review"), {
+      skill_id: "run-review",
+      version: 1,
+      digest: "a".repeat(64),
+      outcome: "ok",
+      reply: "跑步复盘：完成质量良好。",
+      evidence: [{ tool_id: "get_activity_details", version: 1, status: "satisfied", call_id: "detail-A1" }],
+    });
+    assert.deepEqual(toolResultFor(messages, "c-status"), {
+      skill_id: "training-status",
+      version: 1,
+      digest: "a".repeat(64),
+      outcome: "ok",
+      reply: "训练状态：负荷平稳，恢复正常。",
+      evidence: [
+        { tool_id: "get_daily_training_load", version: 1, status: "satisfied", call_id: "load" },
+        { tool_id: "get_daily_recovery", version: 1, status: "satisfied", call_id: "recovery" },
+      ],
+    });
+
+    assert.deepEqual(
+      gateway.calls.map((call) => `${call.owner}:${call.tool_id}`),
+      [
+        "run-review:get_activities_by_date_range",
+        "run-review:get_activity_details",
+        "training-status:get_daily_training_load",
+        "training-status:get_daily_recovery",
+        "training-status:get_vendor_hrv_baseline",
+      ],
+      "each read is attributed to the pack that made it",
+    );
+
+    assert.deepEqual(offeredTools(packRequests(spy, "PARENT_GUIDE")[0] ?? {}), ["ask_athlete", "handoff_race_strategy", "run-review", "training-status"]);
+    assert.deepEqual(offeredTools(packRequests(spy, "REVIEW_GUIDE")[0] ?? {}), [
+      "ask_athlete",
+      "get_activities_by_date_range",
+      "get_activity_details",
+      "get_sync_coverage",
+    ]);
+    assert.deepEqual(
+      packRequests(spy, "REVIEW_GUIDE")[0] === undefined ? [] : wireMessages(packRequests(spy, "REVIEW_GUIDE")[0] ?? {}).map((message) => message.role),
+      ["system", "user"],
+      "a sub pack only sees the question its parent passed",
+    );
+    assert.ok(String(wireMessages(packRequests(spy, "REVIEW_GUIDE")[0] ?? {})[1]?.content).startsWith("复盘最近一次跑步"));
+
+    const card = messages.at(-1)?.additional_kwargs.card as { $type: string; data: { packs: unknown[] } };
+    assert.equal(card.$type, "skill-pack-results");
+    assert.deepEqual(
+      card.data.packs.map((pack) => (pack as { path: string[]; outcome: string }).path.join(" > ")),
+      ["training-recap", "training-recap > run-review", "training-recap > training-status"],
+    );
+    SkillPackResultsSchema.parse(card.data);
+  } finally {
+    await spy.close();
+  }
+});
+
+test("a sub pack that cannot get its required evidence ends the turn naming it, without another parent answer", async () => {
+  const failing = fakeGatewayStore({ activity: "fail" });
+  const spy = await startLlmSpy(
+    packScript({
+      PARENT_GUIDE: [() => toolCall("run-review", { question: "复盘最近一次跑步" }, "c-review")],
+      REVIEW_GUIDE: [() => toolCall("get_activity_details", { labelId: "A1" }, "r-1"), () => toolCall("get_activity_details", { labelId: "A1" }, "r-2")],
+    }),
+  );
+  try {
+    const { messages } = await packNode(spy, failing, readRecapChain)([new HumanMessage(question("复盘最近一次跑步"))], activeRecap);
+    assert.equal(messages.at(-1)?.text, "这次没有取到活动详情，暂时无法据此判断，可以稍后再试。");
+    assert.equal(packRequests(spy, "PARENT_GUIDE").length, 1, "the parent is not asked to answer on top of a failed sub pack");
+    assert.equal(toolResultFor(messages, "c-review").outcome, "evidence_incomplete");
+    assert.equal(messages.at(-1)?.additional_kwargs.card, undefined);
+  } finally {
+    await spy.close();
+  }
+});
+
+test("a question raised inside a sub pack becomes the turn's reply", async () => {
+  const spy = await startLlmSpy(
+    packScript({
+      PARENT_GUIDE: [() => toolCall("run-review", { question: "复盘 12 月 6 日那次跑步" }, "c-review")],
+      REVIEW_GUIDE: [() => toolCall("ask_athlete", { message: "12 月 6 日有两次跑步，你想复盘哪一次？" }, "ask")],
+    }),
+  );
+  try {
+    const { messages } = await packNode(
+      spy,
+      fakeGatewayStore({ summaryCount: 2 }),
+      readRecapChain,
+    )([new HumanMessage(question("复盘 12 月 6 日那次跑步"))], activeRecap);
+    assert.equal(messages.at(-1)?.text, "12 月 6 日有两次跑步，你想复盘哪一次？");
+    assert.equal(packRequests(spy, "PARENT_GUIDE").length, 1);
+  } finally {
+    await spy.close();
+  }
+});
+
+test("a parent whose pinned sub pack no longer matches its digest stays on the regular QA agent", async () => {
+  const spy = await startLlmSpy(recapScript);
+  const gateway = fakeGatewayStore();
+  try {
+    const changed = async (id: string) => (id === "run-review" ? skillSnapshot({ digest: "c".repeat(64) }) : readRecapChain(id));
+    const { messages } = await packNode(spy, gateway, changed)([new HumanMessage(question("复盘最近一次跑步"))], activeRecap);
+    assert.equal(messages.at(-1)?.text, "普通问答");
+    assert.equal(spy.bodies.length, 0);
+  } finally {
+    await spy.close();
+  }
+});
+
+test("pack tools without a Coach adapter are offered straight from their published Gateway contract", async () => {
+  const rawSnapshot = skillSnapshot({
+    skill_id: "raw-recovery",
+    name: "原始恢复",
+    summary: "直接读取恢复日序列",
+    files: { "SKILL.md": "RAW_GUIDE：查询最近 14 天的恢复日序列。" },
+    references: [],
+    required_evidence: ["get_daily_recovery"],
+    dependencies: [{ tool_id: "get_daily_recovery", version: 1, required: true, available: true, access: "read" }],
+  });
+  const spy = await startLlmSpy(
+    packScript({
+      RAW_GUIDE: [() => toolCall("get_daily_recovery", { dateFrom: "2026-11-29", dateTo: "2026-12-12" }, "raw-1"), () => choice("最近 14 天有 6 天恢复数据。")],
+    }),
+  );
+  const calls: Array<{ tool: string; input: unknown; owner: string | undefined }> = [];
+  const packGateway: PackToolGateway = {
+    contracts: async (pins) =>
+      pins.map((pin) => ({
+        tool_id: pin.tool_id,
+        version: pin.version,
+        description: "恢复日序列",
+        input_schema: { type: "object", properties: { dateFrom: { type: "string" }, dateTo: { type: "string" } }, required: ["dateFrom", "dateTo"] },
+      })),
+    call: async (tool, input) => {
+      calls.push({ tool, input, owner: currentSkillPack()?.snapshot.skill_id });
+      currentSkillPack()?.record({ tool_id: tool, tool_version: 1, call_id: "raw-call", outcome: "ok" });
+      return [{ date: "2026-12-11", rhr: 48, hrv: 42 }];
+    },
+  };
+  try {
+    const { messages } = await packNode(spy, fakeGatewayStore(), async () => rawSnapshot, { packGateway })([new HumanMessage(question("最近恢复怎么样"))], {
+      skill_id: "raw-recovery",
+      version: 1,
+      digest: "a".repeat(64),
+    });
+    assert.equal(messages.at(-1)?.text, "最近 14 天有 6 天恢复数据。");
+    assert.deepEqual(calls, [{ tool: "get_daily_recovery", input: { dateFrom: "2026-11-29", dateTo: "2026-12-12" }, owner: "raw-recovery" }]);
+    const rawRequest = packRequests(spy, "RAW_GUIDE")[0] ?? {};
+    const offered = (rawRequest.tools as Array<{ function: { name: string; description: string; parameters: unknown } }>).find(
+      (entry) => entry.function.name === "get_daily_recovery",
+    );
+    assert.equal(offered?.function.description, "恢复日序列");
+    assert.deepEqual(offered?.function.parameters, {
+      type: "object",
+      properties: { dateFrom: { type: "string" }, dateTo: { type: "string" } },
+      required: ["dateFrom", "dateTo"],
+    });
+    assert.equal(offeredTools(packRequests(spy, "RAW_GUIDE")[0] ?? {}).includes("get_recovery_status"), false);
+  } finally {
+    await spy.close();
+  }
+});
+
+test("a pack that keeps calling tools past the round limit ends with a notice instead of looping", async () => {
+  const spy = await startLlmSpy(scripted(...Array.from({ length: 40 }, (_, index) => () => toolCall("get_sync_coverage", {}, `loop-${index}`))));
+  try {
+    const { messages } = await packNode(spy, fakeGatewayStore())([new HumanMessage(question("今天跑得怎么样"))], activeRunReview);
+    assert.equal(messages.at(-1)?.text, "这次查询次数过多，还没有完成分析，可以稍后再试。");
+    assert.ok(spy.bodies.length <= 14);
   } finally {
     await spy.close();
   }
@@ -853,6 +1149,237 @@ test("feel capture and the race strategy handoff stay available in a skill pack 
       false,
       "feel capture is a Coach session write, not pack evidence",
     );
+  } finally {
+    await spy.close();
+  }
+});
+
+test("repeating the same sub pack in one parent turn reuses its result and keeps the composed card valid", async () => {
+  const spy = await startLlmSpy(
+    packScript({
+      PARENT_GUIDE: [
+        () => toolCall("run-review", { question: "复盘最近一次跑步" }, "c-review-1"),
+        () => toolCall("run-review", { question: "再看一次最近一次跑步" }, "c-review-2"),
+        () => choice("小结：完成质量良好。"),
+      ],
+      REVIEW_GUIDE: [() => toolCall("get_activity_details", { labelId: "A1" }, "r-detail"), () => choice("跑步复盘：完成质量良好。")],
+    }),
+  );
+  const gateway = fakeGatewayStore();
+  try {
+    const { messages } = await packNode(spy, gateway, readRecapChain)([new HumanMessage(question("给我一份训练小结"))], activeRecap);
+    assert.equal(messages.at(-1)?.text, "小结：完成质量良好。");
+    assert.equal(packRequests(spy, "REVIEW_GUIDE").length, 2, "the sub pack runs only once");
+    assert.deepEqual(
+      gateway.calls.map((call) => `${call.owner}:${call.tool_id}`),
+      ["run-review:get_activity_details"],
+    );
+    const card = messages.at(-1)?.additional_kwargs.card as { $type: string; data: { packs: Array<{ path: string[] }> } };
+    assert.equal(card.$type, "skill-pack-results");
+    assert.deepEqual(
+      card.data.packs.map((pack) => pack.path.join(" > ")),
+      ["training-recap", "training-recap > run-review"],
+    );
+    SkillPackResultsSchema.parse(card.data);
+  } finally {
+    await spy.close();
+  }
+});
+
+test("a sub pack failing a required tool outside required_evidence preserves that tool's name in the final notice", async () => {
+  const failing = fakeGatewayStore();
+  const listOnlySub = skillSnapshot({
+    skill_id: "run-review",
+    name: "跑步复盘",
+    files: { "SKILL.md": "REVIEW_GUIDE：先查活动清单。" },
+    required_evidence: [],
+    dependencies: [{ tool_id: "get_activities_by_date_range", version: 1, required: true, available: true, access: "read" }],
+  });
+  failing.store.getActivitySummariesByDateRange = async () => {
+    currentSkillPack()?.record({ tool_id: "get_activities_by_date_range", tool_version: 1, outcome: "failed" });
+    throw new Error("Gateway tool get_activities_by_date_range failed (502, upstream_error)");
+  };
+  const spy = await startLlmSpy(
+    packScript({
+      PARENT_GUIDE: [() => toolCall("run-review", { question: "复盘最近一次跑步" }, "c-review")],
+      REVIEW_GUIDE: [
+        () => toolCall("get_activities_by_date_range", { startDay: "2026-12-06", endDay: "2026-12-06" }, "r-1"),
+        () => toolCall("get_activities_by_date_range", { startDay: "2026-12-06", endDay: "2026-12-06" }, "r-2"),
+      ],
+    }),
+  );
+  try {
+    const readCustom = async (id: string) => (id === "run-review" ? listOnlySub : readRecapChain(id));
+    const { messages } = await packNode(spy, failing, readCustom)([new HumanMessage(question("复盘最近一次跑步"))], activeRecap);
+    assert.equal(messages.at(-1)?.text, "这次没有取到活动清单，暂时无法据此判断，可以稍后再试。");
+    assert.equal(messages.at(-1)?.additional_kwargs.card, undefined);
+  } finally {
+    await spy.close();
+  }
+});
+
+test("a single run-review pack declaring output_cards assembles a verified run-review card from tool output", async () => {
+  const gateway = fakeGatewayStore();
+  gateway.store.getActivityDetail = async () => {
+    currentSkillPack()?.record(
+      {
+        tool_id: "get_activity_details",
+        tool_version: 1,
+        call_id: "call-act-42",
+        outcome: "ok",
+      },
+      {
+        coach: {
+          userId: athlete,
+          labelId: "A42",
+          name: "周三间歇课",
+          sportName: "running",
+          date: "2026-12-10T01:00:00Z",
+          distanceM: 10200,
+          durationS: 3060,
+          avgPaceSKm: 300,
+          avgHr: 162,
+          maxHr: 178,
+          avgCadence: 184,
+          ascentM: 18,
+          strideDose: 92,
+          laps: [
+            { lapIndex: 1, lapType: "work", distanceM: 1000, durationS: 245, avgPace: 245, avgHr: 172 },
+            { lapIndex: 2, lapType: "recovery", distanceM: 400, durationS: 150, avgPace: 375, avgHr: 146 },
+            { lapIndex: 3, lapType: "work", distanceM: 1000, durationS: 242, avgPace: 242, avgHr: 175 },
+          ],
+          kilometerSplits: [],
+        },
+      },
+    );
+    return {
+      userId: athlete,
+      labelId: "A42",
+      name: "周三间歇课",
+      sportName: "running",
+      sport: "running",
+      date: new Date("2026-12-10T01:00:00Z"),
+      shanghaiDay: "2026-12-10",
+      distanceM: 10200,
+      durationS: 3060,
+      avgPaceSKm: 300,
+      bestKmPace: 242,
+      maxPace: 242,
+      avgHr: 162,
+      maxHr: 178,
+      avgCadence: 184,
+      maxCadence: 192,
+      avgPower: null,
+      maxPower: null,
+      avgStepLenCm: null,
+      ascentM: 18,
+      descentM: 18,
+      strideDose: 92,
+      strideSessionClass: null,
+      temperature: null,
+      humidity: null,
+      feelsLike: null,
+      windSpeed: null,
+      sportNote: null,
+      feel: null,
+      feelNote: null,
+      verticalOscillationMm: null,
+      groundContactTimeMs: null,
+      verticalRatioPct: null,
+      pauses: null,
+      provider: "coros",
+      laps: [],
+      kilometerSplits: [],
+    };
+  };
+  const spy = await startLlmSpy(
+    scripted(
+      () => toolCall("get_activity_details", { labelId: "A42" }, "c1"),
+      () => choice("间歇完成稳定，两段主课配速控制在 4:05 以内。"),
+    ),
+  );
+  const reviewWithCard = skillSnapshot({ output_cards: ["run-review"] });
+  try {
+    const { messages } = await packNode(spy, gateway, async () => reviewWithCard)([new HumanMessage(question("复盘 A42"))], activeRunReview);
+    const card = messages.at(-1)?.additional_kwargs.card as {
+      $type: string;
+      data: {
+        schema_version: number;
+        activity: { label_id: string; distance_km: number; avg_hr: number };
+        segments: Array<{ kind: string; pace_s_km: number }>;
+        evidence: Array<{ tool_id: string; call_id: string }>;
+      };
+    };
+    assert.equal(card.$type, "run-review");
+    assert.equal(card.data.schema_version, 1);
+    assert.equal(card.data.activity.label_id, "A42");
+    assert.equal(card.data.activity.distance_km, 10.2);
+    assert.equal(card.data.activity.avg_hr, 162);
+    assert.deepEqual(
+      card.data.segments.map((s) => s.kind),
+      ["work", "recovery", "work"],
+    );
+    assert.equal(card.data.evidence[0]?.call_id, "call-act-42");
+  } finally {
+    await spy.close();
+  }
+});
+
+test("a training-status pack declaring output_cards includes only queried sections and preserves null gaps", async () => {
+  const gateway = fakeGatewayStore();
+  gateway.store.getDailyTrainingLoadByDateRange = async () => {
+    const rows = [
+      { date: "2026-12-09", trainingDose: 80, acuteLoad: 64, chronicLoad: 58, form: -6, loadRatio: 1.1, coverageStatus: "complete" },
+      { date: "2026-12-10", trainingDose: 0, acuteLoad: null, chronicLoad: null, form: null, loadRatio: null, coverageStatus: "unknown" },
+      { date: "2026-12-11", trainingDose: 45, acuteLoad: 62, chronicLoad: 58, form: -4, loadRatio: 1.07, coverageStatus: "complete" },
+    ];
+    currentSkillPack()?.record({ tool_id: "get_daily_training_load", tool_version: 1, call_id: "call-load-9", outcome: "ok" }, rows);
+    return rows;
+  };
+  const spy = await startLlmSpy(
+    scripted(
+      () => toolCall("get_daily_training_load", { startDay: "2026-12-09", endDay: "2026-12-11" }, "c1"),
+      () => choice("近期训练负荷整体可控，12 月 10 日存在一天缺测。"),
+    ),
+  );
+  const statusPack = skillSnapshot({
+    skill_id: "training-status",
+    name: "训练状态",
+    files: { "SKILL.md": "读取负荷并分析。" },
+    required_evidence: ["get_daily_training_load"],
+    output_cards: ["training-status"],
+    dependencies: [
+      { tool_id: "get_daily_training_load", version: 1, required: true, available: true, access: "read" },
+      { tool_id: "get_daily_recovery", version: 1, required: true, available: true, access: "read" },
+      { tool_id: "get_vendor_hrv_baseline", version: 1, required: true, available: true, access: "read" },
+    ],
+  });
+  try {
+    const { messages } = await packNode(
+      spy,
+      gateway,
+      async () => statusPack,
+    )([new HumanMessage(question("最近负荷怎么样"))], {
+      skill_id: "training-status",
+      version: 1,
+      digest: "a".repeat(64),
+    });
+    const card = messages.at(-1)?.additional_kwargs.card as {
+      $type: string;
+      data: {
+        load?: { available: boolean; data_through: string; series: Array<{ date: string; acute_load: number | null }> };
+        recovery?: unknown;
+        missing_notes: string[];
+        evidence: Array<{ tool_id: string; call_id: string }>;
+      };
+    };
+    assert.equal(card.$type, "training-status");
+    assert.equal(card.data.recovery, undefined, "recovery was not queried this turn");
+    assert.equal(card.data.load?.available, true);
+    assert.equal(card.data.load?.data_through, "2026-12-11");
+    assert.equal(card.data.load?.series[1]?.acute_load, null, "unknown coverage stays null");
+    assert.ok(card.data.missing_notes.some((note) => note.includes("1 天缺测")));
+    assert.equal(card.data.evidence[0]?.call_id, "call-load-9");
   } finally {
     await spy.close();
   }

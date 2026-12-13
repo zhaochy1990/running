@@ -75,6 +75,7 @@ func (s *Service) Router(admin gin.HandlerFunc, adminID func(*gin.Context) strin
 	})
 	s.registerSkillRoutes(group, router, adminID)
 	router.POST("/internal/coach/tool-calls", s.callFromCoach)
+	router.POST("/internal/coach/tool-versions", s.coachToolVersions)
 	return router
 }
 
@@ -148,20 +149,63 @@ func (s *Service) dataSourceVersion(c *gin.Context) {
 	c.JSON(200, record)
 }
 
-func (s *Service) toolVersions(c *gin.Context) {
+func (s *Service) requestedToolVersions(c *gin.Context) ([]storage.GatewayToolVersion, bool) {
 	var versions []storage.GatewayToolVersion
 	if !readJSON(c, &versions) {
-		return
+		return nil, false
 	}
 	if versions == nil || len(versions) > maxSkillToolDependencies {
 		c.JSON(400, gin.H{"error": "invalid_tool_versions"})
-		return
+		return nil, false
 	}
 	for _, version := range versions {
 		if !idPattern.MatchString(version.ToolID) || version.Version == 0 || version.Version >= 1<<53 {
 			c.JSON(400, gin.H{"error": "invalid_tool_version"})
+			return nil, false
+		}
+	}
+	return versions, true
+}
+
+func (s *Service) coachToolVersions(c *gin.Context) {
+	if !s.authorizeCoach(c) {
+		c.JSON(401, gin.H{"error": "unauthorized"})
+		return
+	}
+	versions, ok := s.requestedToolVersions(c)
+	if !ok {
+		return
+	}
+	rows, err := s.store.GatewayPublishedToolVersions(c.Request.Context(), versions)
+	if err != nil {
+		writeStorageError(c, err)
+		return
+	}
+	type contract struct {
+		ToolID      string          `json:"tool_id"`
+		Version     uint64          `json:"version"`
+		Description string          `json:"description"`
+		Access      string          `json:"access"`
+		InputSchema json.RawMessage `json:"input_schema"`
+	}
+	contracts := make([]contract, 0, len(rows))
+	for i, row := range rows {
+		var tool Tool
+		if decodeJSON(bytes.NewReader(row.Config), &tool) != nil {
+			writeStorageError(c, errors.New("published tool contract is unreadable"))
 			return
 		}
+		contracts = append(contracts, contract{
+			ToolID: versions[i].ToolID, Version: versions[i].Version, Description: tool.Description, Access: tool.Access, InputSchema: tool.InputSchema,
+		})
+	}
+	c.JSON(200, contracts)
+}
+
+func (s *Service) toolVersions(c *gin.Context) {
+	versions, ok := s.requestedToolVersions(c)
+	if !ok {
+		return
 	}
 	rows, err := s.store.GatewayPublishedToolVersions(c.Request.Context(), versions)
 	if err != nil {

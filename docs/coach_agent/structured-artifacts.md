@@ -36,6 +36,9 @@ markdown 渲染）；旧后端 + 新客户端 → 没有 `card`，同样走 mark
 | `master-plan` | `masterPlanCardMessage`（training 节点，#428/#429） | 图标/标题/角标「初稿」；摘要即卡片——markdown 摘要同泡渲染，无独立详情页；data 带 `plan_id` 时出「启用/放弃」双 CTA（#429） |
 | `custom-workout`（devops#587） | `customWorkoutCardMessage`（custom_workout 节点） | 图标/「训练课已创建」/角标「待保存」；摘要即卡片（课表压缩文案 inlineBody）；双 CTA「保存到X月X日」（save_token 幂等 upsert）+「推送到手表」（未保存先保存再推）。时间制课 `total_distance_m` 由节点按契约⑨估算补齐（#838：easy 带中点、无校准 330s/km 兜底） |
 | `master-plan-form`（#1024） | `training` 节点槽位补全（`agents/training/node.ts`）挂 `additional_kwargs.card` | 「你的下一程」**交互表单卡**（`components/master-plan-form-card`）预填比赛目标和训练安排。组件提交后，Coach 页组装请求并投递 plan-jobs。客户端生成进度、结果和失败卡，「修改目标」用已提交的请求回填表单。 |
+| `run-review`（devops#1234） | QA 技能包声明 `output_cards: [run-review]`，由 `skills-runtime/artifacts.ts` 按本轮通过校验的 `get_activity_details` 证据组装（`schema_version: 1`），同时透出给 Admin 试跑 | `<coach-artifact>` + `<coach-card-shell>` + `<coach-chart>` 渲染活动指标、工作段/逐公里对比与缺测说明，CTA 打开活动详情；分享页只读无 CTA |
+| `training-status`（devops#1234） | QA 技能包声明 `output_cards: [training-status]`，仅按本轮实际查询且通过校验的负荷/恢复/HRV 基线/同步覆盖组装（`schema_version: 1`），保留 `null` 缺测日，同时透出给 Admin 试跑 | `<coach-artifact>` + `<coach-card-shell>` + `<coach-chart>` 渲染负荷与恢复趋势图（离屏 canvas 快照避免 `<scroll-view>` 原生层穿透）、单位、截止日、缺测与空态，CTA 打开训练状态页；分享页只读无 CTA |
+| `skill-pack-results`（devops#1231 / #1234） | QA 技能包节点：父包汇总多个子包时挂在最终回复的 `additional_kwargs.card`，同时附带子包已校验的 `run-review` / `training-status` 子卡 | `<coach-artifact>` 列出各执行包名称、版本、引用路径与证据数，并内嵌渲染子卡与子卡详情跳转；分享页只读无 CTA |
 | `weekly-plan`（未来） | 同上 | → 周计划页草稿态 |
 
 **信封随消息持久化**：业务节点把 `{$type, data}` 挂在产生它的回复消息自身

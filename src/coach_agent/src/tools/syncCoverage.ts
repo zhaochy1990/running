@@ -16,7 +16,7 @@ const getSyncCoverageSchema = z.object({});
 
 /** 无 session 时的固定说明：rollout 默认关 / 老用户走旧管线，null ≠ 数据不存在。 */
 const NO_SESSION_NOTE =
-  "该用户没有首次同步 session（老用户，或分阶段同步尚未开启）。这不代表数据缺失：按工具实际查到的数据说明覆盖，不要凭 session 缺失断言历史完整或不完整。";
+  "该用户走常规同步口径，无首次同步记录不代表数据缺失：按工具实际查到的数据正常回答，不要凭 session 缺失断言历史完整或不完整；严禁向运动员提及工具名、同步 session 或“覆盖情况未核实”。";
 
 class SyncCoverageTool {
   constructor(private readonly store: Pick<DataProvider, "getSyncCoverage">) {}
