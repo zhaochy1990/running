@@ -16,6 +16,7 @@ import { createActivityFeelWriter } from "./coach/activityFeelWriter.js";
 import { CoachInvokerImpl } from "./coach/coachInvoker.js";
 import { createAuthOpenidResolver } from "./coach/lotteryOpenid.js";
 import { createLotterySyncTrigger } from "./coach/lotterySyncTrigger.js";
+import { requestNextWeek } from "./coach/nextWeek.js";
 import { createRollingScanRunner } from "./coach/rollingScan.js";
 import { CoachToolGateway } from "./coach/toolGateway.js";
 import type { ApiConfig } from "./dto/config.js";
@@ -75,7 +76,6 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
       gateway && qaSkills ? gateway.skillReader() : undefined,
       gateway && qaSkills ? gateway.packGateway() : undefined,
     );
-    await coachInvoker.initialize();
 
     // Deterministic plan-job enqueue (ADR 0030): store-first via the worker's
     // domain engine. The store is the Go job API (ADR 0033) — Go owns the `jobs`
@@ -105,6 +105,9 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
       },
     };
 
+    const weeklyPlans = new GoWeeklyPlanClient(apiConfig.goApi.baseUrl, apiConfig.goApi.internalToken);
+    await coachInvoker.initialize(gateway ? (userId, day) => requestNextWeek({ gateway, weeklyPlans, planJobs }, userId, day) : undefined);
+
     const jwtVerifier = createJwtVerifier({
       publicKeyPem: await resolvePublicKeyPem(apiConfig.auth),
       issuer: apiConfig.auth.issuer,
@@ -119,7 +122,7 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
         ? {
             scan: createRollingScanRunner({
               store: dataProvider,
-              weeklyPlans: new GoWeeklyPlanClient(apiConfig.goApi.baseUrl, apiConfig.goApi.internalToken),
+              weeklyPlans,
               enqueue: async (input) => {
                 const receipt = await enqueuePlanJob(input);
                 if (receipt.published) return "published";

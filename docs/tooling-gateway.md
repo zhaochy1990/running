@@ -48,6 +48,12 @@ Kubernetes 通过 `STRIDE_GATEWAY_IMAGE_TAG` 钉选 Gateway 专用镜像。部�
 
 按表中的工具 ID 在两个服务的版本映射加入经过验证的发布版本即可逐项切换。正式 Coach 请求的数据源由 Gateway 服务端配置确定。对已切换的工具，读取故障会上报为工具调用失败。计划生成 Worker、卡片应用和对话状态继续沿用各自入口。
 
+### 在对话里生成下周课表
+
+用户发送「帮我生成下周的课表」时，Coach 使用本轮登录身份与上海日期，经 Gateway 的 `get_weekly_plan` 和 `get_master_plan` 读取正式周课与赛季计划。两服务的工具版本映射必须包含这两个已发布版本，且 Gateway 与计划 Worker 应指向同一业务环境。缺少授权或查询失败时不提交任务。
+
+Coach 只在下周缺课时检查计划、伤病状态和滚动窗口。满足条件时复用 `generate_rolling_block`，生成包含下周的一批课表，与夜检在同一天内去重。任务由 Coach API 提交，QA 技能包和 Admin 试跑不获得排课权限。同步响应、SSE 和历史共用 [周课表任务卡](coach_agent/structured-artifacts.md)。
+
 ## 验证
 
 Gateway 集成测试要求一个可创建和删除隔离数据库的 MySQL 实例。

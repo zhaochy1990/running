@@ -5,7 +5,9 @@
  * JSON/普通文本）、流式 JSON 探测。
  */
 import type { RaceStrategy } from '../services/race-strategy.ts';
-import { buildCoachCard, restoreCoachCard, looksLikeJsonText, parseLeakedRaceStrategyEnvelope } from './coachCards.ts';
+import type { PlanJobPollResponse } from '../services/plan-jobs.ts';
+import type { WeeklyPlanDetail } from '../types/plan.ts';
+import { buildCoachCard, weeklyJobView, restoreCoachCard, looksLikeJsonText, parseLeakedRaceStrategyEnvelope } from './coachCards.ts';
 
 function eq(actual: unknown, expected: unknown, what: string): void {
   const a = JSON.stringify(actual);
@@ -439,3 +441,23 @@ eq(looksLikeJsonText('  \n{"a": 1}'), true, 'leading whitespace json');
 }
 
 console.log('coachCards.check passed');
+
+const weeklyJob = { $type: 'weekly-plan-job', data: { job_id: 'job-42', week_start: '2026-12-14' } };
+const weeklyCard = buildCoachCard(weeklyJob, undefined);
+if (!weeklyCard) throw new Error('missing weekly card');
+eq(weeklyCard.subtitle, '12月14日 — 12月20日', '周课表日期');
+eq(buildCoachCard({ ...weeklyJob, data: { ...weeklyJob.data, week_start: '2026-12-15' } }, undefined), null, '只接受周一');
+eq(buildCoachCard({ ...weeklyJob, data: { ...weeklyJob.data, job_id: '../bad' } }, undefined), null, '拒绝异常任务标识');
+const poll: PlanJobPollResponse = {
+  job_id: 'job-42', job_type: 'generate_rolling_block', status: 'running', progress_pct: 75, stage: '', error_code: null, result_json: null,
+};
+eq(weeklyJobView(weeklyCard, poll).badge, '生成中 75%', '按实际进度刷新');
+eq(weeklyJobView(weeklyCard, { ...poll, status: 'failed' }).badge, '未完成', '排课失败');
+const done: PlanJobPollResponse = { ...poll, status: 'done', result_json: JSON.stringify({ master_plan_id: 'p' }) };
+eq(weeklyJobView(weeklyCard, done).badge, '暂无课表', '完成但无课表');
+const week = {
+  status: 'active', week_name: '2026-12-14_12-20', master_plan_id: 'p',
+  content: { sessions: [{ date: '2026-12-15', kind: 'run', summary: '轻松跑 8 km' }, { date: '2026-12-14', kind: 'rest' }] },
+} as WeeklyPlanDetail;
+eq(weeklyJobView(weeklyCard, done, week).notes, ['周一  休息', '周二  轻松跑 8 km'], '读取正式课表，按日展示');
+eq(weeklyJobView(weeklyCard, done, { ...week, master_plan_id: 'new' }).badge, '暂无课表', '不串读新计划');

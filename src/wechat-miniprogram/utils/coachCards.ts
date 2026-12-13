@@ -13,7 +13,9 @@
 import type { CoachHistoryMessage, CoachSessionTarget } from '../services/coach';
 import type { MasterPlanCard, MasterPlanFormCard } from '../services/master-plan';
 import type { RaceStrategy } from '../services/race-strategy';
-import type { CustomWorkoutCard, WorkoutOpCard } from '../types/plan';
+import type { PlanJobPollResponse } from '../services/plan-jobs';
+import { shanghaiShiftDays, shanghaiWeekdayLabel, weekFolderName } from './date';
+import type { CustomWorkoutCard, WeeklyPlanDetail, WorkoutOpCard } from '../types/plan';
 import type { CoachChartSpec, SegmentChartItem } from './coachChartLayout';
 import { theme } from './theme';
 
@@ -284,6 +286,24 @@ export function buildCoachCard(card: unknown, target: CoachSessionTarget | undef
   if (card == null || typeof card !== 'object') return null;
   const wire = card as Partial<CoachCardWire>;
   if (typeof wire.$type !== 'string' || wire.$type.length === 0) return null;
+  if (wire.$type === 'weekly-plan-job') {
+    const data = wire.data as Partial<WeeklyJob> | null;
+    if (!data || typeof data.job_id !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(data.job_id)) return null;
+    const start = data.week_start;
+    if (typeof start !== 'string' || shanghaiWeekdayLabel(start) !== '周一' || shanghaiShiftDays(start, 0) !== start) return null;
+    return {
+      type: wire.$type,
+      icon: '/assets/icons/calendar_month.svg',
+      title: '周课表',
+      subtitle: `${shanghaiMonthDayLabel(start)} — ${shanghaiMonthDayLabel(shanghaiShiftDays(start, 6))}`,
+      badge: '已提交',
+      buttonText: '查看排课进度',
+      secondaryButtonText: '',
+      url: '',
+      data,
+      inlineBody: false,
+    };
+  }
   if (wire.$type === 'race-strategy') {
     if (!isRaceStrategyLike(wire.data)) return null;
     const strategy = wire.data;
@@ -945,4 +965,29 @@ export function looksLikeJsonText(text: string): boolean {
   if (trimmed.startsWith('{')) return true;
   if (trimmed.startsWith(STRUCTURED_RESPONSE_PREFIX)) return true;
   return trimmed.slice(0, 120).includes('"disposition"');
+}
+
+export interface WeeklyJob {
+  job_id: string;
+  week_start: string;
+}
+
+export function weeklyJobView(card: CoachCardView, job: PlanJobPollResponse, week?: WeeklyPlanDetail): CoachCardView {
+  const request = card.data as WeeklyJob;
+  if (job.job_id !== request.job_id || job.job_type !== 'generate_rolling_block') throw new Error('unexpected weekly job');
+  if (job.status === 'queued' || job.status === 'running') {
+    return { ...card, badge: job.status === 'queued' ? '排队中' : `生成中 ${job.progress_pct}%`, buttonText: '刷新进度' };
+  }
+  if (job.status === 'failed') {
+    return { ...card, badge: '未完成', statusTone: 'warning', notes: ['本次排课失败，请重新发送排课请求。'], buttonText: '' };
+  }
+  const result = typeof job.result_json === 'string' ? JSON.parse(job.result_json) : job.result_json;
+  if (job.status !== 'done' || !week || !result?.master_plan_id || result.master_plan_id !== week.master_plan_id ||
+      week.week_name !== weekFolderName(request.week_start) || week.status !== 'active' ||
+      !week.content || typeof week.content !== 'object' || !week.content.sessions?.length) {
+    return { ...card, badge: '暂无课表', statusTone: 'warning', notes: ['未查到该计划的有效周课表，请核对当前训练计划。'] };
+  }
+  const notes = [...week.content.sessions].sort((a, b) => a.date.localeCompare(b.date) || a.session_index - b.session_index)
+    .map((session) => `${shanghaiWeekdayLabel(session.date)}  ${session.kind === 'rest' ? '休息' : session.summary}`);
+  return { ...card, badge: '已排课', statusTone: 'success', notes, buttonText: '查看训练计划', url: '/pages/training-plan/training-plan' };
 }

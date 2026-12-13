@@ -20,7 +20,7 @@ const INTENT_CONTEXT_MESSAGES = 10;
 
 /** 意图分类提示（导出供边界路由样本单测锁定；devops#587 增 custom_workout，devops#697 增 workout_manage）。 */
 export const ORCHESTRATOR_INTENT_PROMPT = `Analyze the user's utterance and classify their intent into one of the following categories. Only output the classification result in a structured format, without providing any answers or training advice.
-- "weekly_plan"：查看或调整某一周的训练计划
+- "weekly_plan"：查看、补排或调整某一周的训练计划
 - "master_plan"：制定或重新制定赛季 / 总体训练计划（生成一份完整的新计划）
 - "race_strategy"：为一场具体比赛制定或调整执行策略（分段配速、补给、赛道应对）
 - "custom_workout"：创建一次具体的训练课（用户给出组数/距离/配速/休息等课表结构，要生成可保存的单次训练课）；**修改某节已保存训练课的内容**（改组数/配速/时长等，含同时改日期的混合请求）也归这里
@@ -88,7 +88,7 @@ function readableAssignedSkills(
 
 export function getOrchestratorNode(
   modelConfig: ModelConfig,
-  routes: Partial<Record<IntentLabel, string>> = {},
+  routes: Partial<Record<IntentLabel | "next_week", string>> = {},
   skillPacks?: SkillPackReader,
 ): GraphNode<typeof AgentsState> {
   // 角色 yaml 固定 api_kind=chat-completions（DeepSeek），直接取 ChatOpenAI。
@@ -103,7 +103,14 @@ export function getOrchestratorNode(
 
   const node: GraphNode<typeof AgentsState> = async (state, invocation) => {
     const latest = state.messages.at(-1);
-    if (latest?.getType() === "human" && isRaceStrategyRequest(latest.content)) {
+    const request = latest?.getType() === "human" ? userMessageText(latest.content).trim() : "";
+    if (routes.next_week && isNextWeekRequest(request)) {
+      return new Command({
+        update: { intent: { intent: "weekly_plan" }, raceStrategy: null, activeSkill: null },
+        goto: routes.next_week,
+      });
+    }
+    if (request === RACE_STRATEGY_REQUEST) {
       return new Command({
         update: { intent: { intent: "race_strategy" }, raceStrategy: null, activeSkill: null },
         goto: routes.race_strategy ?? routes.other ?? END,
@@ -200,12 +207,13 @@ function undecidedClassification(): ReturnType<typeof IntentClassificationSchema
   return { success: false, error: undefined as never };
 }
 
-function isRaceStrategyRequest(content: unknown): boolean {
-  if (typeof content !== "string") return false;
-  if (content.trim() === RACE_STRATEGY_REQUEST) return true;
-  try {
-    return JSON.parse(content)?.message === RACE_STRATEGY_REQUEST;
-  } catch {
-    return false;
-  }
+function isNextWeekRequest(request: string): boolean {
+  const text = request
+    .replace(/\s/g, "")
+    .replace(/^(?:教练[，,]?)?(?:请|麻烦)?(?:帮我|给我|为我|我想|我要)?/, "")
+    .replace(/吧?[。！!]?$/, "");
+  return (
+    /^(?:生成|安排|制定|排|出)(?:一下|一份|个)?下(?:一)?(?:周|星期)的?(?:训练)?(?:课表|计划|课程|安排|课)$/.test(text) ||
+    /^下(?:一)?周排(?:一下)?课$/.test(text)
+  );
 }

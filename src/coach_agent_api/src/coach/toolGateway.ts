@@ -507,7 +507,7 @@ export class CoachToolGateway implements ActivityFeelWriter {
 
   private getMasterPlan: DataProvider["getMasterPlan"] = async (user, asof) => (await this.getMasterPlanMetadataForDate(user, asof))?.content ?? null;
 
-  private getMasterPlanMetadataForDate: DataProvider["getMasterPlanMetadataForDate"] = async (user, asof) => {
+  readonly getMasterPlanMetadataForDate: DataProvider["getMasterPlanMetadataForDate"] = async (user, asof) => {
     const row = z
       .object({ planId: z.string(), revision: z.number().int().nullable(), status: z.string(), content: z.record(z.string(), z.unknown()) })
       .nullable()
@@ -556,7 +556,7 @@ export class CoachToolGateway implements ActivityFeelWriter {
     return { ...row, race_name: row.race_name ?? "", target_finish_time: row.target_finish_time ?? "" };
   };
 
-  private getWeeklyPlan: DataProvider["getWeeklyPlan"] = async (user, weekName) => {
+  readonly getWeeklyPlan: DataProvider["getWeeklyPlan"] = async (user, weekName) => {
     return z
       .record(z.string(), z.unknown())
       .nullable()

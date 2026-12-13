@@ -1,6 +1,7 @@
 import {
   type ActivityFeelWriter,
   type CoachAgentConfig,
+  type CoachAgentOptions,
   createCoachAgent,
   type DataProvider,
   getAgentConfig,
@@ -114,11 +115,12 @@ export class CoachInvokerImpl implements CoachInvoker {
     };
   }
 
-  public async initialize(): Promise<void> {
+  public async initialize(requestNextWeek?: CoachAgentOptions["requestNextWeek"]): Promise<void> {
     const coach = await createCoachAgent(this.dataProvider, this.coachConfig, {
       checkpointer: this.persistence.checkpointer,
       store: this.persistence.store,
       raceTargetGateway: this.persistence.threadRaceTargets,
+      ...(requestNextWeek ? { requestNextWeek } : {}),
       ...(this.activityFeelWriter ? { activityFeelWriter: this.activityFeelWriter } : {}),
       ...(this.skillPacks ? { skillPacks: this.skillPacks } : {}),
       ...(this.packToolGateway ? { packToolGateway: this.packToolGateway } : {}),

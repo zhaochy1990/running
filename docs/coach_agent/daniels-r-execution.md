@@ -11,14 +11,14 @@
 
 | 引擎 | 触发 | 是否需要用户同意 | 产物 |
 |---|---|---|---|
-| **滚动引擎**（自动） | 用户练到已生成课表的末周（或掉队），夜检自动投 `generate_rolling_block` | **不需要**——练到哪儿出哪儿是既定政策的推论，不是新决定 | 下一块（3+1）周课，直接落库 |
+| **滚动引擎**（自动） | 用户练到已生成课表的末周（或掉队），夜检或用户在教练对话中明确要求续排时投 `generate_rolling_block` | **不需要**——练到哪儿出哪儿是既定政策的推论，不是新决定 | 下一块（3+1）周课，直接落库 |
 | **调整引擎**（同意制） | 最近一个完整周练得偏离计划（超阈值），夜检建 pending 调整行 | **需要**——改的是「接下来练什么」的处方，用户先选原因、再看方案、可拒绝 | 调整后的剩余批次周课（用户接受才落库） |
 
 大白话：滚动是「照着既定剧本翻下一页」，自动；调整是「上周没按剧本走，要不要改后面的戏」，必须问过用户。
 
 - 滚动批窗判定（边界触发/掉队追赶/到赛周收口）：`coach_agent/src/graph/rolling/window.ts`（`evaluateRollingWindow`，与 worker rolling handler、夜检共享单源）。
 - 调整提案行生命周期（pending → accepted / dismissed / superseded）：`src/go/internal/storage/plan_adjustment_models.go`。
-- 聊天侧不再有周课生成路径（#858 PR-F 拍板）：周课统一由「master 首批物化 + 滚动」产出，聊天只读库讲解并引导建赛季计划（`coach_agent/src/agents/weekly_plan/agent.ts` + `WeeklyPlanPrompt`）。
+- 用户发送「帮我生成下周的课表」时，Coach 通过 Gateway 核实下周课表和激活计划。仅在下周缺课、未处于伤病模式且滚动窗口覆盖下周时，按夜检同一幂等键提交本批任务。已失败的任务允许当日再试一次。查询或调整已有安排不会触发续排。见 `src/coach_agent_api/src/coach/nextWeek.ts`。
 
 ## 2. 夜检时序与触发时机
 

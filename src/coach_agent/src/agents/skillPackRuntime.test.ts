@@ -562,8 +562,9 @@ function systemText(body: Record<string, unknown>): string {
   return (content as Array<{ text: string }>).map((block) => block.text).join("\n");
 }
 
-test("the QA prompt keeps its exact wording after its rules became shared blocks", () => {
-  assert.equal(createHash("sha256").update(QA_SUBAGENT_PROMPT).digest("hex"), "03b91cf396664bc05bc1e84636dd9659e8602d79ae78ec8b10f6b210138a47ac");
+test("the QA prompt directs next-week generation to the explicit Coach command", () => {
+  assert.match(QA_SUBAGENT_PROMPT, /帮我生成下周的课表/);
+  assert.equal(createHash("sha256").update(QA_SUBAGENT_PROMPT).digest("hex"), "97e27e9d9b46c1e308f9e410f3c265e312b67c19c933960206ab292ebb47b0d5");
 });
 
 test("a skill pack turn offers only the pack's read tools, sees completed turns and re-reads evidence this turn", async () => {
