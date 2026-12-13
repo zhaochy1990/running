@@ -155,9 +155,6 @@ export class CoachToolGateway implements ActivityFeelWriter {
     const output = await this.execute("get_activity_details", { labelId }, userId);
     if (output === null) return null;
     const row = z.object({ coach: activity }).parse(output).coach;
-    if (row.userId !== userId || row.labelId !== labelId) {
-      throw new Error("Gateway returned a different activity than requested");
-    }
     if (options?.excludeStrength && row.isStrength) return null;
     const { isStrength, date: rawDate, ...record } = row;
     const date = new Date(rawDate);
@@ -187,7 +184,6 @@ export class CoachToolGateway implements ActivityFeelWriter {
       );
       const rows = z.array(activity).max(activityPageSize).parse(output);
       for (const { date: raw, isStrength, kilometerSplits: _splits, ...row } of rows) {
-        if (row.userId !== user) throw new Error("Gateway returned another athlete's activity");
         const date = new Date(raw);
         activities.push({ ...row, date, shanghaiDay: shanghaiDay(date), ...(isStrength ? { isStrength: true } : {}) });
       }
@@ -672,6 +668,17 @@ export class CoachToolGateway implements ActivityFeelWriter {
       throw new Error(`Gateway returned a different tool contract for ${tool}`);
     }
     attempt.call_id = result.call_id;
+    if (tool === "get_activity_details" && result.output !== null) {
+      const { coach } = z.object({ coach: activity.pick({ userId: true, labelId: true }) }).parse(result.output);
+      if (coach.userId !== turn.userId || coach.labelId !== input.labelId) throw new Error("Gateway returned a different activity than requested");
+    }
+    if (tool === "get_activities_by_date_range") {
+      const rows = z
+        .array(activity.pick({ userId: true }))
+        .max(activityPageSize)
+        .parse(result.output);
+      if (rows.some((row) => row.userId !== turn.userId)) throw new Error("Gateway returned another athlete's activity");
+    }
     attempt.outcome = result.outcome;
     if (result.data_source_id !== undefined) attempt.data_source_id = result.data_source_id;
     if (result.data_source_version !== undefined) attempt.data_source_version = result.data_source_version;

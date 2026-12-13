@@ -211,3 +211,31 @@ test("a contract response that does not match the requested pins is refused", as
     /Gateway returned different tool contracts/,
   );
 });
+
+test("mismatched activity evidence is rejected before the skill can retain it or render a card", async () => {
+  const gateway = new CoachToolGateway(
+    { baseUrl: "http://stride-gateway:8080", token: "fixture", versions: {} },
+    async (_url, init) => {
+      const { tool_id, tool_version, input } = JSON.parse(String(init?.body));
+      const row = gatewayActivityRow("label-a", input.labelId === "label-b" ? athlete : otherAthlete);
+      const output = tool_id === "get_activity_details" ? { coach: row } : [row];
+      return Response.json({ call_id: "wrong", tool_id, tool_version, outcome: "ok", output_validation: "valid", output });
+    },
+  );
+  const pack = new ActiveSkillPack(packSnapshot(), "b".repeat(64));
+  const provider = gateway.bindDataProvider({} as DataProvider);
+  await gateway.runForTurn(turn(athlete, "mismatch"), () =>
+    runWithSkillPack(pack, async () => {
+      await assert.rejects(provider.getActivityDetail(athlete, "label-a"), /different activity/);
+      await assert.rejects(provider.getActivityDetail(athlete, "label-b"), /different activity/);
+      await assert.rejects(provider.getActivitySummariesByDateRange(athlete, "2026-12-06", "2026-12-06"), /another athlete/);
+    }),
+  );
+  assert.equal(pack.calls.length, 3);
+  assert.equal(pack.evidenceStatus("get_activity_details"), "failed");
+  for (const call of pack.calls) {
+    assert.equal(call.outcome, "failed");
+    assert.equal(pack.outputOf(call), undefined);
+    assert.equal(call.call_id, "wrong");
+  }
+});
