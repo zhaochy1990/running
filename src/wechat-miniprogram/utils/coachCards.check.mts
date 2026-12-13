@@ -445,6 +445,7 @@ console.log('coachCards.check passed');
 const weeklyJob = { $type: 'weekly-plan-job', data: { job_id: 'job-42', week_start: '2026-12-14' } };
 const weeklyCard = buildCoachCard(weeklyJob, undefined);
 if (!weeklyCard) throw new Error('missing weekly card');
+eq(weeklyCard.meta, '按当前训练计划整批排课', '明示整批排课');
 eq(weeklyCard.subtitle, '12月14日 — 12月20日', '周课表日期');
 eq(buildCoachCard({ ...weeklyJob, data: { ...weeklyJob.data, week_start: '2026-12-15' } }, undefined), null, '只接受周一');
 eq(buildCoachCard({ ...weeklyJob, data: { ...weeklyJob.data, job_id: '../bad' } }, undefined), null, '拒绝异常任务标识');

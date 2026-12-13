@@ -1138,6 +1138,7 @@ test("下周排课经 Gateway 读取已激活半马计划，和夜检共用任�
     weekly_docs: [],
   };
   const jobs: PlanJob[] = [];
+  let currentPlan = planId;
   let injured = false;
   const stack = await startStack({
     intent: "weekly_plan",
@@ -1151,8 +1152,8 @@ test("下周排课经 Gateway 读取已激活半马计划，和夜检共用任�
       },
       async listWeeklyPlanWeeks(user, master) {
         assert.equal(user, athleteA);
-        assert.equal(master, planId);
-        return [{ week_start: "2026-12-07", master_plan_id: planId, revision: 1 }];
+        assert.equal(master, currentPlan);
+        return [{ week_start: "2026-12-07", master_plan_id: master, revision: 1 }];
       },
     },
     planJobs: {
@@ -1186,7 +1187,7 @@ test("下周排课经 Gateway 读取已激活半马计划，和夜检共用任�
   assert.deepEqual(stack.legacyReads, []);
   assert.equal(stack.llmRequests.length, 0);
   assert.equal(jobs[0]?.jobType, "generate_rolling_block");
-  assert.equal(jobs[0]?.idempotencyKey, `rolling:${athleteA}:2:20261213`);
+  assert.equal(jobs[0]?.idempotencyKey, `rolling:${athleteA}:${planId}:2:20261213`);
   assert.equal(JSON.parse(jobs[0]!.inputJson).master_plan_id, planId);
   assert.deepEqual((await send("week")).card, card);
   assert.equal(stack.gateway.calls.length, 2);
@@ -1218,4 +1219,9 @@ test("下周排课经 Gateway 读取已激活半马计划，和夜检共用任�
   jobs[1]!.status = "done";
   assert.match(String((await send("noop")).message), /还没查到/);
   assert.equal(jobs.length, 2);
+
+  currentPlan = "11111111-2222-3333-4444-555555555555";
+  stack.gateway.masterPlan = { ...active, planId: currentPlan, content: { ...content, master_plan_id: currentPlan } };
+  assert.deepEqual((await send("replaced")).card, { ...card, data: { ...card.data, job_id: "job-2" } });
+  assert.equal(JSON.parse(jobs[2]!.inputJson).master_plan_id, currentPlan);
 });

@@ -82,7 +82,7 @@ function weekRows(...weekStarts: string[]): WeeklyPlanWeekRow[] {
   return weekStarts.map((week_start) => ({ week_start, master_plan_id: CONTENT_MASTER_ID, revision: 1 }));
 }
 
-test("判定：边界触发 → generate_rolling_block，幂等键=rolling:{userId}:{startWeek}:{yyyyMMdd}", () => {
+test("判定：边界触发 → generate_rolling_block，幂等键=rolling:{userId}:{masterId}:{startWeek}:{yyyyMMdd}", () => {
   const plan = scanPlan();
   const decision = judgeUserScan({
     plan,
@@ -95,7 +95,7 @@ test("判定：边界触发 → generate_rolling_block，幂等键=rolling:{user
   assert.equal(decision.actions.length, 1);
   const action = decision.actions[0]!;
   assert.equal(action.kind, "rolling");
-  assert.equal(action.idempotencyKey, `rolling:${USER_ID}:7:20260914`);
+  assert.equal(action.idempotencyKey, `rolling:${USER_ID}:${CONTENT_MASTER_ID}:7:20260914`);
   assert.equal(action.input.master_plan_id, CONTENT_MASTER_ID);
   // 偏差侧：无周行 → 不触发（note 说明）
   assert.equal(decision.deviation, null);
@@ -322,7 +322,7 @@ test("编排：边界+偏差同发（两 job），汇总计数与幂等键落账
   assert.deepEqual(summary.skipped, []);
   assert.equal(enqueuer.calls.length, 2);
   assert.equal(enqueuer.calls[0]?.jobType, "generate_rolling_block");
-  assert.equal(enqueuer.calls[0]?.idempotencyKey, `rolling:${USER_ID}:7:20260914`);
+  assert.equal(enqueuer.calls[0]?.idempotencyKey, `rolling:${USER_ID}:${CONTENT_MASTER_ID}:7:20260914`);
   assert.equal(enqueuer.calls[1]?.jobType, "generate_adjustment");
   const adjustInput = JSON.parse(enqueuer.calls[1]!.inputJson) as { create_pending?: boolean; reason?: string };
   assert.equal(adjustInput.create_pending, true);

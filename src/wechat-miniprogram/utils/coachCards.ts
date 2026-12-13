@@ -295,6 +295,7 @@ export function buildCoachCard(card: unknown, target: CoachSessionTarget | undef
       type: wire.$type,
       icon: '/assets/icons/calendar_month.svg',
       title: '周课表',
+      meta: '按当前训练计划整批排课',
       subtitle: `${shanghaiMonthDayLabel(start)} — ${shanghaiMonthDayLabel(shanghaiShiftDays(start, 6))}`,
       badge: '已提交',
       buttonText: '查看排课进度',
