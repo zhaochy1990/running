@@ -2,7 +2,11 @@ import { SystemMessage, ToolMessage } from "@langchain/core/messages";
 import { Command, END, type GraphNode } from "@langchain/langgraph";
 import { buildChatModel, getLogger } from "@stride/common";
 import type { ModelConfig } from "../config/config.js";
-import { normalizeMessageContent } from "./messages.js";
+import { type ActiveSkill, type SkillPackReader, skillBindingSchema } from "../skills-runtime/activePack.js";
+import type { SkillSnapshot } from "../skills-runtime/trial.js";
+import { completedTurns, normalizeMessageContent, userMessageText } from "./messages.js";
+import { readableSkillChain } from "./qa/skillPackTools.js";
+import { createSkillSelector, type SkillCatalogEntry } from "./qa/skillSelector.js";
 import { RACE_STRATEGY_REQUEST } from "./race_strategy/handoff.js";
 import { type AgentsState, IntentClassificationSchema, type IntentLabel } from "./state.js";
 
@@ -16,7 +20,7 @@ const INTENT_CONTEXT_MESSAGES = 10;
 
 /** 意图分类提示（导出供边界路由样本单测锁定；devops#587 增 custom_workout，devops#697 增 workout_manage）。 */
 export const ORCHESTRATOR_INTENT_PROMPT = `Analyze the user's utterance and classify their intent into one of the following categories. Only output the classification result in a structured format, without providing any answers or training advice.
-- "weekly_plan"：查看或调整某一周的训练计划
+- "weekly_plan"：查看、补排或调整某一周的训练计划
 - "master_plan"：制定或重新制定赛季 / 总体训练计划（生成一份完整的新计划）
 - "race_strategy"：为一场具体比赛制定或调整执行策略（分段配速、补给、赛道应对）
 - "custom_workout"：创建一次具体的训练课（用户给出组数/距离/配速/休息等课表结构，要生成可保存的单次训练课）；**修改某节已保存训练课的内容**（改组数/配速/时长等，含同时改日期的混合请求）也归这里
@@ -59,7 +63,34 @@ export const ORCHESTRATOR_INTENT_PROMPT = `Analyze the user's utterance and clas
 Provide classification including intent. Respond with a single JSON object: {"intent": "<label>"}.
         `;
 
-export function getOrchestratorNode(modelConfig: ModelConfig, routes: Partial<Record<IntentLabel, string>> = {}): GraphNode<typeof AgentsState> {
+function readableAssignedSkills(
+  invocation: { metadata?: unknown; context?: unknown } | undefined,
+  reader?: SkillPackReader,
+): Promise<SkillSnapshot[]> | undefined {
+  if (!reader) return undefined;
+  const metadata = invocation?.metadata as { skill_binding?: unknown } | undefined;
+  const binding = skillBindingSchema.safeParse(metadata?.skill_binding);
+  if (!binding.success) return undefined;
+  const context = invocation?.context as { target?: unknown; reviewContext?: unknown } | undefined;
+  if (context?.target || context?.reviewContext) return undefined;
+  return Promise.all(
+    binding.data.skills.map(async (skill) => {
+      try {
+        const root = await reader.read(skill.id, skill.version);
+        return (await readableSkillChain(reader, root))?.[0];
+      } catch (error) {
+        logger.warn({ skill, error }, "orchestrator: could not read an assigned skill; leaving it out of this turn");
+        return undefined;
+      }
+    }),
+  ).then((snapshots) => snapshots.filter((snapshot): snapshot is SkillSnapshot => snapshot !== undefined));
+}
+
+export function getOrchestratorNode(
+  modelConfig: ModelConfig,
+  routes: Partial<Record<IntentLabel | "next_week", string>> = {},
+  skillPacks?: SkillPackReader,
+): GraphNode<typeof AgentsState> {
   // 角色 yaml 固定 api_kind=chat-completions（DeepSeek），直接取 ChatOpenAI。
   const model = buildChatModel(modelConfig);
   // DeepSeek Chat Completions 两条结构化路都不可靠：response_format json_schema
@@ -68,12 +99,20 @@ export function getOrchestratorNode(modelConfig: ModelConfig, routes: Partial<Re
   // undefined，该轮分类必挂兜底（10-20 生产实证：追问轮连挂两次掉 qa）。所以
   // 走 JSON mode（json_object 只保证合法 JSON 文本）+ 本地 zod 硬校验。
   const prompt = ORCHESTRATOR_INTENT_PROMPT;
+  const selectSkill = skillPacks ? createSkillSelector(modelConfig) : undefined;
 
-  const node: GraphNode<typeof AgentsState> = async (state) => {
+  const node: GraphNode<typeof AgentsState> = async (state, invocation) => {
     const latest = state.messages.at(-1);
-    if (latest?.getType() === "human" && isRaceStrategyRequest(latest.content)) {
+    const request = latest?.getType() === "human" ? userMessageText(latest.content).trim() : "";
+    if (routes.next_week && isNextWeekRequest(request)) {
       return new Command({
-        update: { intent: { intent: "race_strategy" }, raceStrategy: null },
+        update: { intent: { intent: "weekly_plan" }, raceStrategy: null, activeSkill: null },
+        goto: routes.next_week,
+      });
+    }
+    if (request === RACE_STRATEGY_REQUEST) {
+      return new Command({
+        update: { intent: { intent: "race_strategy" }, raceStrategy: null, activeSkill: null },
         goto: routes.race_strategy ?? routes.other ?? END,
       });
     }
@@ -82,29 +121,59 @@ export function getOrchestratorNode(modelConfig: ModelConfig, routes: Partial<Re
     // (追问延续的先验：上一轮已进入某任务的对话，本轮更可能是延续而非换题；
     // 首轮 intent 为 null 落 "other") instead of crashing the graph on the
     // strict `intent` channel.
-    let parsed: ReturnType<typeof IntentClassificationSchema.safeParse> = { success: false, error: undefined as never };
+    let parsed = undecidedClassification();
+    const assignedSkills = readableAssignedSkills(invocation, skillPacks);
+    let activeSkill: ActiveSkill | null = null;
+    let llmCalls = 1;
     try {
-      // devops#833：存量 checkpoint 里 responses API 落下的数组 content 消息会被
-      // langchain 原样回传，DeepSeek 格式模仿破坏 json_object 约束（纯空白输出）。
-      // 分类输入在此归一化——只影响本次调用，不改写 checkpoint。
-      // devops#834（10-29 二次取证修正根因）：深会话里大量教练风格 assistant 长文
-      // 会把开头的分类 system 指令稀释，deepseek-flash 跟上下文继续扮演教练
-      // （输出教练文本或纯空白），json_object 失效 → decode 挂 fallback 锁旧意图。
-      // E6 裁剪到最近 N 条（实证 in=4,128 tokens，全量 31k 省 87%）+ E5 分类指令
-      // 移到消息序列末尾抗指令稀释——两臂在污染会话上各自实证 4/4 恢复，
-      // 叠加形态 = 裁剪后的消息 + 末位 system。
-      let history = state.messages.slice(-INTENT_CONTEXT_MESSAGES).map(normalizeMessageContent);
-      // 裁剪边界若切进上一轮工具块（AIMessage(tool_calls) 在窗外、其 ToolMessage
-      // 成为窗口首条），孤儿 tool 消息会被 DeepSeek 400 拒收，分类挂 fallback 锁
-      // 旧意图——恰是本票要修的症状。丢弃头部孤儿 ToolMessage；AIMessage(tool_calls)
-      // 落在窗口内时其后继 tool 响应必同在窗口，不会产生悬挂 tool_calls。
-      while (history.length > 0 && history[0] instanceof ToolMessage) {
-        history = history.slice(1);
-      }
-      const raw = await model.invoke([...history, new SystemMessage(prompt)], {
-        response_format: { type: "json_object" },
-      });
-      parsed = IntentClassificationSchema.safeParse(JSON.parse(raw.text));
+      const classify = async () => {
+        // devops#833：存量 checkpoint 里 responses API 落下的数组 content 消息会被
+        // langchain 原样回传，DeepSeek 格式模仿破坏 json_object 约束（纯空白输出）。
+        // 分类输入在此归一化——只影响本次调用，不改写 checkpoint。
+        // devops#834（10-29 二次取证修正根因）：深会话里大量教练风格 assistant 长文
+        // 会把开头的分类 system 指令稀释，deepseek-flash 跟上下文继续扮演教练
+        // （输出教练文本或纯空白），json_object 失效 → decode 挂 fallback 锁旧意图。
+        // E6 裁剪到最近 N 条（实证 in=4,128 tokens，全量 31k 省 87%）+ E5 分类指令
+        // 移到消息序列末尾抗指令稀释——两臂在污染会话上各自实证 4/4 恢复，
+        // 叠加形态 = 裁剪后的消息 + 末位 system。
+        let history = state.messages.slice(-INTENT_CONTEXT_MESSAGES).map(normalizeMessageContent);
+        // 裁剪边界若切进上一轮工具块（AIMessage(tool_calls) 在窗外、其 ToolMessage
+        // 成为窗口首条），孤儿 tool 消息会被 DeepSeek 400 拒收，分类挂 fallback 锁
+        // 旧意图——恰是本票要修的症状。丢弃头部孤儿 ToolMessage；AIMessage(tool_calls)
+        // 落在窗口内时其后继 tool 响应必同在窗口，不会产生悬挂 tool_calls。
+        while (history.length > 0 && history[0] instanceof ToolMessage) {
+          history = history.slice(1);
+        }
+        const raw = await model.invoke([...history, new SystemMessage(prompt)], {
+          response_format: { type: "json_object" },
+        });
+        parsed = IntentClassificationSchema.safeParse(JSON.parse(raw.text));
+      };
+      const choose = async () => {
+        if (!assignedSkills || !selectSkill) return;
+        const snapshots = await assignedSkills;
+        if (!snapshots.length) return;
+        llmCalls += 1;
+        const catalog: SkillCatalogEntry[] = snapshots.map(({ skill_id, name, summary, scenarios }) => ({
+          skill_id,
+          name,
+          summary,
+          ...(scenarios?.length ? { scenarios } : {}),
+        }));
+        const selected = await selectSkill({
+          catalog,
+          question: userMessageText(latest?.content).trim(),
+          recent: completedTurns(state.messages, 3),
+        });
+        const snapshot = selected ? snapshots.find((item) => item.skill_id === selected) : undefined;
+        if (snapshot?.version !== undefined) activeSkill = { skill_id: snapshot.skill_id, version: snapshot.version, digest: snapshot.digest };
+      };
+      await Promise.all([
+        classify(),
+        choose().catch((error) => {
+          logger.warn({ error }, "orchestrator: skill selection failed; answering without a skill pack");
+        }),
+      ]);
     } catch (error) {
       logger.warn({ error }, "orchestrator: intent decode failed");
     }
@@ -113,9 +182,10 @@ export function getOrchestratorNode(modelConfig: ModelConfig, routes: Partial<Re
     if (!parsed.success) {
       logger.warn({ fallback: classification }, "orchestrator: intent classification failed; keeping previous intent");
     }
+    if (classification.intent !== "training_question") activeSkill = null;
     const msg = state.messages.at(-1)?.content ?? "";
 
-    logger.info({ classification, input: msg }, "orchestrator: classified intent.");
+    logger.info({ classification, skill: activeSkill, input: msg }, "orchestrator: classified intent.");
     // Route inside the node via Command goto — the graph injects the
     // intent→node table; unrouted intents fall through to the `other` node
     // (which produces a reply) and only hit END when no `other` route exists.
@@ -125,7 +195,7 @@ export function getOrchestratorNode(modelConfig: ModelConfig, routes: Partial<Re
     // checkpointed state (a later plain-text turn must not re-persist the old
     // draft over the runner's manual edits).
     return new Command({
-      update: { intent: classification, llmCalls: 1, raceStrategy: null },
+      update: { intent: classification, llmCalls, raceStrategy: null, activeSkill },
       goto,
     });
   };
@@ -133,12 +203,17 @@ export function getOrchestratorNode(modelConfig: ModelConfig, routes: Partial<Re
   return node;
 }
 
-function isRaceStrategyRequest(content: unknown): boolean {
-  if (typeof content !== "string") return false;
-  if (content.trim() === RACE_STRATEGY_REQUEST) return true;
-  try {
-    return JSON.parse(content)?.message === RACE_STRATEGY_REQUEST;
-  } catch {
-    return false;
-  }
+function undecidedClassification(): ReturnType<typeof IntentClassificationSchema.safeParse> {
+  return { success: false, error: undefined as never };
+}
+
+function isNextWeekRequest(request: string): boolean {
+  const text = request
+    .replace(/\s/g, "")
+    .replace(/^(?:教练[，,]?)?(?:请|麻烦)?(?:帮我|给我|为我|我想|我要)?/, "")
+    .replace(/吧?[。！!]?$/, "");
+  return (
+    /^(?:生成|安排|制定|排|出)(?:一下|一份|个)?下(?:一)?(?:周|星期)的?(?:训练)?(?:课表|计划|课程|安排|课)$/.test(text) ||
+    /^下(?:一)?周排(?:一下)?课$/.test(text)
+  );
 }

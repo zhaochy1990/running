@@ -16,6 +16,7 @@ import { createActivityFeelWriter } from "./coach/activityFeelWriter.js";
 import { CoachInvokerImpl } from "./coach/coachInvoker.js";
 import { createAuthOpenidResolver } from "./coach/lotteryOpenid.js";
 import { createLotterySyncTrigger } from "./coach/lotterySyncTrigger.js";
+import { requestNextWeek } from "./coach/nextWeek.js";
 import { createRollingScanRunner } from "./coach/rollingScan.js";
 import { CoachToolGateway } from "./coach/toolGateway.js";
 import type { ApiConfig } from "./dto/config.js";
@@ -55,15 +56,26 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
   const planJobQueue = await PlanJobQueue.connectWithRetry(apiConfig.planJobs.amqpUrl);
   let planJobPublisher: RabbitPublisher | undefined;
   try {
-    persistence = await createPersistence(apiConfig.persistenceDatabase, { turnLockWaitSeconds: apiConfig.turnLock.waitSeconds });
+    const qaSkills = apiConfig.qaSkills;
+    persistence = await createPersistence(apiConfig.persistenceDatabase, {
+      turnLockWaitSeconds: apiConfig.turnLock.waitSeconds,
+      ...(qaSkills ? { skillBindings: { resolve: async () => ({ version: qaSkills.version, skills: qaSkills.skills }) } } : {}),
+    });
     // #585：master-plan 生成不落库，卡片带 content+apply_token 由用户「应用」
     // 时落库——coach 侧计划写依赖清零。
     const gateway = apiConfig.toolGateway ? new CoachToolGateway(apiConfig.toolGateway) : undefined;
     const gatewayVersions = apiConfig.toolGateway?.versions;
     const coachData = gateway?.bindDataProvider(dataProvider) ?? dataProvider;
     const feelWriter = gateway && gatewayVersions?.set_activity_feel ? gateway : createActivityFeelWriter(apiConfig.goApi);
-    const coachInvoker = new CoachInvokerImpl(coachData, coachConfig, persistence, feelWriter, gateway);
-    await coachInvoker.initialize();
+    const coachInvoker = new CoachInvokerImpl(
+      coachData,
+      coachConfig,
+      persistence,
+      feelWriter,
+      gateway,
+      gateway && qaSkills ? gateway.skillReader() : undefined,
+      gateway && qaSkills ? gateway.packGateway() : undefined,
+    );
 
     // Deterministic plan-job enqueue (ADR 0030): store-first via the worker's
     // domain engine. The store is the Go job API (ADR 0033) — Go owns the `jobs`
@@ -93,6 +105,9 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
       },
     };
 
+    const weeklyPlans = new GoWeeklyPlanClient(apiConfig.goApi.baseUrl, apiConfig.goApi.internalToken);
+    await coachInvoker.initialize(gateway ? (userId, day) => requestNextWeek({ gateway, weeklyPlans, planJobs }, userId, day) : undefined);
+
     const jwtVerifier = createJwtVerifier({
       publicKeyPem: await resolvePublicKeyPem(apiConfig.auth),
       issuer: apiConfig.auth.issuer,
@@ -107,7 +122,7 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
         ? {
             scan: createRollingScanRunner({
               store: dataProvider,
-              weeklyPlans: new GoWeeklyPlanClient(apiConfig.goApi.baseUrl, apiConfig.goApi.internalToken),
+              weeklyPlans,
               enqueue: async (input) => {
                 const receipt = await enqueuePlanJob(input);
                 if (receipt.published) return "published";

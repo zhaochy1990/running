@@ -1,4 +1,4 @@
-import { type CoachRaceTargetRef, CoachTurnScope, Command, type RaceTargetBindingGateway } from "@stride/coach-agent";
+import { type CoachRaceTargetRef, CoachTurnScope, Command, type RaceTargetBindingGateway, type SkillBinding } from "@stride/coach-agent";
 import { getLogger } from "@stride/common";
 import { shanghaiDay, shanghaiIso } from "@stride/contract";
 import type { Hono } from "hono";
@@ -53,7 +53,7 @@ export function registerChatRoutes(app: Hono<AuthEnv>, dependencies: ChatDepende
       const response = await runTurn(dependencies, body.value, threadId, async (resumeFromCheckpoint, turn) => {
         const input = buildInput(body.value, resumeFromCheckpoint);
         const target = await resolveTarget(dependencies, body.value, threadId);
-        const config = buildConfig(body.value, userId, threadId, turn.fingerprint, target, strengthReviewRecordId);
+        const config = buildConfig(body.value, userId, threadId, turn, target, strengthReviewRecordId);
         const result = await dependencies.coach.invoke(input, config);
         return toPublicResponse(result);
       });
@@ -92,7 +92,7 @@ async function runTurn(
     clientTurnId: body.clientTurnId,
     fingerprint: dependencies.turnCoordinator.getFingerprint(body),
   };
-  return dependencies.turnCoordinator.run(turn, (resumeFromCheckpoint) => work(resumeFromCheckpoint, turn));
+  return dependencies.turnCoordinator.run(turn, (resumeFromCheckpoint, boundTurn) => work(resumeFromCheckpoint, boundTurn));
 }
 
 /**
@@ -141,7 +141,7 @@ async function streamChat(
     const response = await runTurn(dependencies, body, threadId, async (resumeFromCheckpoint, turn) => {
       const input = buildInput(body, resumeFromCheckpoint);
       const target = await resolveTarget(dependencies, body, threadId);
-      const config = buildConfig(body, userId, threadId, turn.fingerprint, target, strengthReviewRecordId);
+      const config = buildConfig(body, userId, threadId, turn, target, strengthReviewRecordId);
       const run = await dependencies.coach.streamEvents(input, config);
       return await collectCoachStream(run, emitStreamEvent);
     });
@@ -194,10 +194,11 @@ function buildConfig(
   body: ChatRequest,
   userId: string,
   threadId: string,
-  fingerprint: string,
+  turn: TurnRequest,
   target: Record<string, unknown> | CoachRaceTargetRef | undefined,
   strengthReviewRecordId?: string,
 ): Record<string, unknown> {
+  const binding: SkillBinding | undefined = turn.binding;
   return {
     context: {
       userId,
@@ -214,7 +215,8 @@ function buildConfig(
     },
     metadata: {
       client_turn_id: body.clientTurnId,
-      turn_fingerprint: fingerprint,
+      turn_fingerprint: turn.fingerprint,
+      ...(binding ? { skill_binding: binding } : {}),
     },
   };
 }

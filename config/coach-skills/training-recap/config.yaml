@@ -1,0 +1,12 @@
+name: 训练小结
+summary: 把一次跑步复盘和一段时间内的训练负荷、恢复情况合成一份小结。
+scenarios:
+  - 一次跑步的复盘，并结合恢复、负荷或训练状态
+  - 训练总结或训练小结
+skill_dependencies:
+  - id: run-review
+    version: 1
+  - id: training-status
+    version: 2
+output_cards:
+  - skill-pack-results

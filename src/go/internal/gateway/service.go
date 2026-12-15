@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -69,11 +70,13 @@ type CoachContext struct {
 }
 
 type CoachRequest struct {
-	ToolID      string         `json:"tool_id"`
-	ToolVersion uint64         `json:"tool_version"`
-	Input       map[string]any `json:"input"`
-	ContextRef  CoachContext   `json:"context_ref"`
-	TurnID      string         `json:"turn_id"`
+	ToolID       string         `json:"tool_id"`
+	ToolVersion  uint64         `json:"tool_version"`
+	Input        map[string]any `json:"input"`
+	ContextRef   CoachContext   `json:"context_ref"`
+	TurnID       string         `json:"turn_id"`
+	SkillID      string         `json:"skill_id,omitempty"`
+	SkillVersion uint64         `json:"skill_version,omitempty"`
 }
 
 type Confirmation struct {
@@ -98,6 +101,8 @@ type execution struct {
 	TrialRequest
 	actor, turnID, entryPoint, asof string
 	sourceVersion                   uint64
+	skillID                         string
+	skillVersion                    uint64
 }
 
 func (s *Service) execute(ctx context.Context, request execution) (result, int) {
@@ -105,6 +110,7 @@ func (s *Service) execute(ctx context.Context, request execution) (result, int) 
 		ID: uuid.NewString(), ToolID: request.ToolID, ToolVersion: request.ToolVersion,
 		DraftRevision: request.DraftRevision, DataSourceID: request.DataSourceID,
 		EntryPoint: request.entryPoint, ActorID: request.actor, TurnID: request.turnID,
+		SkillID: request.skillID, SkillVersion: request.skillVersion,
 		StartedAt: time.Now().UTC(), Outcome: "started", Validation: "not_checked",
 	}
 	if err := s.store.StartGatewayCall(ctx, call); err != nil {
@@ -132,6 +138,17 @@ func (s *Service) execute(ctx context.Context, request execution) (result, int) 
 func (s *Service) run(ctx context.Context, req execution, call storage.GatewayCall) (result, int) {
 	if req.entryPoint == "coach" && (req.ToolVersion == 0 || s.config.CoachVersions[req.ToolID] != req.ToolVersion) {
 		return rejected(call, 403, "forbidden", "tool version is not granted to Coach")
+	}
+	if req.entryPoint == "coach" && req.skillID != "" {
+		skill, err := s.readPublishedSkill(ctx, req.skillID, req.skillVersion)
+		if err != nil {
+			return rejectedLookup(call, err, "skill_version_not_found")
+		}
+		if !slices.ContainsFunc(skill.Dependencies, func(dependency skillDependency) bool {
+			return dependency.ToolID == req.ToolID && dependency.Version == req.ToolVersion && dependency.Available
+		}) {
+			return rejected(call, 403, "forbidden", "tool is not declared by the skill")
+		}
 	}
 	userID, ok := req.Context["user_id"].(string)
 	parsedUser, err := uuid.Parse(userID)

@@ -1,20 +1,7 @@
-// 赛季计划 job 卡（#1024 R3）——聊天流里的本地进度 / 结果 / 失败卡。
-//
-// 数据来自 coach 页的 plan-jobs 轮询（服务端为真源）；本组件只负责展示：
-//   running  平滑进度条（utils/planJobProgress 的 R3 引擎：阶段预估匀速
-//            推进 + 真实锚点提前跳上 / 迟到停住）+ 阶段清单
-//   done     结果卡（标题/日期/周数/峰值 + 查看完整计划 / 修改目标）
-//   failed   失败卡（请求已保留 + 重试 / 修改目标）
-//
-// 事件：
-//   bindretry  无 detail   重试同一 idempotency_key 的投递
-//   bindview   无 detail   查看完整计划（父页拉 job 结果 → 预览页）
-//   bindedit   无 detail   修改目标（父页回表单卡重填）
-
 import { PLAN_JOB_PHASES, phaseIndexForStage, phaseStates, planJobTrack, type PlanJobPhaseState } from '../../utils/planJobProgress';
+import type { CoachCardMetric } from '../../utils/coachCards';
 import type { PlanJobCardView } from '../../utils/planJobCards';
 
-/** 进度补帧间隔：轮询 2.5s 之间匀速补帧，120ms 一帧（约 8fps，够顺滑且省 setData）。 */
 const TICK_MS = 120;
 
 interface PhaseRow {
@@ -25,7 +12,6 @@ interface PhaseRow {
 
 interface JobCardData {
   status: PlanJobCardView['status'];
-  /** 当前展示阶段序号（1 起，用于「第 N 步 · 共 5 步」）。 */
   stepIndex: number;
   totalSteps: number;
   percent: number;
@@ -33,12 +19,12 @@ interface JobCardData {
   phaseRows: PhaseRow[];
   title: string;
   subtitle: string;
-  /** 进度卡标题（带计划名，如「正在为你生成无锡马拉松250的备赛计划」）。 */
-  planTitle: string;
-  /** 提交信息摘要行（项目/日期/目标/每周天数）。 */
-  requestSummary: string;
+  badge: string;
+  statusTone: 'accent' | 'success' | 'warning';
+  metrics: CoachCardMetric[];
+  primaryText: string;
+  secondaryText: string;
   applied: boolean;
-  /** 网络持续失败，轮询暂停（显示「轻触恢复」）。 */
   paused: boolean;
 }
 
@@ -46,7 +32,6 @@ type JobCardProps = {
   job: { type: ObjectConstructor; value: PlanJobCardView | null };
 };
 
-/** 实例字段（非渲染数据）：补帧定时器挂 this 上，卸载/切卡即清。 */
 interface JobCardInstance {
   _timer: number | null;
 }
@@ -56,9 +41,8 @@ type JobCardMethods = {
   stopTicker(): void;
   tick(): void;
   syncFromJob(): void;
-  onRetryTap(): void;
-  onViewTap(): void;
-  onEditTap(): void;
+  onPrimaryTap(): void;
+  onSecondaryTap(): void;
   onResumeTap(): void;
 };
 
@@ -81,8 +65,11 @@ Component<JobCardData, JobCardProps, JobCardMethods, [], JobCardInstance>({
     phaseRows: phaseRows(0, false),
     title: '',
     subtitle: '',
-    planTitle: '',
-    requestSummary: '',
+    badge: '',
+    statusTone: 'accent',
+    metrics: [],
+    primaryText: '',
+    secondaryText: '',
     applied: false,
     paused: false,
   },
@@ -102,8 +89,6 @@ Component<JobCardData, JobCardProps, JobCardMethods, [], JobCardInstance>({
     },
   },
 
-  // 宿主页切走（tab 切换/navigateTo）只触发 page hide，不停的话 120ms 补帧
-  // 会在隐藏页上持续 setData；回来时按最新锚点重建。
   pageLifetimes: {
     hide() {
       this.stopTicker();
@@ -128,7 +113,6 @@ Component<JobCardData, JobCardProps, JobCardMethods, [], JobCardInstance>({
       }
     },
 
-    /** 每帧：预估轨道 + 服务端锚点 → 展示值；仅变化时 setData。 */
     tick() {
       const job = this.properties.job as PlanJobCardView | null;
       if (!job || job.status !== 'running') {
@@ -146,52 +130,79 @@ Component<JobCardData, JobCardProps, JobCardMethods, [], JobCardInstance>({
       this.setData({
         percent,
         stepIndex,
+        badge: `第 ${stepIndex} 步 · 共 ${PLAN_JOB_PHASES.length} 步`,
         holding: track.holding,
         phaseRows: phaseRows(track.phaseIndex, false),
       });
     },
 
-    /** 属性变更：done → 100% 全绿；failed → 冻结；running → 起补帧。 */
     syncFromJob() {
       const job = this.properties.job as PlanJobCardView | null;
       if (!job) return;
+      const metrics = Array.isArray(job.metrics) ? job.metrics : [];
       if (job.status === 'done') {
         this.stopTicker();
+        const applied = job.applied === true;
         this.setData({
           status: 'done',
           percent: 100,
           holding: false,
           phaseRows: phaseRows(0, true),
+          badge: applied ? '已启用' : '训练计划已生成',
+          statusTone: applied ? 'success' : 'accent',
           title: job.title ?? '训练计划已生成',
           subtitle: job.subtitle ?? '',
-          applied: job.applied === true,
+          metrics,
+          primaryText: '查看完整计划',
+          secondaryText: '修改目标',
+          applied,
           paused: false,
         });
         return;
       }
       if (job.status === 'failed') {
         this.stopTicker();
-        this.setData({ status: 'failed', holding: false, applied: false, paused: false });
+        this.setData({
+          status: 'failed',
+          holding: false,
+          badge: '未完成',
+          statusTone: 'warning',
+          title: '生成未能完成 · 请求已保留',
+          subtitle: '可以点重试重新提交，同一请求不会重复生成。',
+          metrics,
+          primaryText: '重试',
+          secondaryText: '修改目标',
+          applied: false,
+          paused: false,
+        });
         return;
       }
-      // running：标题带计划名 + 提交信息摘要（#1024 用户拍板）。
       this.setData({
-        planTitle: job.planTitle ?? '正在为你生成训练计划',
-        requestSummary: job.requestSummary ?? '',
+        status: 'running',
+        badge: `第 ${this.data.stepIndex} 步 · 共 ${PLAN_JOB_PHASES.length} 步`,
+        statusTone: 'accent',
+        title: job.planTitle ?? '正在为你生成训练计划',
+        subtitle: job.requestSummary ?? '目标、阶段安排与每周课表一次完成，约需 4–7 分钟。',
+        metrics,
+        primaryText: '',
+        secondaryText: '',
+        applied: false,
+        paused: job.pollPaused === true,
       });
-      this.setData({ status: 'running', title: '', subtitle: '', applied: false, paused: job.pollPaused === true });
       this.tick();
     },
 
-    onRetryTap() {
-      this.triggerEvent('retry');
+    onPrimaryTap() {
+      if (this.data.status === 'done') {
+        this.triggerEvent('view');
+        return;
+      }
+      if (this.data.status === 'failed') {
+        this.triggerEvent('retry');
+      }
     },
 
-    onViewTap() {
-      this.triggerEvent('view');
-    },
-
-    onEditTap() {
+    onSecondaryTap() {
       this.triggerEvent('edit');
     },
 

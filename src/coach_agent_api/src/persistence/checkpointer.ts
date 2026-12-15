@@ -19,7 +19,7 @@ import type {
   PendingWrite,
   RunnableConfig,
 } from "@stride/coach-agent";
-import { BaseCheckpointSaver, copyCheckpoint, getCheckpointId, WRITES_IDX_MAP } from "@stride/coach-agent";
+import { BaseCheckpointSaver, copyCheckpoint, getCheckpointId, skillBindingSchema, WRITES_IDX_MAP } from "@stride/coach-agent";
 import type { Pool, RowDataPacket } from "mysql2/promise";
 import { isStrengthReviewSession } from "../coach/strengthReviewSession.js";
 import { toPublicHistory, tryToPublicResponse } from "../publicResponse.js";
@@ -169,7 +169,8 @@ export class MySqlSaver extends BaseCheckpointSaver {
         };
       }
     }
-    return { kind: "incomplete", fingerprint };
+    const binding = skillBindingSchema.safeParse(newest.metadata.skill_binding);
+    return { kind: "incomplete", fingerprint, ...(binding.success ? { binding: binding.data } : {}) };
   }
 
   async *list(config: RunnableConfig, options?: CheckpointListOptions): AsyncGenerator<CheckpointTuple> {
@@ -215,13 +216,7 @@ export class MySqlSaver extends BaseCheckpointSaver {
     const parentId = (config.configurable?.checkpoint_id as string | undefined) ?? null;
 
     const [cType, cBytes] = await this.serde.dumpsTyped(copyCheckpoint(checkpoint));
-    const clientTurnId = config.metadata?.client_turn_id;
-    const turnFingerprint = config.metadata?.turn_fingerprint;
-    const durableMetadata: CheckpointMetadata<Record<string, unknown>> = {
-      ...metadata,
-      ...(typeof clientTurnId === "string" ? { client_turn_id: clientTurnId } : {}),
-      ...(typeof turnFingerprint === "string" ? { turn_fingerprint: turnFingerprint } : {}),
-    };
+    const durableMetadata = turnCheckpointMetadata(config, metadata);
     const [, durableMetadataBytes] = await this.serde.dumpsTyped(durableMetadata);
 
     await this.pool.execute(
@@ -323,6 +318,18 @@ export class MySqlSaver extends BaseCheckpointSaver {
     }
     return tuple;
   }
+}
+
+export function turnCheckpointMetadata(config: RunnableConfig, metadata: CheckpointMetadata): CheckpointMetadata<Record<string, unknown>> {
+  const clientTurnId = config.metadata?.client_turn_id;
+  const turnFingerprint = config.metadata?.turn_fingerprint;
+  const binding = skillBindingSchema.safeParse(config.metadata?.skill_binding);
+  return {
+    ...metadata,
+    ...(typeof clientTurnId === "string" ? { client_turn_id: clientTurnId } : {}),
+    ...(typeof turnFingerprint === "string" ? { turn_fingerprint: turnFingerprint } : {}),
+    ...(binding.success ? { skill_binding: binding.data } : {}),
+  };
 }
 
 function checkpointMessages(checkpoint: Checkpoint | undefined): unknown[] {

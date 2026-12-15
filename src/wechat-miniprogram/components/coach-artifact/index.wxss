@@ -1,0 +1,82 @@
+.ca-root {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.ca-pack-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10rpx;
+  margin-top: 18rpx;
+}
+
+.ca-pack-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12rpx;
+  padding: 14rpx 16rpx;
+  background: var(--color-bg-sunken);
+  border-radius: 14rpx;
+}
+
+.ca-pack-row__left {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.ca-pack-row__name {
+  font-size: 24rpx;
+  line-height: 32rpx;
+  font-weight: 600;
+  color: var(--color-text-primary);
+}
+
+.ca-pack-row__path {
+  margin-top: 4rpx;
+  font-size: 20rpx;
+  line-height: 28rpx;
+  color: var(--color-text-secondary);
+  word-break: break-all;
+}
+
+.ca-pack-row__right {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+
+.ca-pack-row__ver {
+  font-size: 20rpx;
+  line-height: 28rpx;
+  font-weight: 600;
+  color: var(--color-accent-deep);
+}
+
+.ca-pack-row__ev {
+  margin-top: 4rpx;
+  font-size: 20rpx;
+  line-height: 28rpx;
+  color: var(--color-text-secondary);
+}
+
+.ca-sub-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 16rpx;
+  margin-top: 18rpx;
+}
+
+.ca-sub-card {
+  width: 100%;
+}
+
+.ca-share-note {
+  margin-top: 16rpx;
+  font-size: 22rpx;
+  line-height: 32rpx;
+  color: var(--color-text-secondary);
+}

@@ -11,7 +11,7 @@
 
 import type { MasterPlanFormCard, Weekday } from '../services/master-plan';
 import type { MasterPlanJobRequest } from '../services/plan-jobs';
-import { shanghaiMonthDayLabel } from './coachCards';
+import { type CoachCardMetric, shanghaiMonthDayLabel } from './coachCards';
 import { PLAN_JOB_POLL_MS } from './planJobProgress';
 import { WEEKDAY_VALUES } from './weekday';
 
@@ -295,8 +295,8 @@ export interface PlanJobCardView {
   pollPaused?: boolean;
   /** 进度卡标题（带计划名，#1024 用户拍板：提交信息并进进度卡）。 */
   planTitle?: string;
-  /** 提交信息摘要行（项目/日期/目标/每周天数）。 */
   requestSummary?: string;
+  metrics?: CoachCardMetric[];
 }
 
 const JOB_KEY_PREFIX = 'plan-job:';
@@ -321,7 +321,30 @@ export function updatePlanJobRecord(jobId: string, patch: Partial<PlanJobRecord>
   return next;
 }
 
-/** 本地记录 → 卡片视图（applied/paused 由页面侧状态注入；纯函数）。 */
+export function planJobMetrics(request: MasterPlanJobRequest, subtitle?: string): CoachCardMetric[] {
+  const goal = request.goals[0];
+  const metrics: CoachCardMetric[] = [];
+  if (goal?.race_date) {
+    metrics.push({ label: '比赛日', value: goal.race_date });
+  }
+  const distance = goal?.distance === 'HM' ? '半马' : '全马';
+  metrics.push({ label: '目标', value: goal?.target_time ? `${distance} ${goal.target_time}` : `${distance} 完赛`, tone: 'accent' });
+  const weeksMatch = subtitle ? /(\d+)\s*周/.exec(subtitle) : null;
+  if (weeksMatch) {
+    metrics.push({ label: '备赛周期', value: weeksMatch[1], unit: '周' });
+  } else {
+    metrics.push({ label: '每周训练', value: String(request.availability.weekly_run_days_max), unit: '天' });
+  }
+  const peakMatch = subtitle ? /峰值\s*(\d+)\s*km/.exec(subtitle) : null;
+  if (peakMatch) {
+    metrics.push({ label: '峰值周量', value: peakMatch[1], unit: 'km' });
+  } else {
+    const strength = request.availability.strength_sessions_per_week;
+    metrics.push({ label: '力量训练', value: strength > 0 ? String(strength) : '无', unit: strength > 0 ? '次/周' : undefined });
+  }
+  return metrics;
+}
+
 export function planJobCardView(record: PlanJobRecord, applied: boolean, pollPaused = false): PlanJobCardView {
   return {
     jobId: record.jobId,
@@ -333,9 +356,9 @@ export function planJobCardView(record: PlanJobRecord, applied: boolean, pollPau
     subtitle: record.resultSubtitle,
     applied,
     pollPaused,
-    /** 进度卡标题/摘要带提交信息（#1024 用户拍板：提交信息并进进度卡）。 */
     planTitle: planJobGenerateTitle(record.request),
     requestSummary: planJobRequestSummary(record.request),
+    metrics: planJobMetrics(record.request, record.resultSubtitle),
   };
 }
 

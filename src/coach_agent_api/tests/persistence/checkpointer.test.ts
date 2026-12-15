@@ -50,6 +50,38 @@ test("checkpoint metadata makes a completed turn receipt recoverable", async () 
   assert.deepEqual((inserted[6] as Buffer).toString("utf8").includes("turn_fingerprint"), true);
 });
 
+test("checkpoint metadata carries the turn's skill binding and hands it back on recovery", async () => {
+  const binding = { version: "c".repeat(64), skills: [{ id: "run-review", version: 2 }] };
+  let inserted: unknown[] = [];
+  const pool = {
+    async execute(_sql: string, values: unknown[]) {
+      inserted = values;
+      return [[], []];
+    },
+    async query(sql: string) {
+      if (sql.includes("checkpoint_writes")) return [[]];
+      return [[{ checkpoint: inserted[5], metadata: inserted[6], type: inserted[4] }]];
+    },
+  } as never;
+  const saver = new MySqlSaver(pool);
+  const config = {
+    configurable: { thread_id: "thread" },
+    metadata: { client_turn_id: "turn", turn_fingerprint: "fingerprint", skill_binding: binding },
+  };
+  await saver.put(config, checkpoint([{ type: "ai", content: "working", tool_calls: [{}] }]), { source: "loop", step: 1, parents: {} } as CheckpointMetadata, {});
+  const stored = JSON.parse((inserted[6] as Buffer).toString("utf8"));
+  assert.deepEqual(stored.skill_binding, binding);
+  assert.deepEqual(await saver.recoverTurn("thread", "turn"), { kind: "incomplete", fingerprint: "fingerprint", binding });
+
+  const unbound = new MySqlSaver({
+    async query(sql: string) {
+      if (sql.includes("checkpoint_writes")) return [[]];
+      return [[{ checkpoint_id: "only", checkpoint: Buffer.from(JSON.stringify(checkpoint([]))), metadata: Buffer.from(JSON.stringify({ source: "loop", step: 1, parents: {}, client_turn_id: "turn", turn_fingerprint: "fingerprint", skill_binding: { version: "nope" } })), type: "json" }]];
+    },
+  } as never);
+  assert.deepEqual(await unbound.recoverTurn("thread", "turn"), { kind: "incomplete", fingerprint: "fingerprint" });
+});
+
 test("an intermediate tagged checkpoint is recovered as incomplete", async () => {
   const pool = {
     async query(sql: string) {

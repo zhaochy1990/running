@@ -1,12 +1,16 @@
+import { AIMessage } from "@langchain/core/messages";
 import { END, InMemoryStore, MemorySaver, START, StateGraph } from "@langchain/langgraph";
 import type { BaseCheckpointSaver, BaseStore } from "@langchain/langgraph-checkpoint";
 import { getLogger } from "@stride/common";
 import { type CoachAgentConfig, getAgentConfig } from "../config/config.js";
 import type { DataProvider } from "../data/dataProvider.js";
+import type { SkillPackReader } from "../skills-runtime/activePack.js";
 import type { ActivityFeelWriter } from "../tools/feel.js";
 import type { RaceTargetBindingGateway } from "../tools/raceStrategyContext.js";
 import { getAgentNode, makeAgentNode } from "./agents.js";
+import { CoachContext } from "./context.js";
 import { withLangfuseInvokeTracing } from "./langfuse.js";
+import type { PackToolGateway } from "./qa/skillPackAgent.js";
 import { AgentsState } from "./state.js";
 import { getStrengthReviewAgent } from "./strengthReview.js";
 import { createTrainingNode } from "./training/agent.js";
@@ -22,8 +26,11 @@ export interface CoachAgentOptions {
   store?: BaseStore;
   /** #508 体感写端口（走 Go API PATCH）；缺省时 qa agent 纯只读，不采集体感。 */
   activityFeelWriter?: ActivityFeelWriter;
+  requestNextWeek?: (userId: string, day: string) => Promise<{ message: string; job?: { job_id: string; week_start: string } }>;
   /** #891 聊天内绑赛的 per-thread race target 持久化 seam；缺省时 bind_race_target 不可用。 */
   raceTargetGateway?: RaceTargetBindingGateway;
+  skillPacks?: SkillPackReader;
+  packToolGateway?: PackToolGateway;
 }
 
 export interface CoachAgent {
@@ -44,10 +51,21 @@ export async function createCoachAgent(dataProvider: DataProvider, config: Coach
   const strengthReview = getStrengthReviewAgent(dataProvider, getAgentConfig(config, "qa"));
 
   const graph = new StateGraph(AgentsState)
-    .addNode("orchestrator", getAgentNode("orchestrator", config, dataProvider), {
-      ends: ["qa", "training", "race_strategy", "custom_workout", "workout_manage"],
+    .addNode("orchestrator", getAgentNode("orchestrator", config, dataProvider, undefined, undefined, options.skillPacks), {
+      ends: ["qa", "next_week", "training", "race_strategy", "custom_workout", "workout_manage"],
     })
-    .addNode("qa", getAgentNode("qa", config, dataProvider, options.activityFeelWriter), { ends: ["race_strategy", END] })
+    .addNode("qa", getAgentNode("qa", config, dataProvider, options.activityFeelWriter, undefined, options.skillPacks, options.packToolGateway), {
+      ends: ["race_strategy", END],
+    })
+    .addNode("next_week", async (_state, invocation) => {
+      const { userId, asof } = CoachContext.parse(invocation.context);
+      const reply = await options.requestNextWeek?.(userId, asof);
+      const message = new AIMessage({
+        content: reply?.message ?? "当前无法提交下周排课，请稍后再试。",
+        additional_kwargs: reply?.job ? { card: { $type: "weekly-plan-job", data: reply.job } } : {},
+      });
+      return { messages: [message] };
+    })
     .addNode("training", trainingNode)
     .addNode("race_strategy", getAgentNode("race_strategy", config, dataProvider, undefined, options.raceTargetGateway))
     .addNode("custom_workout", getAgentNode("custom_workout", config, dataProvider))
@@ -57,6 +75,7 @@ export async function createCoachAgent(dataProvider: DataProvider, config: Coach
       "strength_review",
       "orchestrator",
     ])
+    .addEdge("next_week", END)
     .addEdge("training", END)
     .addEdge("race_strategy", END)
     .addEdge("custom_workout", END)

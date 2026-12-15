@@ -48,6 +48,12 @@ Kubernetes 通过 `STRIDE_GATEWAY_IMAGE_TAG` 钉选 Gateway 专用镜像。部�
 
 按表中的工具 ID 在两个服务的版本映射加入经过验证的发布版本即可逐项切换。正式 Coach 请求的数据源由 Gateway 服务端配置确定。对已切换的工具，读取故障会上报为工具调用失败。计划生成 Worker、卡片应用和对话状态继续沿用各自入口。
 
+### 在对话里生成下周课表
+
+用户发送「帮我生成下周的课表」时，Coach 使用本轮登录身份与上海日期，经 Gateway 的 `get_weekly_plan` 和 `get_master_plan` 读取正式周课与赛季计划。两服务的工具版本映射必须包含这两个已发布版本，且 Gateway 与计划 Worker 应指向同一业务环境。缺少授权或查询失败时不提交任务。
+
+Coach 只在下周缺课时检查计划、伤病状态和滚动窗口。满足条件时复用 `generate_rolling_block`，生成包含下周的一批课表，与夜检在同一天内去重。任务由 Coach API 提交，QA 技能包和 Admin 试跑不获得排课权限。同步响应、SSE 和历史共用 [周课表任务卡](coach_agent/structured-artifacts.md)。
+
 ## 验证
 
 Gateway 集成测试要求一个可创建和删除隔离数据库的 MySQL 实例。
@@ -95,3 +101,48 @@ schemas: []
 | stride-coach-api | `STRIDE_COACH_SKILL_TRIAL_TOKEN` | 同一个试跑共享凭据 |
 
 Kubernetes 从 `stride-gateway-skill-trials` Secret 读取 `coach-url`、`gateway-url` 和 `token`。本地 Compose 使用相同 URL 变量及 `STRIDE_SKILL_TRIAL_TOKEN`。每个服务同时配置对应的 URL 和凭据。
+
+## QA 技能包（正式对话入口）
+
+正式对话入口沿用现有 QA Agent。意图分类为 `training_question` 的一轮会并行做一次选包：从已启用的发布版本里按本轮问题的主要目的选一个，没有匹配时走原有 QA 流程。选中的技能 ID、版本和摘要写入本轮的 checkpoint。命中技能包的轮次由 QA 节点内的只读技能包 Agent 处理：
+
+- 模型只能调用包声明的只读工具，以及教练自身的会话工具：补录体感 `set_activity_feel`、比赛策略转交、读取包内参考资料、无法作答时向运动员说明或提问。体感补录和策略转交不属于包的授权，沿用原有流程。
+- `config.yaml` 的 `required_tools` / `optional_tools` 限定可调用的工具，`required_evidence` 限定作答前必须取得的证据，两者分别声明。查询顺序由模型按问题和本轮可信的运动员、日期上下文决定。
+- 作答前由代码检查必需证据。查询成功但没有数据是有效结论。包声明的必需工具在同一轮连续失败两次后，本轮回复「这次没有取到……，暂时无法据此判断」并点名该项数据。模型在缺少证据时直接作答会被纠正一次，之后同样结束。上一轮的工具结果不进入技能包轮次，技能包轮次只看到已完成的问答。
+- 恢复指标经 Gateway 读取 `get_daily_recovery` 和 `get_vendor_hrv_baseline`，聚合与空结果口径复用 TS 的 `get_recovery_status`。
+
+| 服务 | 环境变量 | 用途 |
+| --- | --- | --- |
+| stride-coach-api | `STRIDE_COACH_QA_SKILL_VERSIONS` | QA 可加载的发布版本，JSON 对象，例如 `{"run-review":1,"training-status":1}`。省略时 QA 不加载技能包；设置时必须同时配置 `tool_gateway` |
+| stride-gateway | `STRIDE_GATEWAY_COACH_VERSIONS` | Coach 工具版本授权。已启用技能包固定的每个工具版本都必须在这里，否则 Gateway 返回 403，本轮报告对应证据不可用 |
+
+保存或发布新的技能包不改变 QA 的生效版本。启用、切换或移除版本只需要更新 `STRIDE_COACH_QA_SKILL_VERSIONS` 并刷新 Coach API。Kubernetes 从 `stride-gateway-coach` Secret 的 `skill-versions` 键读取。
+
+一轮对话在开始时读取生效配置，并把技能分配及其内容摘要写入本轮 checkpoint 的 metadata。同一轮的流式执行、原请求重试和中断后续跑都沿用这份分配和已选中的技能版本；下一轮才读取新的生效配置。切回原配置后，新一轮恢复原绑定。
+
+Coach 调用 `POST /internal/coach/tool-calls` 时，来自技能包的读取额外携带 `skill_id` 和 `skill_version`。Gateway 只接受该已发布版本声明的工具版本，并把两者记入调用记录。调用记录因此可以按 `turn_id` 关联到 Coach 日志中的 `Coach skill pack turn started` / `finished`，其中包含技能版本、配置摘要、每个必需证据的状态、实际工具版本、调用 ID 和数据源。
+
+ Coach 用 `POST /internal/coach/tool-versions` 按固定的工具 ID 和版本读取已发布的工具契约（描述、读写属性和输入 Schema），用于没有 Coach 适配器的包工具。
+
+### 技能包嵌套引用
+
+技能包在 `config.yaml` 的 `skill_dependencies` 里引用已发布的子包，每项写明子包 ID 和精确版本。发布时 Gateway 解析整条引用链，阻断缺失或未发布的版本、自引用、循环引用和超过四层的链，错误信息带完整引用路径。快照和内容摘要固定各子包的 ID、版本和摘要。子包发布新版后，父包原有版本继续引用旧版；父包显式改引用并发布后才使用新链。
+
+Admin 的技能包页面在「技能包引用（含间接）」中展示直接和间接引用、固定版本、摘要和对应工具，可以从引用打开指定版本。试跑结果显示每个实际执行的包及其版本、证据和带归因的调用记录。
+
+选包时 Coach 会读取整条引用链：链里有未发布、可写或读不到的包时，这个父包不会进入选择。命中父包的轮次由同一个技能包执行器处理。父包按问题调用子包，子包继承本轮的可信运动员、日期和数据源，各自检查必需证据。子包返回结构化结果（技能 ID、版本、摘要、结果状态、答复和证据），父包据此汇总。子包取不到必需证据时，本轮以「这次没有取到……」结束，父包不再作答；子包向运动员提问时，这个问题就是本轮的回复。引用链在轮次开始时固定，流式执行、原请求重试和中断后续跑读回同一条链。
+
+父包汇总多个子包时，回复消息带 `card: { $type: "skill-pack-results", data }`，`data.packs` 按执行顺序列出每个包的 ID、名称、版本、摘要、从父包到该包的引用路径、结果状态和证据（含调用 ID），子包另带答复摘要。单包轮次不带这张卡片。卡片沿用现有的结构化产物契约，随消息持久化，可在历史中回看；客户端在注册渲染器之前按正文渲染。
+
+引用链最多 4 层、16 个子包。每个包每轮最多 12 轮工具调用，整条链最多 48 次业务工具调用。包声明的工具如果对应 Coach 的组合工具（例如 `get_recovery_status`），用组合工具执行；其余工具按 Gateway 发布的契约直接执行。两种方式都通过 Gateway，使用包固定的版本并带技能标记。
+
+试跑链路里 Gateway 另有两项校验。子包只能调用自己声明的工具，把别的包的工具报在自己名下会返回 403。Coach 的试跑回复必须列出所有发生过工具调用的包，隐去其中任何一个都会被判为无效回复。
+
+首批两个包的源文件在 `config/coach-skills/`：`run-review` 复用 `analyze-activity`，`training-status` 复用 `analyze-body-status`。发布到 Admin：
+
+```sh
+STRIDE_ADMIN_TOKEN='<admin access token>' \
+  pnpm --filter @stride/coach-agent publish:skill -- config/coach-skills/run-review
+```
+
+命令输出技能 ID、版本、内容摘要和固定的工具版本。内容与当前生效版本一致时不重复发布。通用跑步知识、其余 QA 技能、比赛策略、训练计划和不带技能包的问答继续走原有流程。

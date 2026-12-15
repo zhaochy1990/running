@@ -1,4 +1,4 @@
-import type { BaseMessage } from "@langchain/core/messages";
+import { type BaseMessage, isAIMessage, isHumanMessage } from "@langchain/core/messages";
 
 /**
  * devops#833：responses API 模型的回复 AIMessage content 是 content-parts 数组
@@ -31,4 +31,38 @@ export function normalizeMessageContent(message: BaseMessage): BaseMessage {
   // 去掉 response_metadata 重建一次。
   if (typeof rebuilt.content === "string") return rebuilt;
   return new Ctor({ ...fields, response_metadata: {}, content: message.text });
+}
+
+export interface CompletedTurn {
+  question: string;
+  reply: string;
+}
+
+export function userMessageText(content: unknown): string {
+  const text = typeof content === "string" ? content : "";
+  try {
+    const parsed = JSON.parse(text) as { message?: unknown } | null;
+    if (typeof parsed?.message === "string") return parsed.message;
+  } catch {
+    return text;
+  }
+  return text;
+}
+
+function clip(text: string, limit: number): string {
+  return text.length > limit ? `${text.slice(0, limit)}…` : text;
+}
+
+export function completedTurns(messages: BaseMessage[], limit: number): CompletedTurn[] {
+  const turns: CompletedTurn[] = [];
+  let question: string | undefined;
+  for (const message of messages) {
+    if (isHumanMessage(message)) {
+      question = userMessageText(message.content).trim();
+    } else if (question !== undefined && isAIMessage(message) && !message.tool_calls?.length && message.text.trim()) {
+      turns.push({ question: clip(question, 500), reply: clip(message.text.trim(), 800) });
+      question = undefined;
+    }
+  }
+  return turns.slice(-limit);
 }

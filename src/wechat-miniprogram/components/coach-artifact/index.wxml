@@ -1,0 +1,95 @@
+<view class="ca-root">
+  <plan-job-card
+    wx:if="{{planJob}}"
+    job="{{planJob}}"
+    bindretry="onPlanJobRetry"
+    bindview="onPlanJobView"
+    bindedit="onPlanJobEdit"
+    bindresume="onPlanJobResume"
+  />
+
+  <master-plan-form-card
+    wx:elif="{{card && card.type === 'master-plan-form'}}"
+    id="plan-form"
+    icon="{{card.icon}}"
+    title="{{card.title}}"
+    subtitle="{{card.subtitle}}"
+    badge="{{card.badge}}"
+    form="{{card.data}}"
+    bindsubmit="onPlanFormSubmit"
+  />
+
+  <coach-card-shell
+    wx:elif="{{card && card.type === 'skill-pack-results'}}"
+    icon="{{card.icon}}"
+    title="{{card.title}}"
+    subtitle="{{card.subtitle}}"
+    badge="{{card.badge}}"
+    meta="{{card.meta || ''}}"
+    statusTone="{{card.statusTone || 'accent'}}"
+  >
+    <view wx:if="{{card.packs && card.packs.length > 0}}" class="ca-pack-list">
+      <view wx:for="{{card.packs}}" wx:key="pathLabel" class="ca-pack-row">
+        <view class="ca-pack-row__left">
+          <text class="ca-pack-row__name">{{item.name}}</text>
+          <text class="ca-pack-row__path">{{item.pathLabel}}</text>
+        </view>
+        <view class="ca-pack-row__right">
+          <text class="ca-pack-row__ver">{{item.versionLabel}}</text>
+          <text class="ca-pack-row__ev">{{item.evidenceCount}} 项证据</text>
+        </view>
+      </view>
+    </view>
+
+    <view wx:if="{{card.subCards && card.subCards.length > 0}}" class="ca-sub-cards">
+      <view wx:for="{{card.subCards}}" wx:key="title" class="ca-sub-card">
+        <coach-card-shell
+          icon="{{item.icon}}"
+          title="{{item.title}}"
+          subtitle="{{item.subtitle}}"
+          badge="{{item.badge}}"
+          meta="{{item.meta || ''}}"
+          statusTone="{{item.statusTone || 'accent'}}"
+          metrics="{{item.metrics || []}}"
+          notes="{{item.notes || []}}"
+          emptyText="{{item.emptyText || ''}}"
+          buttonText="{{readonly ? '' : item.buttonText}}"
+          stackedActions="{{true}}"
+          clickable="{{!readonly && !!item.url}}"
+          data-url="{{item.url}}"
+          bindbody="onSubOpen"
+          bindcta="onSubOpen"
+        >
+          <block wx:if="{{item.charts && item.charts.length > 0}}">
+            <coach-chart wx:for="{{item.charts}}" wx:for-item="chart" wx:key="title" spec="{{chart}}" />
+          </block>
+        </coach-card-shell>
+      </view>
+    </view>
+  </coach-card-shell>
+
+  <coach-card-shell
+    wx:elif="{{card}}"
+    icon="{{card.icon}}"
+    title="{{card.title}}"
+    subtitle="{{card.subtitle}}"
+    badge="{{card.badge}}"
+    meta="{{card.meta || ''}}"
+    statusTone="{{card.statusTone || 'accent'}}"
+    metrics="{{card.metrics || []}}"
+    notes="{{card.notes || []}}"
+    emptyText="{{card.emptyText || ''}}"
+    buttonText="{{readonly ? '' : card.buttonText}}"
+    secondaryButtonText="{{readonly ? '' : card.secondaryButtonText}}"
+    stackedActions="{{!!card.stackedActions}}"
+    clickable="{{!readonly && !!card.url}}"
+    bindbody="onBodyTap"
+    bindcta="onCtaTap"
+    bindsecondary="onSecondaryTap"
+  >
+    <block wx:if="{{card.charts && card.charts.length > 0}}">
+      <coach-chart wx:for="{{card.charts}}" wx:key="title" spec="{{item}}" />
+    </block>
+    <view wx:if="{{readonly && card.type === 'race-strategy'}}" slot="footer" class="ca-share-note">打开小程序查看完整策略</view>
+  </coach-card-shell>
+</view>

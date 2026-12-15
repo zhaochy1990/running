@@ -16,6 +16,7 @@ import { ApiError } from '../../services/request';
 import {
   deleteCustomWorkout,
   getPlanSessions,
+  getWeeklyPlan,
   moveCustomWorkout,
   pushCustomWorkout,
   upsertCustomWorkout,
@@ -24,7 +25,7 @@ import type { CustomWorkoutCard, PlanSessionRow, WorkoutOpCard } from '../../typ
 import { setPendingStrategyDraft, type RaceStrategy } from '../../services/race-strategy';
 import { userStore } from '../../store/index';
 import { openLogin } from '../../utils/authGate';
-import { buildCoachCard, looksLikeJsonText, restoreCoachCard, shanghaiMonthDayLabel, type CoachCardView } from '../../utils/coachCards';
+import { buildCoachCard, looksLikeJsonText, restoreCoachCard, shanghaiMonthDayLabel, weeklyJobView, type WeeklyJob, type CoachCardView } from '../../utils/coachCards';
 import { markdownToHtml } from '../../utils/markdown';
 import { initialWeeksNotice } from '../../utils/masterPlanApplyResult';
 import {
@@ -48,7 +49,7 @@ import {
   type PlanJobRecord,
 } from '../../utils/planJobCards';
 import { PLAN_JOB_POLL_MS } from '../../utils/planJobProgress';
-import { epochToShanghaiHm, epochToShanghaiYmd, shanghaiToday } from '../../utils/date';
+import { epochToShanghaiHm, epochToShanghaiYmd, shanghaiToday, weekFolderName } from '../../utils/date';
 import { friendlyMessage } from '../../utils/friendlyError';
 import { defaultShareAppMessage, defaultShareTimeline } from '../../utils/share';
 import { theme } from '../../utils/theme';
@@ -388,9 +389,11 @@ interface CoachPageHandlers {
   onCardOpen(e: WechatMiniprogram.TouchEvent): void;
   /** 卡片主 CTA：导航类产物（策略）走 onCardOpen 同款跳转；动作类产物
    *  （master-plan 启用、custom-workout 保存）直调端点。 */
+  refreshWeeklyJob(message: CoachMessage): Promise<void>;
   onCardCta(e: WechatMiniprogram.TouchEvent): void;
   /** 卡片次级 CTA（custom-workout 推送到手表）。 */
   onCardSecondary(e: WechatMiniprogram.TouchEvent): void;
+  onCardSubOpen(e: WechatMiniprogram.CustomEvent<{ url?: string }>): void;
   onMenuTap(): void;
   onCloseDrawer(): void;
   onSearchTap(): void;
@@ -687,18 +690,18 @@ Page<CoachPageData, CoachPageHandlers>({
     strengthReviewReady: false,
     // mp-html 样式：容器兜底 + 结构化 tag 样式，与 declaration / roadmap-detail
     // 页同源（theme 常量插值，深色视觉零变化；勿随手改色）。
-    containerStyle: `color:${theme.textPrimary};font-size:13px;line-height:20px;`,
+    containerStyle: `color:${theme.textPrimary};font-size:13px;line-height:1.6;`,
     tagStyle: {
       p: `margin:0 0 10px;color:${theme.textPrimary};`,
       ul: `margin:0 0 10px;padding-left:20px;color:${theme.textPrimary};`,
       ol: `margin:0 0 10px;padding-left:20px;color:${theme.textPrimary};`,
       li: `margin:0 0 4px;color:${theme.textPrimary};`,
-      h1: `margin:10px 0 6px;color:${theme.textPrimary};`,
-      h2: `margin:10px 0 6px;color:${theme.textPrimary};`,
-      h3: `margin:10px 0 6px;color:${theme.textPrimary};`,
-      h4: `margin:10px 0 6px;color:${theme.textPrimary};font-weight:600;`,
-      h5: `margin:10px 0 6px;color:${theme.textPrimary};font-weight:600;`,
-      h6: `margin:10px 0 6px;color:${theme.textPrimary};font-weight:600;`,
+      h1: `margin:14px 0 8px;font-size:17px;line-height:1.4;font-weight:700;color:${theme.textMax};`,
+      h2: `margin:14px 0 6px;font-size:15px;line-height:1.45;font-weight:700;color:${theme.textMax};`,
+      h3: `margin:12px 0 6px;font-size:14px;line-height:1.45;font-weight:600;color:${theme.textPrimary};`,
+      h4: `margin:10px 0 4px;font-size:13px;line-height:1.5;font-weight:600;color:${theme.textPrimary};`,
+      h5: `margin:10px 0 4px;font-size:13px;line-height:1.5;font-weight:600;color:${theme.textPrimary};`,
+      h6: `margin:10px 0 4px;font-size:12px;line-height:1.5;font-weight:600;color:${theme.textSecondary};`,
       blockquote:
         `margin:0 0 10px;padding-left:10px;border-left:3px solid rgba(${theme.overlayRgb},0.18);color:${theme.textSecondary};`,
       // pre 底与 declaration / roadmap-detail 同令牌 bgSunken（浅色 pre 底，devops#819）。
@@ -1229,6 +1232,10 @@ Page<CoachPageData, CoachPageHandlers>({
     const id = e.currentTarget.dataset.id as number;
     const message = this.data.messages.find((m) => m.id === id);
     if (!message?.card) return;
+    if (message.card.type === 'weekly-plan-job' && !message.card.url) {
+      void this.refreshWeeklyJob(message);
+      return;
+    }
     if (message.card.type === 'race-strategy-offer') {
       const messages = this.data.messages;
       if (!this.data.selectMode && messages[messages.length - 1]?.id === id) {
@@ -1270,6 +1277,36 @@ Page<CoachPageData, CoachPageHandlers>({
     if (message.card.type === 'custom-workout') {
       void this.pushCustomWorkoutCard(id);
       return;
+    }
+  },
+
+  onCardSubOpen(e: WechatMiniprogram.CustomEvent<{ url?: string }>) {
+    const url = e.detail?.url;
+    if (url) {
+      wx.navigateTo({ url });
+    }
+  },
+
+  async refreshWeeklyJob(message: CoachMessage) {
+    const card = message.card;
+    const userId = userStore.getState().user?.id;
+    if (!card || !userId || planActionInFlight) return;
+    const { job_id, week_start } = card.data as WeeklyJob;
+    const session = this.data.currentSessionId;
+    planActionInFlight = job_id;
+    try {
+      const job = await pollPlanJob(job_id);
+      const week = job.status === 'done' ? await getWeeklyPlan(userId, weekFolderName(week_start)).catch((error) => {
+        if (error instanceof ApiError && error.statusCode === 404) return undefined;
+        throw error;
+      }) : undefined;
+      if (!coachPageActive || this.data.currentSessionId !== session || userStore.getState().user?.id !== userId) return;
+      const index = this.data.messages.findIndex((row) => row.id === message.id && row.card?.type === 'weekly-plan-job' && (row.card.data as WeeklyJob).job_id === job_id);
+      if (index !== -1) this.setData({ [`messages[${index}].card`]: weeklyJobView(card, job, week) });
+    } catch {
+      wx.showToast({ title: '暂时无法读取进度，请稍后再试', icon: 'none' });
+    } finally {
+      planActionInFlight = '';
     }
   },
 
@@ -1646,7 +1683,7 @@ Page<CoachPageData, CoachPageHandlers>({
     const localBindings = localPlanFormIds;
     const failForm = (): void => {
       if (!coachPageActive || this.data.currentSessionId !== sessionId || typeof messageId !== 'number') return;
-      const component = this.selectComponent(`#plan-form-${messageId}`) as { submitFailed?: () => void } | null;
+      const component = this.selectComponent(`#artifact-${messageId}`) as { submitFailed?: () => void } | null;
       component?.submitFailed?.();
     };
     if (activeHistoryLoad?.sessionId === sessionId) {
@@ -2053,7 +2090,7 @@ Page<CoachPageData, CoachPageHandlers>({
       messages: existing ? messages.map((m) => m.id === existing.id ? opened : m) : [...messages, opened],
     }, () => {
       if (!coachPageActive || this.data.currentSessionId !== sessionId || reopenedForms.get(formMessage.id) !== record.jobId) return;
-      const component = this.selectComponent(`#plan-form-${formMessage.id}`) as { reopenForm?: (values?: MasterPlanFormValues) => void } | null;
+      const component = this.selectComponent(`#artifact-${formMessage.id}`) as { reopenForm?: (values?: MasterPlanFormValues) => void } | null;
       component?.reopenForm?.(restoreValues ? values : undefined);
       this.setData({ scrollIntoId: `msg-${formMessage.id}` });
       this.refreshAllSelected();

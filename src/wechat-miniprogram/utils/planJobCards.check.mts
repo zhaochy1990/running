@@ -339,7 +339,7 @@ type TestMessage = {
   const originalForm = { ...form, goal: { ...form.goal, target_time: '3:30:00' } };
   instance.hydrate(originalForm);
   page.selectComponent = (selector) => {
-    assert.equal(selector, '#plan-form-17');
+    assert.equal(selector, '#artifact-17');
     assert.equal(page.data.messages[0].hidden, false);
     return instance;
   };
@@ -391,7 +391,7 @@ type TestMessage = {
   page.selectComponent = (selector) => {
     const draft = page.data.messages.find((m) => m.editPlanJobId === legacy.jobId);
     assert.ok(draft);
-    assert.equal(selector, `#plan-form-${draft.id}`);
+    assert.equal(selector, `#artifact-${draft.id}`);
     assert.equal(draft.selectable, false);
     return { reopenForm: (values) => assert.deepEqual(values, planJobFormValues(legacy.request)) };
   };

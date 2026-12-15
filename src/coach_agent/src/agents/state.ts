@@ -1,6 +1,7 @@
 import { MessagesValue, ReducedValue, StateSchema } from "@langchain/langgraph";
 import type { GenInputPayload, MasterPlanContext } from "@stride/contract";
 import { z } from "zod/v4";
+import { activeSkillSchema } from "../skills-runtime/activePack.js";
 
 // Structured output of the intent classifier; also the type of the `intent`
 // state channel the orchestrator writes to.
@@ -19,6 +20,7 @@ export type IntentLabel = z.infer<typeof IntentClassificationSchema>["intent"];
 export const AgentsState = new StateSchema({
   userId: z.string(),
   messages: MessagesValue,
+  activeSkill: activeSkillSchema.nullable().default(null),
   llmCalls: new ReducedValue(z.number().default(0), {
     reducer: (x, y) => x + y,
   }),

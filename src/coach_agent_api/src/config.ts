@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
+import { gatewayIdSchema } from "@stride/coach-agent";
 import { getLogger, loadConfig } from "@stride/common";
 import convict from "convict";
 import { z } from "zod";
@@ -126,6 +128,9 @@ const schema: convict.Schema<RawApiConfig> = {
     gateway_url: { format: String, default: "", env: "STRIDE_COACH_SKILL_GATEWAY_URL" },
     token: { format: String, default: "", env: "STRIDE_COACH_SKILL_TRIAL_TOKEN", sensitive: true },
   },
+  qa_skills: {
+    versions: { format: String, default: "", env: "STRIDE_COACH_QA_SKILL_VERSIONS" },
+  },
   share: {
     wxacode_base_url: {
       doc: "Auth service origin exposing POST /api/internal/wxacode (#714); empty disables wxacode generation (share rows keep wxacode_url NULL)",
@@ -214,6 +219,10 @@ export function loadApiConfig(options: LoadApiConfigOptions): ApiConfig {
   if (Boolean(trials.gateway_url) !== Boolean(trials.token)) {
     throw new Error("skill_trials.gateway_url and skill_trials.token must be configured together");
   }
+  const qaSkills = parseQaSkillVersions(raw.qa_skills.versions);
+  if (qaSkills && !versions) {
+    throw new Error("qa_skills.versions requires tool_gateway.base_url and token");
+  }
   if (trials.gateway_url) {
     const url = new URL(trials.gateway_url);
     if (!["http:", "https:"].includes(url.protocol) || url.origin !== trials.gateway_url) {
@@ -230,6 +239,7 @@ export function loadApiConfig(options: LoadApiConfigOptions): ApiConfig {
     goApi: { baseUrl: raw.go_api.base_url, internalToken: raw.go_api.internal_token },
     ...(versions ? { toolGateway: { baseUrl: gateway.base_url, token: gateway.token, versions } } : {}),
     ...(trials.gateway_url ? { skillTrials: { gatewayUrl: trials.gateway_url, token: trials.token } } : {}),
+    ...(qaSkills ? { qaSkills } : {}),
     share: {
       wxacodeBaseUrl: raw.share.wxacode_base_url,
       wxacodeInternalToken: raw.share.wxacode_internal_token,
@@ -251,6 +261,25 @@ export function loadApiConfig(options: LoadApiConfigOptions): ApiConfig {
       ...(raw.auth.admin_audience ? { adminAudience: raw.auth.admin_audience } : {}),
     },
   };
+}
+
+function parseQaSkillVersions(raw: string): ApiConfig["qaSkills"] {
+  if (!raw.trim()) return undefined;
+  const guide = "qa_skills.versions must be a non-empty JSON object of skill id to published version";
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(guide);
+  }
+  const entries = z.record(z.string(), z.number().int().positive().safe()).safeParse(parsed);
+  if (!entries.success || !Object.keys(entries.data).length || Object.keys(entries.data).some((id) => !gatewayIdSchema.safeParse(id).success)) {
+    throw new Error(guide);
+  }
+  const skills = Object.entries(entries.data)
+    .map(([id, version]) => ({ id, version }))
+    .sort((left, right) => left.id.localeCompare(right.id));
+  return { version: createHash("sha256").update(JSON.stringify(skills)).digest("hex"), skills };
 }
 
 function databaseSchema(env: { host: string; port: string; user: string; password: string; database: string }): convict.Schema<MySqlConfig> {

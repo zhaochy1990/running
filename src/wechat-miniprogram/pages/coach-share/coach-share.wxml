@@ -50,30 +50,21 @@
           <text user-select="true">{{item.content}}</text>
         </view>
         <block wx:else>
-          <!-- 策略卡降级：静态摘要卡（无 CTA，v1 快照无 #506 三元组） -->
-          <view wx:if="{{item.card && !item.card.inlineBody}}" class="scard">
-            <view class="scard__head">
-              <view class="scard__icon">
-                <image class="scard__icon-img" src="{{item.card.icon}}" mode="aspectFit" />
-              </view>
-              <view class="scard__titles">
-                <view class="scard__title">{{item.card.title}}</view>
-                <view class="scard__subtitle">{{item.card.subtitle}}</view>
-              </view>
-            </view>
-            <view class="scard__note">打开小程序查看完整策略</view>
+          <view wx:if="{{item.card && !item.card.inlineBody}}" class="scard-wrap">
+            <coach-artifact card="{{item.card.artifact}}" readonly="{{true}}" />
           </view>
-          <!-- 教练：白底左气泡（master-plan 卡头 + 正文 / 纯 markdown） -->
-          <view wx:else class="bubble-md">
-            <view wx:if="{{item.card}}" class="scard__head scard__head--inline">
-              <view class="scard__icon">
-                <image class="scard__icon-img" src="{{item.card.icon}}" mode="aspectFit" />
-              </view>
-              <view class="scard__titles">
-                <view class="scard__title">{{item.card.title}}</view>
-                <view class="scard__subtitle">{{item.card.subtitle}}</view>
-              </view>
+          <view wx:elif="{{item.card}}" class="scard-inline-wrap">
+            <coach-artifact card="{{item.card.artifact}}" readonly="{{true}}" />
+            <view wx:if="{{item.html}}" class="bubble-md bubble-md--below-card">
+              <mp-html
+                content="{{item.html}}"
+                containerStyle="{{containerStyle}}"
+                tagStyle="{{tagStyle}}"
+                selectable="force"
+              />
             </view>
+          </view>
+          <view wx:else class="bubble-md">
             <mp-html
               wx:if="{{item.html}}"
               content="{{item.html}}"

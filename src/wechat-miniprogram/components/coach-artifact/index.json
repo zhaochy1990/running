@@ -1,0 +1,9 @@
+{
+  "component": true,
+  "usingComponents": {
+    "coach-card-shell": "/components/coach-card-shell/index",
+    "coach-chart": "/components/coach-chart/index",
+    "master-plan-form-card": "/components/master-plan-form-card/index",
+    "plan-job-card": "/components/plan-job-card/index"
+  }
+}

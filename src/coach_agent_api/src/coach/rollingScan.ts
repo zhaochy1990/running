@@ -195,7 +195,7 @@ export function judgeUserScan(args: { plan: ScanPlanRef; context: ScanUserContex
     actions.push({
       kind: "rolling",
       jobType: "generate_rolling_block",
-      idempotencyKey: `rolling:${plan.userId}:${rollingWindow.startWeek}:${scanDay}`,
+      idempotencyKey: `rolling:${plan.userId}:${masterId}:${rollingWindow.startWeek}:${scanDay}`,
       input: { request_id: randomUUID(), master_plan_id: masterId, as_of: asOf },
     });
   } else {
