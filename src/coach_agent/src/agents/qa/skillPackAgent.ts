@@ -52,7 +52,7 @@ export function getSkillPackAgent(store: DataProvider, config: ModelConfig, opti
     rootTools,
     middleware: [raceStrategyHandoffMiddleware, createTurnScopeMiddleware(), createLoggingMiddleware("agent:qa")],
     replies: {
-      unavailable: (toolIds) => `这次没有取到${evidenceLabel(toolIds)}，暂时无法据此判断，可以稍后再试。`,
+      unavailable: (toolIds) => `这次没有取到${evidenceLabel(toolIds) || "所需数据"}，暂时无法据此判断，可以稍后再试。`,
       stepLimit: "这次查询次数过多，还没有完成分析，可以稍后再试。",
       reminder: (toolIds) =>
         `【系统提醒】必需证据（${toolIds.join("、")}）还没有取得，上面的回答不能作为结论。现在先调用工具取证；如果所查范围没有可分析的目标、无法确定是哪一次，或问题缺少必要信息，调用 ask_athlete 说明或提问。`,

@@ -230,6 +230,7 @@ func TestSkillTrialUsesPinnedToolAndTrustedAthlete(t *testing.T) {
 	parent := packs[0].(map[string]any)
 	equal(t, "recovery", parent["skill_id"])
 	equal(t, float64(1), parent["draft_revision"])
+	equal(t, "satisfied", out["evidence"].([]any)[0].(map[string]any)["status"])
 	equal(t, "satisfied", parent["evidence"].([]any)[0].(map[string]any)["status"])
 	equal(t, "trial_access_forbidden", out["issues"].([]any)[0].(map[string]any)["code"])
 	trial := <-completed
@@ -324,6 +325,10 @@ func TestSkillWorkspacePublishesNestedSkillReferences(t *testing.T) {
 	equal(t, true, issueWithCode(unpublished, "skill_version_unavailable", "unpublished-pack v1 未发布"))
 	selfRef := blocked("self-ref", "name: 自引用\nsummary: 引用自身\nskill_dependencies: [{id: self-ref, version: 1}]\n", 0)
 	equal(t, true, issueWithCode(selfRef, "skill_self_reference", "不能引用自身"))
+
+	publish("four", "name: 四层\nsummary: 四层\nskill_dependencies: [{id: training-week, version: 2}]\n")
+	deep := blocked("five", "name: 五层\nsummary: 五层\nskill_dependencies: [{id: recovery, version: 2}, {id: four, version: 1}]\n", 0)
+	equal(t, true, issueWithCode(deep, "skill_nesting_too_deep", "five → four → training-week → run-review → recovery"))
 
 	publish("cycle-a", "name: 环A\nsummary: 环A\n")
 	publish("cycle-b", "name: 环B\nsummary: 环B\nskill_dependencies: [{id: cycle-a, version: 1}]\n")

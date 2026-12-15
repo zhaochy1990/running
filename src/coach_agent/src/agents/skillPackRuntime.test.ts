@@ -993,6 +993,32 @@ test("a parent pack turn runs its sub packs on demand, pins their versions and a
   }
 });
 
+test("a failed child contract lookup stops the parent and suppresses cards", async () => {
+  const spy = await startLlmSpy(packScript({ PARENT_GUIDE: [() => toolCall("run-review", { question: "复盘" }, "c-review"), () => choice("错误成功")] }));
+  const reader = async (id: string): Promise<SkillSnapshot> =>
+    id === "run-review"
+      ? {
+          ...reviewSnapshot,
+          required_evidence: ["get_daily_recovery"],
+          dependencies: [{ tool_id: "get_daily_recovery", version: 1, required: true, available: true, access: "read" }],
+        }
+      : readRecapChain(id);
+  const packGateway: PackToolGateway = {
+    contracts: async () => {
+      throw new Error("contract lookup failed");
+    },
+    call: async () => [],
+  };
+  try {
+    const { messages } = await packNode(spy, fakeGatewayStore(), reader, { packGateway })([new HumanMessage(question("复盘最近一次跑步"))], activeRecap);
+    assert.equal(packRequests(spy, "PARENT_GUIDE").length, 1);
+    assert.equal(toolResultFor(messages, "c-review").outcome, "evidence_incomplete");
+    assert.equal(messages.at(-1)?.additional_kwargs.card, undefined);
+  } finally {
+    await spy.close();
+  }
+});
+
 test("a sub pack that cannot get its required evidence ends the turn naming it, without another parent answer", async () => {
   const failing = fakeGatewayStore({ activity: "fail" });
   const spy = await startLlmSpy(

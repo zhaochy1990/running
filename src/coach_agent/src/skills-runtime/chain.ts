@@ -238,7 +238,14 @@ export function createSkillChainRuntime(options: SkillChainOptions): SkillChainR
       });
       runStates.set(sub, run);
       run.packs.push(sub);
-      const result = await runPack(sub, [new HumanMessage(question)], run);
+      let result: BaseMessage[];
+      try {
+        result = await runPack(sub, [new HumanMessage(question)], run);
+      } catch (cause) {
+        if (run.signal?.aborted) throw cause;
+        logger.warn({ err: cause, skill: snapshot.skill_id }, "Coach sub pack failed");
+        result = [finish(sub, run, "evidence_incomplete", options.replies.unavailable(snapshot.required_evidence))];
+      }
       const state = packState(sub);
       const outcome = state.final?.outcome ?? "ok";
       return {

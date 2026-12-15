@@ -124,6 +124,7 @@ type skillTrialResult struct {
 	Outcome       string                `json:"outcome"`
 	Error         string                `json:"error,omitempty"`
 	DurationMS    int64                 `json:"duration_ms"`
+	Evidence      []skillEvidence       `json:"evidence"`
 	Packs         []skillPackRun        `json:"packs"`
 	Trace         []storage.GatewayCall `json:"trace"`
 	Issues        []skillIssue          `json:"issues"`
@@ -275,8 +276,13 @@ func (s *Service) startSkillTrial(c *gin.Context, actor string) {
 	if outcome != "ok" {
 		card = nil
 	}
+	rootEvidence := []skillEvidence{}
+	if len(runs) > 0 {
+		rootEvidence = runs[0].Evidence
+	}
 	res := skillTrialResult{
-		TrialID: trial.ID, SkillID: trial.SkillID, SkillVersion: trial.SkillVersion, DraftRevision: trial.DraftRevision,
+		Evidence: rootEvidence,
+		TrialID:  trial.ID, SkillID: trial.SkillID, SkillVersion: trial.SkillVersion, DraftRevision: trial.DraftRevision,
 		Digest: trial.Digest, DataSourceID: skillTrialSource, SourceVersion: trial.SourceVersion,
 		Reply: reply, Card: card, Outcome: outcome, DurationMS: time.Since(now).Milliseconds(), Packs: runs, Trace: trace, Issues: issues,
 	}

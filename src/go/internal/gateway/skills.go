@@ -580,9 +580,21 @@ func (s *Service) resolveSkillReferences(ctx context.Context, v *skillValidation
 }
 
 func (s *Service) checkSkillChain(ctx context.Context, v *skillValidation, root string) error {
-	seen := make(map[skillPackRef]bool)
+	seen := make(map[skillPackRef]int)
 	var walk func(ref skillPackRef, path []string) error
 	walk = func(ref skillPackRef, path []string) error {
+		if len(path) >= maxSkillChainDepth {
+			v.issue("config.yaml.skill_dependencies", "skill_nesting_too_deep", "引用路径 "+strings.Join(append(slices.Clone(path), ref.SkillID), " → ")+" 超过 4 层", "error")
+			return nil
+		}
+		if seen[ref] >= len(path) {
+			return nil
+		}
+		if seen[ref] == 0 && len(seen) >= maxSkillChainPacks {
+			v.issue("config.yaml.skill_dependencies", "too_many_skill_dependencies", "整条引用链最多包含 16 个子包", "error")
+			return nil
+		}
+		seen[ref] = len(path)
 		sub, err := s.readPublishedSkill(ctx, ref.SkillID, ref.Version)
 		if err != nil {
 			return err
@@ -593,19 +605,6 @@ func (s *Service) checkSkillChain(ctx context.Context, v *skillValidation, root 
 				v.issue("config.yaml.skill_dependencies", "skill_reference_cycle", "引用路径 "+cycle+" 存在循环引用", "error")
 				return nil
 			}
-			if seen[next] {
-				continue
-			}
-			if len(seen) >= maxSkillChainPacks {
-				v.issue("config.yaml.skill_dependencies", "too_many_skill_dependencies", "整条引用链最多包含 16 个子包", "error")
-				return nil
-			}
-			if len(path) >= maxSkillChainDepth-1 {
-				tooDeep := strings.Join(append(append(slices.Clone(path), ref.SkillID, next.SkillID), "…"), " → ")
-				v.issue("config.yaml.skill_dependencies", "skill_nesting_too_deep", "引用路径 "+tooDeep+" 超过 4 层", "error")
-				return nil
-			}
-			seen[next] = true
 			if err := walk(next, append(slices.Clone(path), ref.SkillID)); err != nil {
 				return err
 			}
@@ -613,10 +612,6 @@ func (s *Service) checkSkillChain(ctx context.Context, v *skillValidation, root 
 		return nil
 	}
 	for _, ref := range v.Snapshot.SkillDependencies {
-		if seen[ref] {
-			continue
-		}
-		seen[ref] = true
 		if err := walk(ref, []string{root}); err != nil {
 			return err
 		}
