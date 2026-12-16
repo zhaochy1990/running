@@ -16,7 +16,7 @@ import { createActivityFeelWriter } from "./coach/activityFeelWriter.js";
 import { CoachInvokerImpl } from "./coach/coachInvoker.js";
 import { createAuthOpenidResolver } from "./coach/lotteryOpenid.js";
 import { createLotterySyncTrigger } from "./coach/lotterySyncTrigger.js";
-import { requestNextWeek } from "./coach/nextWeek.js";
+import { requestWeek } from "./coach/requestWeek.js";
 import { createRollingScanRunner } from "./coach/rollingScan.js";
 import { CoachToolGateway } from "./coach/toolGateway.js";
 import type { ApiConfig } from "./dto/config.js";
@@ -106,7 +106,7 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
     };
 
     const weeklyPlans = new GoWeeklyPlanClient(apiConfig.goApi.baseUrl, apiConfig.goApi.internalToken);
-    await coachInvoker.initialize(gateway ? (userId, day) => requestNextWeek({ gateway, weeklyPlans, planJobs }, userId, day) : undefined);
+    await coachInvoker.initialize(gateway ? (userId, day, target) => requestWeek({ gateway, weeklyPlans, planJobs }, userId, day, target) : undefined);
 
     const jwtVerifier = createJwtVerifier({
       publicKeyPem: await resolvePublicKeyPem(apiConfig.auth),

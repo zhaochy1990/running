@@ -70,6 +70,7 @@ export function getAgentNode(
     const routes = {
       training_question: "qa",
       weekly_plan: "qa",
+      current_week: "current_week",
       next_week: "next_week",
       master_plan: "training",
       race_strategy: "race_strategy",

@@ -18,7 +18,7 @@ import {
 } from "@stride/coach-agent";
 import { createTestCompletedOutcomeV3 } from "@stride/coach-agent/test-fixtures";
 import type { PlanJob } from "@stride/coach-agent-worker";
-import { requestNextWeek } from "../src/coach/nextWeek.js";
+import { requestWeek } from "../src/coach/requestWeek.js";
 import { createApp } from "../src/app.js";
 import { CoachInvokerImpl } from "../src/coach/coachInvoker.js";
 import { CoachToolGateway } from "../src/coach/toolGateway.js";
@@ -335,7 +335,7 @@ async function readJson(request: IncomingMessage): Promise<unknown> {
   return raw ? JSON.parse(raw) : undefined;
 }
 
-async function startStack(behaviour: ModelBehaviour, rolling?: Omit<Parameters<typeof requestNextWeek>[0], "gateway">) {
+async function startStack(behaviour: ModelBehaviour, rolling?: Omit<Parameters<typeof requestWeek>[0], "gateway">) {
   const gateway = new FakeGateway();
   let packRequests = 0;
   const llmRequests: Array<{ kind: string; body: Record<string, unknown> }> = [];
@@ -461,7 +461,7 @@ async function startStack(behaviour: ModelBehaviour, rolling?: Omit<Parameters<t
     toolGateway.skillReader(),
     toolGateway.packGateway(),
   );
-  await invoker.initialize(rolling ? (userId, day) => requestNextWeek({ ...rolling, gateway: toolGateway }, userId, day) : undefined);
+  await invoker.initialize(rolling ? (userId, day, target) => requestWeek({ ...rolling, gateway: toolGateway }, userId, day, target) : undefined);
   const app = createApp({
     jwtVerifier: {
       async verify(header) {
@@ -1122,7 +1122,7 @@ function packRequestsOf(stack: Awaited<ReturnType<typeof startStack>>) {
   return stack.llmRequests.filter((request) => request.kind === "pack");
 }
 
-test("下周排课经 Gateway 读取已激活半马计划，和夜检共用任务，SSE 与历史保留任务卡", async (t) => {
+test("本周和下周排课经 Gateway 读取已激活半马计划，和夜检共用任务，SSE 与历史保留任务卡", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-13T15:59:00Z") });
   const { artifact } = createTestCompletedOutcomeV3({ totalWeeks: 13 });
   const planId = "99999999-8888-7777-6666-555555555555";
@@ -1139,6 +1139,7 @@ test("下周排课经 Gateway 读取已激活半马计划，和夜检共用任�
   };
   const jobs: PlanJob[] = [];
   let currentPlan = planId;
+  let hasFirstWeek = true;
   let injured = false;
   const stack = await startStack({
     intent: "weekly_plan",
@@ -1153,6 +1154,7 @@ test("下周排课经 Gateway 读取已激活半马计划，和夜检共用任�
       async listWeeklyPlanWeeks(user, master) {
         assert.equal(user, athleteA);
         assert.equal(master, currentPlan);
+        if (!hasFirstWeek) return [];
         return [{ week_start: "2026-12-07", master_plan_id: master, revision: 1 }];
       },
     },
@@ -1195,7 +1197,7 @@ test("下周排课经 Gateway 读取已激活半马计划，和夜检共用任�
   assert.deepEqual((await send("week2", "请帮我安排下周训练计划")).card, card);
   assert.equal(jobs.length, 1);
 
-  for (const question of ["下周课表生成了吗？", "不要生成下周的课表", "下周三改成休息"]) {
+  for (const question of ["本周怎么练？", "不要帮我生成本周的课表", "本周三改成休息", "下周课表生成了吗？", "不要生成下周的课表", "下周三改成休息"]) {
     assert.equal((await send(`read-${stack.llmRequests.length}`, question)).message, "查看课表");
   }
   assert.equal(stack.gateway.calls.length, 4);
@@ -1224,4 +1226,20 @@ test("下周排课经 Gateway 读取已激活半马计划，和夜检共用任�
   stack.gateway.masterPlan = { ...active, planId: currentPlan, content: { ...content, master_plan_id: currentPlan } };
   assert.deepEqual((await send("replaced")).card, { ...card, data: { ...card.data, job_id: "job-2" } });
   assert.equal(JSON.parse(jobs[2]!.inputJson).master_plan_id, currentPlan);
+
+  assert.match(String((await send("sunday", "本周排课")).message), /周日/);
+  t.mock.timers.setTime(Date.parse("2026-12-16T09:01:57Z"));
+  hasFirstWeek = false;
+  const thisWeek = "帮我生成本周的课表";
+  const catchUp = await stack.stream({ message: thisWeek, clientTurnId: "catch-up" });
+  assert.match(String(catchUp.done?.message), /本周仅从明天起排课.*跳过本周/);
+  assert.deepEqual(stack.gateway.calls.at(-2)?.input, { weekName: "2026-12-14_12-20" });
+  const catchUpCard = { ...card, data: { ...card.data, job_id: "job-3" } };
+  assert.deepEqual(catchUp.done?.card, catchUpCard);
+  assert.equal(jobs[3]?.idempotencyKey, `rolling:${athleteA}:${currentPlan}:2:20261216`);
+  assert.deepEqual((await send("catch-up-again", "请帮我安排这周的训练计划")).card, catchUpCard);
+  assert.equal(jobs.length, 4);
+  stack.gateway.weeklyPlan = { sessions: [] };
+  assert.match(String((await send("current-exists", thisWeek)).message), /已有课表/);
+  assert.equal(jobs.length, 4);
 });
