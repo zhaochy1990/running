@@ -18,7 +18,7 @@
 
 - 滚动批窗判定（边界触发/掉队追赶/到赛周收口）：`coach_agent/src/graph/rolling/window.ts`（`evaluateRollingWindow`，与 worker rolling handler、夜检共享单源）。
 - 调整提案行生命周期（pending → accepted / dismissed / superseded）：`src/go/internal/storage/plan_adjustment_models.go`。
-- 用户发送「帮我生成下周的课表」时，Coach 通过 Gateway 核实下周课表和激活计划。仅在下周缺课、未处于伤病模式且滚动窗口覆盖下周时，按夜检同一幂等键（用户、激活计划、批次起始周、上海日期）提交本批任务。已失败的任务允许当日再试一次。查询或调整已有安排不会触发续排。见 `src/coach_agent_api/src/coach/nextWeek.ts`。
+- 用户发送「帮我生成本周的课表」或「帮我生成下周的课表」时，Coach 通过 Gateway 核实目标周课表和激活计划。本周补排只保留明天起的训练，周日不再提交本周任务。仅在目标周缺课、未处于伤病模式且滚动窗口覆盖目标周时，按夜检同一幂等键（用户、激活计划、批次起始周、上海日期）提交本批任务。已失败的任务允许当日再试一次。查询或调整已有安排不会触发续排。见 `src/coach_agent_api/src/coach/requestWeek.ts`。
 
 ## 2. 夜检时序与触发时机
 

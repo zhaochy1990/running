@@ -39,7 +39,7 @@ markdown 渲染）；旧后端 + 新客户端 → 没有 `card`，同样走 mark
 | `run-review`（devops#1234） | QA 技能包声明 `output_cards: [run-review]`，由 `skills-runtime/artifacts.ts` 按本轮通过校验的 `get_activity_details` 证据组装（`schema_version: 1`），同时透出给 Admin 试跑 | `<coach-artifact>` + `<coach-card-shell>` + `<coach-chart>` 渲染活动指标、工作段/逐公里对比与缺测说明，CTA 打开活动详情；分享页只读无 CTA |
 | `training-status`（devops#1234） | QA 技能包声明 `output_cards: [training-status]`，仅按本轮实际查询且通过校验的负荷/恢复/HRV 基线/同步覆盖组装（`schema_version: 1`），保留 `null` 缺测日，同时透出给 Admin 试跑 | `<coach-artifact>` + `<coach-card-shell>` + `<coach-chart>` 渲染负荷与恢复趋势图（离屏 canvas 快照避免 `<scroll-view>` 原生层穿透）、单位、截止日、缺测与空态，CTA 打开训练状态页；分享页只读无 CTA |
 | `skill-pack-results`（devops#1231 / #1234） | QA 技能包节点：父包汇总多个子包时挂在最终回复的 `additional_kwargs.card`，同时附带子包已校验的 `run-review` / `training-status` 子卡 | `<coach-artifact>` 列出各执行包名称、版本、引用路径与证据数，并内嵌渲染子卡与子卡详情跳转；分享页只读无 CTA |
-| `weekly-plan-job` | Coach 的 `next_week` 节点仅在核实滚动任务后返回 `data: { job_id, week_start }`，日期为上海时区下周一 | 在原对话点击「查看排课进度」调用 `GET /api/users/me/coach/plan-jobs/{job_id}`。完成后按周一读取已保存的周课，校验归属计划、周次和激活状态，再展示每日摘要。分享页仅展示正文。 |
+| `weekly-plan-job` | Coach 的 `current_week` 和 `next_week` 节点仅在核实滚动任务后返回 `data: { job_id, week_start }`，日期为上海时区目标周的周一 | 在原对话点击「查看排课进度」调用 `GET /api/users/me/coach/plan-jobs/{job_id}`。完成后按周一读取已保存的周课，校验归属计划、周次和激活状态，再展示每日摘要。分享页仅展示正文。 |
 
 **信封随消息持久化**：业务节点把 `{$type, data}` 挂在产生它的回复消息自身
 （`additional_kwargs.card`），随 checkpoint（MySQL）落库。coach_agent_api 的

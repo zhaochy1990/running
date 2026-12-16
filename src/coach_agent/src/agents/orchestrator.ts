@@ -88,7 +88,7 @@ function readableAssignedSkills(
 
 export function getOrchestratorNode(
   modelConfig: ModelConfig,
-  routes: Partial<Record<IntentLabel | "next_week", string>> = {},
+  routes: Partial<Record<IntentLabel | "current_week" | "next_week", string>> = {},
   skillPacks?: SkillPackReader,
 ): GraphNode<typeof AgentsState> {
   // 角色 yaml 固定 api_kind=chat-completions（DeepSeek），直接取 ChatOpenAI。
@@ -104,10 +104,12 @@ export function getOrchestratorNode(
   const node: GraphNode<typeof AgentsState> = async (state, invocation) => {
     const latest = state.messages.at(-1);
     const request = latest?.getType() === "human" ? userMessageText(latest.content).trim() : "";
-    if (routes.next_week && isNextWeekRequest(request)) {
+    const week = requestedWeek(request);
+    const schedule = week && routes[week];
+    if (schedule) {
       return new Command({
         update: { intent: { intent: "weekly_plan" }, raceStrategy: null, activeSkill: null },
-        goto: routes.next_week,
+        goto: schedule,
       });
     }
     if (request === RACE_STRATEGY_REQUEST) {
@@ -207,13 +209,14 @@ function undecidedClassification(): ReturnType<typeof IntentClassificationSchema
   return { success: false, error: undefined as never };
 }
 
-function isNextWeekRequest(request: string): boolean {
+function requestedWeek(request: string): "current_week" | "next_week" | undefined {
   const text = request
     .replace(/\s/g, "")
     .replace(/^(?:教练[，,]?)?(?:请|麻烦)?(?:帮我|给我|为我|我想|我要)?/, "")
     .replace(/吧?[。！!]?$/, "");
-  return (
-    /^(?:生成|安排|制定|排|出)(?:一下|一份|个)?下(?:一)?(?:周|星期)的?(?:训练)?(?:课表|计划|课程|安排|课)$/.test(text) ||
-    /^下(?:一)?周排(?:一下)?课$/.test(text)
-  );
+  const match =
+    /^(?:生成|安排|制定|排|出)(?:一下|一份|个)?(本|这|下一?)(?:周|星期)的?(?:训练)?(?:课表|计划|课程|安排|课)$/.exec(text) ??
+    /^(本|这|下一?)周排(?:一下)?课$/.exec(text);
+  if (!match) return undefined;
+  return match[1]?.startsWith("下") ? "next_week" : "current_week";
 }
