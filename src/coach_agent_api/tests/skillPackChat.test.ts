@@ -1232,7 +1232,7 @@ test("本周和下周排课经 Gateway 读取已激活半马计划，和夜检�
   hasFirstWeek = false;
   const thisWeek = "帮我生成本周的课表";
   const catchUp = await stack.stream({ message: thisWeek, clientTurnId: "catch-up" });
-  assert.match(String(catchUp.done?.message), /本周仅从明天起排课/);
+  assert.match(String(catchUp.done?.message), /本周仅从明天起排课.*跳过本周/);
   assert.deepEqual(stack.gateway.calls.at(-2)?.input, { weekName: "2026-12-14_12-20" });
   const catchUpCard = { ...card, data: { ...card.data, job_id: "job-3" } };
   assert.deepEqual(catchUp.done?.card, catchUpCard);

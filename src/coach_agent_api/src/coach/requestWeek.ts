@@ -58,7 +58,7 @@ export async function requestWeek({ gateway, weeklyPlans, planJobs }: WeekDeps, 
       return (await gateway.getWeeklyPlan(userId, weekFolder(week))) ? existing : { message: `排课任务已结束，但还没查到 ${range} 的课表。` };
     }
     return {
-      message: `已提交 ${range} 的排课请求。系统会按当前计划生成包含${target}的整批课表。${target === "本周" ? "本周仅从明天起排课。" : ""}完成后可在「训练」中查看。`,
+      message: `已提交 ${range} 的排课请求。系统会按当前计划整批排课。${target === "本周" ? "本周仅从明天起排课，若没有剩余跑课，将跳过本周。" : ""}完成后可在「训练」中查看。`,
       job: { job_id: job.jobId, week_start: week },
     };
   } catch (error) {
