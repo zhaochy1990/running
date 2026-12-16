@@ -166,9 +166,8 @@
 .mpf-time__col {
   flex: 1;
   min-width: 0;
-  display: flex;
-  align-items: baseline;
-  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
   height: 80rpx;
   padding: 0 8rpx;
   background: var(--color-card);

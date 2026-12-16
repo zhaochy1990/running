@@ -59,17 +59,17 @@
         <view class="mpf-label">目标成绩<text class="mpf-label__hint">必填</text></view>
         <view class="mpf-time">
           <picker class="mpf-time__col" mode="selector" range="{{hourOptions}}" value="{{targetHourIndex}}" bindchange="onHourChange">
-            <view class="mpf-time__value {{targetHourIndex === 0 ? 'mpf-placeholder' : ''}}">{{hourOptions[targetHourIndex]}}</view>
+            <text class="mpf-time__value {{targetHourIndex === 0 ? 'mpf-placeholder' : ''}}">{{hourOptions[targetHourIndex]}}</text>
             <text class="mpf-time__unit">时</text>
           </picker>
           <text class="mpf-time__colon">:</text>
           <picker class="mpf-time__col" mode="selector" range="{{minuteRange}}" value="{{targetMinute}}" bindchange="onMinuteChange">
-            <view class="mpf-time__value">{{targetMinute}}</view>
+            <text class="mpf-time__value">{{targetMinute}}</text>
             <text class="mpf-time__unit">分</text>
           </picker>
           <text class="mpf-time__colon">:</text>
           <picker class="mpf-time__col" mode="selector" range="{{secondRange}}" value="{{targetSecond}}" bindchange="onSecondChange">
-            <view class="mpf-time__value">{{targetSecond}}</view>
+            <text class="mpf-time__value">{{targetSecond}}</text>
             <text class="mpf-time__unit">秒</text>
           </picker>
         </view>
