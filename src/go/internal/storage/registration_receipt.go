@@ -6,7 +6,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
@@ -71,14 +70,11 @@ func (s *Store) SettleRegistrationReceipt(ctx context.Context, receipt Registrat
 
 		remark := "注册奖励"
 		ledger := PointTransaction{
-			ID: uuid.NewString(), UserID: receipt.UserID, Type: PointTypeEarnRegister,
+			UserID: receipt.UserID, Type: PointTypeEarnRegister,
 			Amount: registrationRewardPoints, Ref: receipt.EventID, Remark: &remark, CreatedAt: receipt.RegisteredAt,
 		}
-		if err := tx.Create(&ledger).Error; err != nil {
-			return err
-		}
 		now := time.Now().UTC()
-		if err := addPointBalance(tx, receipt.UserID, registrationRewardPoints, now); err != nil {
+		if _, err := awardNewcomerReward(tx, ledger, now); err != nil {
 			return err
 		}
 		if inviterID != "" {
