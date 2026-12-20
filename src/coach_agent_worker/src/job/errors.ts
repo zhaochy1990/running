@@ -59,6 +59,7 @@ export const ERROR_CODES = {
   JOB_NOT_FOUND: "job_not_found",
   /** Stale-running reconcile: no heartbeat for too long. */
   HEARTBEAT_TIMEOUT: "heartbeat_timeout",
+  ROLLING_QUEUE_UNCLAIMED: "rolling_queue_unclaimed",
 } as const;
 
 export type HandlerResult = {

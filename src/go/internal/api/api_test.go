@@ -161,6 +161,23 @@ func (f *fakeJobs) FailStaleRunningJobs(_ context.Context, olderThan, now time.T
 	return count, nil
 }
 
+func (f *fakeJobs) FailUnclaimedQueuedJobs(_ context.Context, olderThan, now time.Time, errorCode string, jobTypes []string, closable func(*job.Job) bool) (int64, error) {
+	var count int64
+	for _, j := range f.byID {
+		if len(jobTypes) > 0 && !slices.Contains(jobTypes, j.Type) {
+			continue
+		}
+		if j.Status == job.StatusQueued && j.Attempts == 0 && j.HeartbeatAt == nil && j.Stage != job.StagePublished && j.CreatedAt.Before(olderThan) && closable(j) {
+			j.Status = job.StatusFailed
+			j.ErrorCode = errorCode
+			j.CompletedAt = &now
+			j.UpdatedAt = now
+			count++
+		}
+	}
+	return count, nil
+}
+
 // ListAllJobs lists standalone jobs matching the filters (ADR 0033).
 func (f *fakeJobs) ListAllJobs(_ context.Context, opts job.PipelineListOptions) ([]*job.Job, int64, error) {
 	var out []*job.Job

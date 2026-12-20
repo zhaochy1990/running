@@ -1,6 +1,28 @@
+import { RollingJobRequest } from "@stride/contract";
 import type { JobTransition, PlanJob, PlanJobMessage } from "../../src/job/model.js";
 import { isTerminal } from "../../src/job/model.js";
 import { JobStateChangedError, type PlanJobStore, type QueuePublisher } from "../../src/job/ports.js";
+
+export const PUBLISHED_STAGE = "published";
+
+function unclaimedRollingRequest(row: PlanJob, olderThan: Date): boolean {
+  if (
+    row.jobType !== "generate_rolling_block" ||
+    row.status !== "queued" ||
+    row.attempts !== 0 ||
+    row.heartbeatAt !== null ||
+    row.stage === PUBLISHED_STAGE ||
+    row.createdAt.getTime() >= olderThan.getTime() ||
+    row.idempotencyKey?.includes(":retry") === true
+  ) {
+    return false;
+  }
+  try {
+    return RollingJobRequest.parse(JSON.parse(row.inputJson)).scope !== undefined;
+  } catch {
+    return false;
+  }
+}
 
 /** In-memory PlanJobStore test double (mirrors Go's compare-and-set semantics). */
 export class FakePlanJobStore implements PlanJobStore {
@@ -9,6 +31,10 @@ export class FakePlanJobStore implements PlanJobStore {
   transitions: Array<{ jobId: string; change: JobTransition }> = [];
   /** When set, transitions throw (infra fault). */
   faultClaim = false;
+  marks: string[] = [];
+  markAttempts = 0;
+  markFailures = 0;
+  markRace = false;
 
   async create(job: PlanJob): Promise<{ jobId: string; created: boolean }> {
     if (job.idempotencyKey !== null) {
@@ -68,6 +94,28 @@ export class FakePlanJobStore implements PlanJobStore {
       }
     }
     return failed;
+  }
+
+  async markPublished(jobId: string): Promise<void> {
+    this.markAttempts += 1;
+    if (this.markRace) throw new JobStateChangedError(jobId);
+    if (this.markAttempts <= this.markFailures) throw new Error("go api unavailable");
+    await this.transition(jobId, { from: "queued", to: "queued", stage: PUBLISHED_STAGE });
+    this.marks.push(jobId);
+  }
+
+  async closeUnclaimed(olderThan: Date, errorCode: string): Promise<number> {
+    let closed = 0;
+    for (const row of this.rows.values()) {
+      if (!unclaimedRollingRequest(row, olderThan)) continue;
+      row.status = "failed";
+      row.errorCode = errorCode;
+      row.errorMessage = "queued request was never claimed; closed by reconcile";
+      row.completedAt = olderThan;
+      this.rows.set(row.jobId, structuredClone(row));
+      closed += 1;
+    }
+    return closed;
   }
 
   static fixture(overrides: Partial<PlanJob> = {}): PlanJob {

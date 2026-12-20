@@ -1,6 +1,6 @@
 import { ERROR_CODES, newPermanentError } from "../job/errors.js";
 import { type JobTransition, PLAN_JOB_TYPES, type PlanJob, type PlanJobStatus, type PlanJobType } from "../job/model.js";
-import { JobStateChangedError, type PlanJobStore } from "../job/ports.js";
+import { JobStateChangedError, type PlanJobStore, PUBLISHED_STAGE } from "../job/ports.js";
 
 /** Wire shape of Go's `jobStateResponse` (api/dto.go). */
 interface JobRowDto {
@@ -94,6 +94,27 @@ export class GoJobClient implements PlanJobStore {
     });
     if (response.status !== 200) {
       throw this.describe("stale-running reconcile", response, await safeText(response));
+    }
+    const body = (await response.json()) as { failed?: number };
+    return typeof body.failed === "number" ? body.failed : 0;
+  }
+
+  async markPublished(jobId: string): Promise<void> {
+    const response = await this.call("POST", `/api/internal/jobs/${encodeURIComponent(jobId)}/transition`, {
+      from: "queued",
+      to: "queued",
+      stage: PUBLISHED_STAGE,
+    });
+    if (response.status === 409 || response.status === 404) return;
+    if (response.status !== 200) {
+      throw this.describe("job mark published", response, await safeText(response));
+    }
+  }
+
+  async closeUnclaimed(olderThan: Date): Promise<number> {
+    const response = await this.call("POST", "/api/internal/jobs/unclaimed", { older_than: olderThan.toISOString() });
+    if (response.status !== 200) {
+      throw this.describe("unclaimed reconcile", response, await safeText(response));
     }
     const body = (await response.json()) as { failed?: number };
     return typeof body.failed === "number" ? body.failed : 0;

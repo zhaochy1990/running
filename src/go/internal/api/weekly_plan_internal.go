@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
+	"github.com/zhaochy1990/stride/internal/job"
 	"github.com/zhaochy1990/stride/internal/storage"
 )
 
@@ -134,7 +135,7 @@ func (w *weeklyPlanRoutes) batchApply(c *gin.Context) {
 		}
 		requestedWeeks = append(requestedWeeks, weekStart)
 	}
-	guard, rejection := w.authorizeRollingPublish(ctx, userID, body, requestedWeeks)
+	guard, rejection := w.rollingPublishGuard(ctx, userID, body, requestedWeeks)
 	if rejection != nil {
 		c.JSON(rejection.status, errorResponse{Error: rejection.code})
 		return
@@ -292,5 +293,5 @@ func (w *weeklyPlanRoutes) listInternalWeeks(c *gin.Context) {
 		})
 	}
 	sort.Slice(weeks, func(i, j int) bool { return weeks[i].WeekStart < weeks[j].WeekStart })
-	c.JSON(http.StatusOK, listInternalWeeksResponse{Weeks: weeks, Protocol: rollingPublishProtocol, InsertOnlySupported: w.jobs != nil})
+	c.JSON(http.StatusOK, listInternalWeeksResponse{Weeks: weeks, Protocol: job.RollingScopeProtocol, InsertOnlySupported: w.jobs != nil})
 }

@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { getLogger } from "@stride/common";
 import type { PlanJob, PlanJobType } from "./model.js";
-import type { PlanJobStore, QueuePublisher } from "./ports.js";
+import { JobStateChangedError, type PlanJobStore, type QueuePublisher } from "./ports.js";
+
+const logger = getLogger("plan-job/enqueue");
+const publishMarkAttempts = 3;
+const publishMarkRetryDelaysMs = [200, 500];
 
 export interface EnqueueSpec {
   jobType: PlanJobType;
@@ -28,6 +33,7 @@ export class PlanJobEnqueuer {
     private readonly store: PlanJobStore,
     private readonly publisher: QueuePublisher,
     private readonly now: () => Date = () => new Date(),
+    private readonly sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   ) {}
 
   async enqueue(spec: EnqueueSpec, estimatedDurationSeconds: number): Promise<EnqueueResult> {
@@ -62,7 +68,25 @@ export class PlanJobEnqueuer {
     } catch (error) {
       await this.failClosed(created.jobId, error);
     }
+    await this.markPublished(created.jobId);
     return { jobId: created.jobId, estimatedDurationSeconds, published: true };
+  }
+
+  private async markPublished(jobId: string): Promise<void> {
+    for (let attempt = 1; attempt <= publishMarkAttempts; attempt += 1) {
+      try {
+        await this.store.markPublished(jobId);
+        return;
+      } catch (error) {
+        if (error instanceof JobStateChangedError) return;
+        const delay = publishMarkRetryDelaysMs[attempt - 1];
+        if (delay === undefined) {
+          logger.error({ jobId, error: error instanceof Error ? error.message : String(error) }, "plan-job publish marker could not be written");
+          return;
+        }
+        await this.sleep(delay);
+      }
+    }
   }
 
   /** Publish failure: durably mark the row failed so the pointer cannot execute. */

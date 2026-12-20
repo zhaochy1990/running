@@ -1,0 +1,355 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { reconcilePlanJobs } from "../../src/app/reconcile.js";
+import { PlanJobDispatcher } from "../../src/job/dispatch.js";
+import { PlanJobEnqueuer } from "../../src/job/enqueue.js";
+import { ERROR_CODES, type Handler } from "../../src/job/errors.js";
+import type { PlanJob, PlanJobMessage } from "../../src/job/model.js";
+import { FakePlanJobStore, FakePublisher } from "./fakes.js";
+
+const POLICY = { maxAttempts: 2, baseBackoffMs: 10_000, maxBackoffMs: 60_000 };
+const WINDOW_MS = 900_000;
+const JOB_MINUTES = 4;
+const BACKLOG_SIZE = 6;
+const NIGHT = new Date("2030-02-23T12:00:00.000Z");
+
+const scopedInput = (week: number) =>
+  JSON.stringify({
+    request_id: `req-${week}`,
+    master_plan_id: "937f592a-9354-4ee4-8a5c-5b2593511001",
+    as_of: NIGHT.toISOString(),
+    scope: {
+      protocol: 1,
+      kind: "block",
+      origin: "scan",
+      day: "2030-02-23",
+      master_revision: 3,
+      start_week: week,
+      end_week: week + 1,
+      earliest_date: "2030-02-24",
+      week_starts: ["2030-02-18", "2030-02-25"],
+      targets: ["2030-02-18", "2030-02-25"],
+      omittable: [],
+    },
+  });
+
+function rowOf(store: FakePlanJobStore, jobId: string): PlanJob {
+  const row = store.rows.get(jobId);
+  assert.ok(row, `${jobId} must exist`);
+  return row;
+}
+
+function messageOf(publisher: FakePublisher, index: number): PlanJobMessage {
+  const message = publisher.work[index];
+  assert.ok(message, `pointer ${index} must exist`);
+  return message;
+}
+
+function queuedRolling(overrides: Partial<PlanJob> & { jobId: string; userId: string }): PlanJob {
+  return FakePlanJobStore.fixture({
+    jobType: "generate_rolling_block",
+    inputJson: scopedInput(7),
+    idempotencyKey: `rolling:${overrides.userId}:937f592a-9354-4ee4-8a5c-5b2593511001:7:20300223`,
+    createdAt: NIGHT,
+    updatedAt: NIGHT,
+    ...overrides,
+  });
+}
+
+function recordingDispatcher(store: FakePlanJobStore, publisher: FakePublisher, now: () => Date, executed: string[]) {
+  const handler: Handler = async (job) => {
+    executed.push(job.jobId);
+    return { result: "ok" };
+  };
+  return new PlanJobDispatcher(store, new Map([["generate_rolling_block", handler]]), publisher, POLICY, { now });
+}
+
+async function serialBacklog(markerAvailable: boolean) {
+  let clock = NIGHT;
+  const store = new FakePlanJobStore();
+  const publisher = new FakePublisher();
+  if (!markerAvailable) store.markFailures = Number.POSITIVE_INFINITY;
+  const enqueuer = new PlanJobEnqueuer(
+    store,
+    publisher,
+    () => clock,
+    async () => {},
+  );
+  for (let index = 0; index < BACKLOG_SIZE; index += 1) {
+    await enqueuer.enqueue(
+      {
+        jobType: "generate_rolling_block",
+        userId: `user-${index}`,
+        inputJson: scopedInput(7),
+        idempotencyKey: `rolling:user-${index}:937f592a-9354-4ee4-8a5c-5b2593511001:7:20300223`,
+      },
+      300,
+    );
+  }
+  const executed: string[] = [];
+  const dispatcher = recordingDispatcher(store, publisher, () => clock, executed);
+  const waitsBeforeStart: number[] = [];
+  const closedPerSweep: number[] = [];
+  for (const message of publisher.work) {
+    clock = new Date(clock.getTime() + JOB_MINUTES * 60_000);
+    waitsBeforeStart.push(clock.getTime() - NIGHT.getTime());
+    const outcome = await reconcilePlanJobs({ store, staleRunningMs: WINDOW_MS }, clock);
+    assert.equal(outcome.staleRunning, 0);
+    closedPerSweep.push(outcome.unclaimed);
+    await dispatcher.dispatch(message);
+  }
+  return { store, executed, waitsBeforeStart, closedPerSweep };
+}
+
+test("six-task serial backlog: requests waiting past the window all execute and none is closed", async () => {
+  const { store, executed, waitsBeforeStart, closedPerSweep } = await serialBacklog(true);
+  assert.ok(
+    waitsBeforeStart.slice(-2).every((wait) => wait > WINDOW_MS),
+    "the last two requests wait beyond the stale window",
+  );
+  assert.deepEqual(closedPerSweep, new Array(BACKLOG_SIZE).fill(0));
+  assert.equal(executed.length, BACKLOG_SIZE);
+  for (const row of store.rows.values()) {
+    assert.equal(row.status, "done", `${row.jobId} must finish`);
+    assert.equal(row.attempts, 1);
+  }
+});
+
+test("control: the same backlog without publish markers loses the requests that waited past the window", async () => {
+  const { store, executed, closedPerSweep } = await serialBacklog(false);
+  assert.equal(executed.length, 3, "the fourth request is still waiting when the window passes");
+  assert.deepEqual(closedPerSweep, [0, 0, 0, 3, 0, 0]);
+  for (const row of store.rows.values()) {
+    if (executed.includes(row.jobId)) {
+      assert.equal(row.status, "done");
+      continue;
+    }
+    assert.equal(row.status, "failed", `${row.jobId} without a marker and without a claim is closed as never published`);
+    assert.equal(row.errorCode, ERROR_CODES.ROLLING_QUEUE_UNCLAIMED);
+  }
+});
+
+test("outage recovery: published rows beyond the window execute, rows created without a pointer are closed", async () => {
+  const store = new FakePlanJobStore();
+  const publisher = new FakePublisher();
+  await store.create(queuedRolling({ jobId: "published", userId: "user-a" }));
+  await store.create(queuedRolling({ jobId: "orphan", userId: "user-b" }));
+  await store.create(queuedRolling({ jobId: "retry", userId: "user-c", idempotencyKey: "rolling:user-c:m:7:20300223:retry" }));
+  await store.create(
+    FakePlanJobStore.fixture({
+      jobId: "legacy",
+      userId: "user-d",
+      jobType: "generate_rolling_block",
+      inputJson: JSON.stringify({ request_id: "legacy" }),
+      idempotencyKey: "rolling:user-d:m:7:20300223",
+      createdAt: NIGHT,
+      updatedAt: NIGHT,
+    }),
+  );
+  await store.markPublished("published");
+
+  const recovered = new Date(NIGHT.getTime() + 2 * 3_600_000);
+  const outcome = await reconcilePlanJobs({ store, staleRunningMs: WINDOW_MS }, recovered);
+  assert.deepEqual(outcome, { staleRunning: 0, unclaimed: 1 });
+  const orphan = rowOf(store, "orphan");
+  assert.equal(orphan.status, "failed");
+  assert.equal(orphan.errorCode, ERROR_CODES.ROLLING_QUEUE_UNCLAIMED);
+  for (const id of ["published", "retry", "legacy"]) {
+    assert.equal(rowOf(store, id).status, "queued", `${id} must survive the sweep`);
+  }
+
+  const executed: string[] = [];
+  const dispatcher = recordingDispatcher(store, publisher, () => recovered, executed);
+  const pointer = (jobId: string, userId: string): PlanJobMessage => ({ jobId, userId });
+  await dispatcher.dispatch(pointer("published", "user-a"));
+  await dispatcher.dispatch(pointer("orphan", "user-b"));
+  await dispatcher.dispatch(pointer("published", "user-a"));
+  await dispatcher.dispatch(pointer("orphan", "user-b"));
+  assert.deepEqual(executed, ["published"]);
+  assert.equal(rowOf(store, "published").status, "done");
+  assert.equal(rowOf(store, "orphan").status, "failed");
+});
+
+test("a pointer whose marker was lost still runs inside the window", async () => {
+  const store = new FakePlanJobStore();
+  const publisher = new FakePublisher();
+  store.markFailures = Number.POSITIVE_INFINITY;
+  const enqueuer = new PlanJobEnqueuer(
+    store,
+    publisher,
+    () => NIGHT,
+    async () => {},
+  );
+  const receipt = await enqueuer.enqueue(
+    { jobType: "generate_rolling_block", userId: "user-a", inputJson: scopedInput(7), idempotencyKey: "rolling:user-a:m:7:20300223" },
+    300,
+  );
+  assert.equal(receipt.published, true);
+  assert.equal(rowOf(store, receipt.jobId).stage, "");
+
+  const executed: string[] = [];
+  const dispatcher = recordingDispatcher(store, publisher, () => NIGHT, executed);
+  const insideWindow = new Date(NIGHT.getTime() + WINDOW_MS - 60_000);
+  assert.deepEqual(await reconcilePlanJobs({ store, staleRunningMs: WINDOW_MS }, insideWindow), { staleRunning: 0, unclaimed: 0 });
+  await dispatcher.dispatch(messageOf(publisher, 0));
+  assert.deepEqual(executed, [receipt.jobId]);
+  assert.equal(rowOf(store, receipt.jobId).status, "done");
+});
+
+test("enqueue marks the row published only after the pointer is published", async () => {
+  const store = new FakePlanJobStore();
+  const publisher = new FakePublisher();
+  publisher.publishWork = async (message) => {
+    assert.deepEqual(store.marks, [], "the marker is written after the publish");
+    publisher.work.push(message);
+  };
+  const enqueuer = new PlanJobEnqueuer(
+    store,
+    publisher,
+    () => NIGHT,
+    async () => {},
+  );
+  const request = {
+    jobType: "generate_rolling_block" as const,
+    userId: "user-a",
+    inputJson: scopedInput(7),
+    idempotencyKey: "rolling:user-a:m:7:20300223",
+  };
+
+  const receipt = await enqueuer.enqueue(request, 300);
+  assert.deepEqual(store.marks, [receipt.jobId]);
+  const marks = store.transitions.filter((entry) => entry.change.stage === "published");
+  assert.equal(marks.length, 1);
+  assert.equal(marks[0]?.change.from, "queued");
+  assert.equal(marks[0]?.change.to, "queued");
+  assert.equal(rowOf(store, receipt.jobId).status, "queued");
+
+  const repeated = await enqueuer.enqueue(request, 300);
+  assert.equal(repeated.published, false);
+  assert.deepEqual(store.marks, [receipt.jobId]);
+});
+
+test("a failed marker write is retried and never fails the enqueue", async () => {
+  const store = new FakePlanJobStore();
+  const publisher = new FakePublisher();
+  store.markFailures = 2;
+  const waits: number[] = [];
+  const enqueuer = new PlanJobEnqueuer(
+    store,
+    publisher,
+    () => NIGHT,
+    async (ms) => {
+      waits.push(ms);
+    },
+  );
+  const receipt = await enqueuer.enqueue(
+    { jobType: "generate_rolling_block", userId: "user-a", inputJson: scopedInput(7), idempotencyKey: "rolling:user-a:m:7:20300223" },
+    300,
+  );
+  assert.equal(receipt.published, true);
+  assert.equal(rowOf(store, receipt.jobId).stage, "published");
+  assert.equal(store.markAttempts, 3);
+  assert.equal(waits.length, 2);
+});
+
+test("a marker that lost a claim race is left alone", async () => {
+  const store = new FakePlanJobStore();
+  const publisher = new FakePublisher();
+  store.markRace = true;
+  const waits: number[] = [];
+  const enqueuer = new PlanJobEnqueuer(
+    store,
+    publisher,
+    () => NIGHT,
+    async (ms) => {
+      waits.push(ms);
+    },
+  );
+  const receipt = await enqueuer.enqueue(
+    { jobType: "generate_rolling_block", userId: "user-a", inputJson: scopedInput(7), idempotencyKey: "rolling:user-a:m:7:20300223" },
+    300,
+  );
+  assert.equal(receipt.published, true);
+  assert.equal(store.markAttempts, 1);
+  assert.equal(waits.length, 0);
+  assert.equal(rowOf(store, receipt.jobId).status, "queued");
+});
+
+test("publish failure fail-closes the row without marking it", async () => {
+  const store = new FakePlanJobStore();
+  const publisher = new FakePublisher();
+  publisher.failPublish = true;
+  const enqueuer = new PlanJobEnqueuer(
+    store,
+    publisher,
+    () => NIGHT,
+    async () => {},
+  );
+  await assert.rejects(
+    enqueuer.enqueue({ jobType: "generate_rolling_block", userId: "user-a", inputJson: scopedInput(7), idempotencyKey: "rolling:user-a:m:7:20300223" }, 300),
+    /publish failed/,
+  );
+  const failedJobId = [...store.rows.keys()][0];
+  assert.ok(failedJobId);
+  const row = rowOf(store, failedJobId);
+  assert.equal(row.status, "failed");
+  assert.equal(row.stage, "");
+  assert.equal(store.markAttempts, 0);
+});
+
+test("the unclaimed sweep keeps every row a claim, a retry, a backoff or a legacy request protects", async () => {
+  const store = new FakePlanJobStore();
+  await store.create(queuedRolling({ jobId: "closable", userId: "user-a" }));
+  await store.create(queuedRolling({ jobId: "retry", userId: "user-b", idempotencyKey: "rolling:user-b:m:7:20300223:retry" }));
+  await store.create(queuedRolling({ jobId: "backoff", userId: "user-c", attempts: 1, stage: "planning_phases" }));
+  await store.create(queuedRolling({ jobId: "running", userId: "user-d", status: "running", attempts: 1 }));
+  await store.create(
+    FakePlanJobStore.fixture({
+      jobId: "legacy",
+      userId: "user-e",
+      jobType: "generate_rolling_block",
+      inputJson: JSON.stringify({ request_id: "legacy" }),
+      createdAt: NIGHT,
+      updatedAt: NIGHT,
+    }),
+  );
+  await store.create(
+    FakePlanJobStore.fixture({
+      jobId: "foreign-type",
+      userId: "user-f",
+      jobType: "generate_master_plan",
+      inputJson: scopedInput(7),
+      createdAt: NIGHT,
+      updatedAt: NIGHT,
+    }),
+  );
+  await store.create(queuedRolling({ jobId: "recent", userId: "user-g", createdAt: new Date(NIGHT.getTime() + 3_600_000), updatedAt: NIGHT }));
+
+  const outcome = await reconcilePlanJobs({ store, staleRunningMs: WINDOW_MS }, new Date(NIGHT.getTime() + WINDOW_MS + 60_000));
+  assert.deepEqual(outcome, { staleRunning: 0, unclaimed: 1 });
+  assert.equal(rowOf(store, "closable").errorCode, ERROR_CODES.ROLLING_QUEUE_UNCLAIMED);
+  for (const id of ["retry", "backoff", "running", "legacy", "foreign-type", "recent"]) {
+    assert.notEqual(rowOf(store, id).status, "failed", `${id} must survive`);
+  }
+});
+
+test("the stale-running sweep and the unclaimed sweep share one window and keep their own error codes", async () => {
+  const store = new FakePlanJobStore();
+  await store.create(
+    FakePlanJobStore.fixture({
+      jobId: "stale",
+      userId: "user-a",
+      status: "running",
+      attempts: 1,
+      heartbeatAt: new Date(NIGHT.getTime() + 60_000),
+      createdAt: NIGHT,
+      updatedAt: NIGHT,
+    }),
+  );
+  await store.create(queuedRolling({ jobId: "orphan", userId: "user-b" }));
+  const now = new Date(NIGHT.getTime() + WINDOW_MS + 120_000);
+  const outcome = await reconcilePlanJobs({ store, staleRunningMs: WINDOW_MS }, now);
+  assert.deepEqual(outcome, { staleRunning: 1, unclaimed: 1 });
+  assert.equal(rowOf(store, "stale").errorCode, ERROR_CODES.HEARTBEAT_TIMEOUT);
+  assert.equal(rowOf(store, "orphan").errorCode, ERROR_CODES.ROLLING_QUEUE_UNCLAIMED);
+});

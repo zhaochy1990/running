@@ -58,6 +58,7 @@ type JobTransitioner interface {
 // scoped to the caller's own job types.
 type JobStaleRunner interface {
 	FailStaleRunningJobs(ctx context.Context, olderThan, now time.Time, errorCode string, jobTypes []string) (int64, error)
+	FailUnclaimedQueuedJobs(ctx context.Context, olderThan, now time.Time, errorCode string, jobTypes []string, closable func(*job.Job) bool) (int64, error)
 }
 
 // JobAdminLister lists standalone jobs across all users (admin async surface).
@@ -612,6 +613,7 @@ func (s *Service) Router() *gin.Engine {
 	authed.GET("/api/internal/jobs/:job_id", s.getInternalJob)
 	authed.POST("/api/internal/jobs/:job_id/transition", s.transitionJob)
 	authed.POST("/api/internal/jobs/stale-running", s.failStaleRunningJobs)
+	authed.POST("/api/internal/jobs/unclaimed", s.failUnclaimedQueuedJobs)
 	// Rolling weekly materialization channel (#858 PR-A): the TS worker applies
 	// weekly docs in batches and lists materialized weeks (internal tier only).
 	s.weeklyPlan.registerInternal(authed)
