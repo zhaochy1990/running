@@ -69,6 +69,16 @@ export class GoJobClient implements PlanJobStore {
     return toDomain((await response.json()) as JobRowDto);
   }
 
+  async getByIdempotencyKey(userId: string, idempotencyKey: string): Promise<PlanJob | null> {
+    const query = new URLSearchParams({ user_id: userId, idempotency_key: idempotencyKey });
+    const response = await this.call("GET", `/api/internal/jobs/by-key?${query.toString()}`);
+    if (response.status === 404) return null;
+    if (response.status !== 200) {
+      throw this.describe("job lookup by key", response, await safeText(response));
+    }
+    return toDomain((await response.json()) as JobRowDto);
+  }
+
   async transition(jobId: string, change: JobTransition): Promise<PlanJob> {
     const response = await this.call("POST", `/api/internal/jobs/${encodeURIComponent(jobId)}/transition`, toWire(change));
     if (response.status === 409) {

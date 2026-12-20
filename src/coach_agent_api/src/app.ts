@@ -4,6 +4,7 @@ import { Hono } from "hono";
 import { requestId } from "hono/request-id";
 import { type AuthEnv, createAuthMiddleware, createInternalTokenMiddleware, createOptionalAuthMiddleware, type JwtVerifier } from "./auth.js";
 import type { CoachInvoker } from "./coach/coachInvoker.js";
+import type { RollingAttributionDeps } from "./coach/rollingAttribution.js";
 import type { RollingScanRunner } from "./coach/rollingScan.js";
 import type { StrengthReviewRecords } from "./coach/strengthReviewSession.js";
 import type { CoachDataDeleter } from "./persistence/deletion.js";
@@ -43,6 +44,7 @@ export interface AppDependencies {
   checkpointer?: ThreadHistoryReader;
   /** When provided, exposes the deterministic plan-job enqueue/poll endpoints. */
   planJobs?: PlanJobsService;
+  rollingAttribution?: RollingAttributionDeps;
   /**
    * #858 夜检扫描内部端点（POST /api/internal/coach/rolling-scan）：internalToken
    * 为空不挂载（secrets 未配置的部署整体跳过，配置即生效）。
@@ -119,6 +121,7 @@ export function createApp(dependencies: AppDependencies): Hono<AuthEnv> {
     registerPlanJobRoutes(app, {
       planJobs: dependencies.planJobs,
       auth: createAuthMiddleware(dependencies.jwtVerifier),
+      ...(dependencies.rollingAttribution !== undefined ? { rolling: dependencies.rollingAttribution } : {}),
     });
   }
 

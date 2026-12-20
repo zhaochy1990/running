@@ -614,6 +614,7 @@ func (s *Service) Router() *gin.Engine {
 	authed.POST("/api/internal/jobs/:job_id/transition", s.transitionJob)
 	authed.POST("/api/internal/jobs/stale-running", s.failStaleRunningJobs)
 	authed.POST("/api/internal/jobs/unclaimed", s.failUnclaimedQueuedJobs)
+	authed.GET("/api/internal/jobs/by-key", s.getInternalJobByKey)
 	// Rolling weekly materialization channel (#858 PR-A): the TS worker applies
 	// weekly docs in batches and lists materialized weeks (internal tier only).
 	s.weeklyPlan.registerInternal(authed)

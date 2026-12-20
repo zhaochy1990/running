@@ -226,17 +226,18 @@ export class MySqlDataProvider implements DataProvider {
    */
   async listActiveMasterPlans(
     onInvalidContent?: (plan: { userId: string; planId: string }) => void,
-  ): Promise<Array<{ userId: string; planId: string; content: Record<string, unknown> }>> {
+  ): Promise<Array<{ userId: string; planId: string; revision: number; content: Record<string, unknown> }>> {
     const [rows] = await this.pool.query<RowDataPacket[]>(
-      `SELECT user_id, plan_id, content
+      `SELECT user_id, plan_id, revision, content
          FROM master_plan
         WHERE content_version = 2 AND status = 'active'
         ORDER BY created_at ASC, plan_id ASC`,
     );
-    const active: Array<{ userId: string; planId: string; content: Record<string, unknown> }> = [];
+    const active: Array<{ userId: string; planId: string; revision: number; content: Record<string, unknown> }> = [];
     for (const row of rows) {
       const userId = row.user_id as string;
       const planId = row.plan_id as string;
+      const revision = Number(row.revision ?? 0);
       let content: Record<string, unknown>;
       try {
         content = parsePlanContent(row.content, "master_plan");
@@ -246,7 +247,7 @@ export class MySqlDataProvider implements DataProvider {
         continue;
       }
       if (content.policy === undefined || content.policy === null || typeof content.policy !== "object") continue;
-      active.push({ userId, planId, content });
+      active.push({ userId, planId, revision, content });
     }
     return active;
   }

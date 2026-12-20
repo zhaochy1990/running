@@ -114,7 +114,7 @@ async function dryRun(): Promise<void> {
     } else {
       content = raw;
     }
-    plans = [{ userId: USER_ID, planId: String(content.master_plan_id ?? USER_ID), content }];
+    plans = [{ userId: USER_ID, planId: String(content.master_plan_id ?? USER_ID), revision: 1, content }];
     console.log(`[dry] prod 无 active v3 行 → 用 ${contentPath} 内存构造 content 走同一判定函数`);
   }
   console.log(`[dry] active v3 计划 ${plans.length} 个：${plans.map((plan) => `${plan.userId.slice(0, 8)}…(row ${plan.planId.slice(0, 8)}…)`).join(" ")}`);
@@ -268,7 +268,7 @@ async function applyE2e(): Promise<void> {
   content.policy = artifact.policy;
   content.skeleton = artifact.skeleton;
   content.anchor = artifact.anchor;
-  const plan: ScanPlanRef = { userId: USER_ID, planId: "11111111-2222-3333-4444-555555555555", content };
+  const plan: ScanPlanRef = { userId: USER_ID, planId: "11111111-2222-3333-4444-555555555555", revision: 1, content };
   const weeklyRows = weeklyDocs.map((doc) => ({ week_start: doc.week_name.slice(0, 10), master_plan_id: masterPlanId, revision: 1 }));
   const eventWeek = addDays(mondayOnOrBefore(shanghaiDay(nowIso)), -7);
   const eventDoc = weeklyDocs.find((doc) => doc.week_name.slice(0, 10) === eventWeek) ?? null;

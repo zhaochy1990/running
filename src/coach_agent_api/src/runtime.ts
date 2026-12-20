@@ -17,13 +17,14 @@ import { CoachInvokerImpl } from "./coach/coachInvoker.js";
 import { createAuthOpenidResolver } from "./coach/lotteryOpenid.js";
 import { createLotterySyncTrigger } from "./coach/lotterySyncTrigger.js";
 import { requestWeek } from "./coach/requestWeek.js";
+import type { RollingAttributionDeps } from "./coach/rollingAttribution.js";
 import { createRollingScanRunner } from "./coach/rollingScan.js";
 import { CoachToolGateway } from "./coach/toolGateway.js";
 import type { ApiConfig } from "./dto/config.js";
 import { MySqlCoachDataDeleter } from "./persistence/deletion.js";
 import { createPersistence, type Persistence } from "./persistence/index.js";
 import { MySqlWatchCredentialReader } from "./persistence/watchCredentials.js";
-import type { PlanJobsService } from "./routes/planJobs.js";
+import type { PlanJobKeyLookup, PlanJobsService } from "./routes/planJobs.js";
 import { AuthWxacodeClient } from "./routes/shares.js";
 import { buildSkillTrialModel } from "./routes/skillTrials.js";
 
@@ -95,7 +96,7 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
         },
         PLAN_JOB_ESTIMATED_DURATIONS_SECONDS[jobType as PlanJobType],
       );
-    const planJobs: PlanJobsService = {
+    const planJobs: PlanJobsService & PlanJobKeyLookup = {
       enqueue: enqueuePlanJob,
       // The row is Go's, so the ownership check is ours: a job id alone must not
       // let one athlete read another's job through this route.
@@ -103,10 +104,19 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
         const job = await planJobStore.get(jobId);
         return job !== null && job.userId === userId ? job : null;
       },
+      findByKey: async (userId, idempotencyKey) => {
+        const job = await planJobStore.getByIdempotencyKey(userId, idempotencyKey);
+        return job !== null && job.userId === userId ? job : null;
+      },
     };
 
     const weeklyPlans = new GoWeeklyPlanClient(apiConfig.goApi.baseUrl, apiConfig.goApi.internalToken);
-    await coachInvoker.initialize(gateway ? (userId, day, target) => requestWeek({ gateway, weeklyPlans, planJobs }, userId, day, target) : undefined);
+    const rollingAttribution: RollingAttributionDeps | undefined = gateway === undefined ? undefined : { gateway, weeklyPlans };
+    await coachInvoker.initialize(
+      gateway
+        ? (userId, day, target, mode, binding) => requestWeek({ gateway, weeklyPlans, planJobs }, userId, day, target, undefined, { mode, binding })
+        : undefined,
+    );
 
     const jwtVerifier = createJwtVerifier({
       publicKeyPem: await resolvePublicKeyPem(apiConfig.auth),
@@ -152,6 +162,7 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
         // #891 聊天内绑赛：续轮从线程持久层回填 race target。
         threadRaceTargets: persistence.threadRaceTargets,
         planJobs,
+        ...(rollingAttribution !== undefined ? { rollingAttribution } : {}),
         ...(rollingScan ? { rollingScan } : {}),
         coachDataDeleter: new MySqlCoachDataDeleter(persistence.pool),
         // #863 抽奖活动配置域：admin CRUD + 落地页公开读取。

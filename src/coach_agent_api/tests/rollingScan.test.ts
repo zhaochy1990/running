@@ -33,7 +33,7 @@ function scanPlan(totalWeeks = 10): ScanPlanRef {
   content.policy = artifact.policy;
   content.skeleton = artifact.skeleton;
   content.anchor = artifact.anchor;
-  return { userId: USER_ID, planId: ROW_PLAN_ID, content };
+  return { userId: USER_ID, planId: ROW_PLAN_ID, revision: 1, content };
 }
 
 function activityFixture(day: string, overrides: Partial<Activity> = {}): Activity {
@@ -374,7 +374,7 @@ test("编排：伤病 reduced 且当前周已有维持行（store 返回维持�
 
 test("编排：单用户失败跳过不中断（坏 content 记入 skipped，后续用户照跑）", async () => {
   const enqueuer = fakeEnqueuer();
-  const badPlan: ScanPlanRef = { userId: "user-bad", planId: ROW_PLAN_ID, content: { total_weeks: 10 } };
+  const badPlan: ScanPlanRef = { userId: "user-bad", planId: ROW_PLAN_ID, revision: 1, content: { total_weeks: 10 } };
   const runner = createRollingScanRunner({
     store: fakeStore([badPlan, scanPlan()], [], createTestWeeklyPlanDoc(5)),
     weeklyPlans: fakeWeeklyChannel(),

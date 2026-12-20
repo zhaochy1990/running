@@ -36,7 +36,8 @@ import {
 } from "@stride/coach-agent";
 import { type InjuryStateRow, rollingMasterIdOf, snapshotLastGeneratedWeek, type WeeklyPlanWeekRow, weeklyMaxWeek } from "@stride/coach-agent-worker";
 import { getLogger } from "@stride/common";
-import { addDays, mondayOnOrBefore, shanghaiDay, type WeeklyPlan } from "@stride/contract";
+import { addDays, mondayOnOrBefore, type RollingScope, RollingScopeSchema, shanghaiDay, type WeeklyPlan } from "@stride/contract";
+import { blockKeyOf, blockScopeOf, residualWeekOmittable, type ScopePlanFacts } from "./rollingScope.js";
 
 const logger = getLogger("coachApi:rollingScan");
 
@@ -44,6 +45,7 @@ const logger = getLogger("coachApi:rollingScan");
 export interface ScanPlanRef {
   userId: string;
   planId: string;
+  revision: number;
   content: Record<string, unknown>;
 }
 
@@ -76,7 +78,7 @@ export type ScanAction =
       kind: "rolling";
       jobType: "generate_rolling_block";
       idempotencyKey: string;
-      input: { request_id: string; master_plan_id: string; as_of: string };
+      input: { request_id: string; master_plan_id: string; as_of: string; scope: RollingScope };
     }
   | {
       kind: "adjust";
@@ -190,17 +192,29 @@ export function judgeUserScan(args: { plan: ScanPlanRef; context: ScanUserContex
   });
   let rollingWindow: RollingWindow | null = null;
   let rollingNote = "";
-  if (windowDecision.kind === "window") {
-    rollingWindow = windowDecision.window;
+  const openWindow =
+    windowDecision.kind === "window" && addDays(asOfDay, 1) <= addDays(addDays(master.planStartMonday, (windowDecision.window.endWeek - 1) * 7), 6)
+      ? windowDecision.window
+      : null;
+  if (openWindow !== null) {
+    rollingWindow = openWindow;
     actions.push({
       kind: "rolling",
       jobType: "generate_rolling_block",
-      idempotencyKey: `rolling:${plan.userId}:${masterId}:${rollingWindow.startWeek}:${scanDay}`,
-      input: { request_id: randomUUID(), master_plan_id: masterId, as_of: asOf },
+      idempotencyKey: blockKeyOf(plan.userId, masterId, openWindow.startWeek, asOfDay),
+      input: {
+        request_id: randomUUID(),
+        master_plan_id: masterId,
+        as_of: asOf,
+        scope: scanScopeOf(plan, masterId, master, openWindow, currentWeek, asOfDay),
+      },
     });
   } else {
     rollingWindow = null;
-    rollingNote = windowDecision.reason;
+    rollingNote =
+      windowDecision.kind === "window"
+        ? `批窗第 ${windowDecision.window.startWeek}-${windowDecision.window.endWeek} 周的可排日期已全部过去，没有需要发布的课程`
+        : windowDecision.reason;
   }
 
   // b. 偏差检测：最近一个完整周（本周一−7，该周周日已过完）。
@@ -257,6 +271,30 @@ export function judgeUserScan(args: { plan: ScanPlanRef; context: ScanUserContex
 }
 
 export { toScanActivityRefs } from "@stride/coach-agent";
+
+export function scanScopeOf(
+  plan: ScanPlanRef,
+  masterId: string,
+  master: ReturnType<typeof fromStoredContent>,
+  rollingWindow: RollingWindow,
+  currentWeek: number,
+  asOfDay: string,
+): RollingScope {
+  const unavailable = master.availability.detail?.unavailable_days;
+  const facts: ScopePlanFacts = {
+    planStartMonday: master.planStartMonday,
+    masterPlanId: masterId,
+    revision: plan.revision,
+    unavailableDays: unavailable,
+  };
+  const residualOmittable =
+    rollingWindow.startWeek <= currentWeek &&
+    currentWeek <= rollingWindow.endWeek &&
+    residualWeekOmittable({ day: asOfDay, weekMonday: addDays(master.planStartMonday, (currentWeek - 1) * 7), unavailableDays: facts.unavailableDays });
+  return RollingScopeSchema.parse(
+    blockScopeOf({ facts, origin: "scan", day: asOfDay, window: rollingWindow, omittableWeeks: residualOmittable ? [currentWeek] : [] }),
+  );
+}
 
 export interface RollingScanSummaryUser {
   user_id: string;

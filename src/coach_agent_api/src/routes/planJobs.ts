@@ -1,13 +1,18 @@
 import { AdjustJobRequest, MaintenanceJobRequest, PLAN_JOB_TYPES, type PlanJob, type PlanJobType, RollingJobRequest } from "@stride/coach-agent-worker";
-import { MASTER_PLAN_TARGET_TIME_REQUIRED, MasterPlanGenerationRequest } from "@stride/contract";
+import { MASTER_PLAN_TARGET_TIME_REQUIRED, MasterPlanGenerationRequest, shanghaiDay } from "@stride/contract";
 import type { Context, Hono, MiddlewareHandler } from "hono";
 import { type AuthEnv, createAdminMiddleware } from "../auth.js";
+import { type RollingAttributionDeps, resolveRollingWeek, resultJsonForClients } from "../coach/rollingAttribution.js";
 
 /**
  * Deterministic plan-job surface (ADR 0030): enqueue a directly-submitted
  * kernel request (server-side zod re-validation — the client payload is never
  * trusted) and poll the job. Idempotent by (user, idempotency_key).
  */
+export interface PlanJobKeyLookup {
+  findByKey(userId: string, idempotencyKey: string): Promise<PlanJob | null>;
+}
+
 export interface PlanJobsService {
   enqueue(input: {
     userId: string;
@@ -30,14 +35,20 @@ function squatsReservedIdempotencyPrefix(key: string): boolean {
   return RESERVED_IDEMPOTENCY_PREFIXES.some((prefix) => normalized.startsWith(prefix));
 }
 
-export function registerPlanJobRoutes(app: Hono<AuthEnv>, dependencies: { planJobs: PlanJobsService; auth: MiddlewareHandler<AuthEnv> }): void {
+interface PlanJobRouteDependencies {
+  planJobs: PlanJobsService;
+  auth: MiddlewareHandler<AuthEnv>;
+  rolling?: RollingAttributionDeps;
+}
+
+export function registerPlanJobRoutes(app: Hono<AuthEnv>, dependencies: PlanJobRouteDependencies): void {
   app.post("/api/users/me/coach/plan-jobs", dependencies.auth, async (context) => {
     const userId = context.get("userId");
     return enqueueFor(context, dependencies.planJobs, userId);
   });
 
   app.get("/api/users/me/coach/plan-jobs/:job_id", dependencies.auth, async (context) => {
-    return pollFor(context, dependencies.planJobs, context.get("userId"));
+    return pollFor(context, dependencies, context.get("userId"));
   });
 
   // Admin Dashboard surface: start / poll a plan job on behalf of any athlete.
@@ -48,7 +59,7 @@ export function registerPlanJobRoutes(app: Hono<AuthEnv>, dependencies: { planJo
     return enqueueFor(context, dependencies.planJobs, context.req.param("user_id"));
   });
   app.get("/api/admin/users/:user_id/coach/plan-jobs/:job_id", dependencies.auth, admin, async (context) => {
-    return pollFor(context, dependencies.planJobs, context.req.param("user_id"));
+    return pollFor(context, dependencies, context.req.param("user_id"));
   });
 }
 
@@ -65,12 +76,22 @@ async function enqueueFor(context: Context<AuthEnv>, planJobs: PlanJobsService, 
   return context.json({ job_id: jobId, job_type: jobType, estimated_duration_seconds: estimatedDurationSeconds }, 201);
 }
 
-async function pollFor(context: Context<AuthEnv>, planJobs: PlanJobsService, userId: string): Promise<Response> {
+const WEEK_START_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+async function pollFor(context: Context<AuthEnv>, dependencies: PlanJobRouteDependencies, userId: string): Promise<Response> {
   const jobId = context.req.param("job_id") ?? "";
   if (!ID_RE.test(jobId)) return context.json({ error: "invalid_job_id" }, 400);
-  const job = await planJobs.get(userId, jobId);
+  const weekStart = context.req.query("week_start");
+  if (weekStart !== undefined && !WEEK_START_RE.test(weekStart)) return context.json({ error: "invalid_week_start" }, 400);
+  const job = await dependencies.planJobs.get(userId, jobId);
   if (job === null) return context.json({ error: "plan_job_not_found" }, 404);
-  return context.json(toPollResponse(job));
+  const body = toPollResponse(job);
+  if (weekStart !== undefined && dependencies.rolling !== undefined && job.jobType === "generate_rolling_block") {
+    const resolution = await resolveRollingWeek(dependencies.rolling, userId, job, weekStart, shanghaiDay(new Date().toISOString()));
+    if (resolution.kind === "outside_scope") return context.json({ error: "week_not_in_scope" }, 400);
+    if (resolution.kind === "binding") body.rolling = resolution.binding;
+  }
+  return context.json(body);
 }
 
 function toPollResponse(job: PlanJob): Record<string, unknown> {
@@ -82,7 +103,7 @@ function toPollResponse(job: PlanJob): Record<string, unknown> {
     progress_pct: job.progressPct,
     error_code: job.errorCode,
     result_draft_id: draftIdOf(job),
-    result_json: job.status === "done" ? job.resultJson : null,
+    result_json: resultJsonForClients(job),
   };
 }
 

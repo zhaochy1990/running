@@ -82,7 +82,7 @@ async function loadPlans(): Promise<ScanPlanRef[]> {
     content.skeleton = artifact.skeleton;
     content.anchor = artifact.anchor;
     console.log(`[dry] prod 无 active v3 行且未设 INJURY_MASTER_CONTENT → 用内置 v3 fixture（planStart=2026-08-10，race=2026-10-18）`);
-    return [{ userId: USER_ID, planId: "11111111-2222-3333-4444-555555555555", content }];
+    return [{ userId: USER_ID, planId: "11111111-2222-3333-4444-555555555555", revision: 1, content }];
   }
   const raw = JSON.parse(await readFile(contentPath, "utf8")) as Record<string, unknown>;
   let content: Record<string, unknown>;
@@ -102,7 +102,7 @@ async function loadPlans(): Promise<ScanPlanRef[]> {
     content = raw;
   }
   console.log(`[dry] prod 无 active v3 行 → 用 ${contentPath} 内存构造 content`);
-  return [{ userId: USER_ID, planId: String(content.master_plan_id ?? USER_ID), content }];
+  return [{ userId: USER_ID, planId: String(content.master_plan_id ?? USER_ID), revision: 1, content }];
 }
 
 // ── ②③④ 维持课断言 + 重估走查 + TS 状态机走查 ─────────────────────────────

@@ -1,8 +1,35 @@
-import { type RollingWeeklyChannel, rollingMasterIdOf } from "@stride/coach-agent-worker";
+import { randomUUID } from "node:crypto";
+import {
+  computeRollingWindow,
+  currentWeekOf,
+  fromStoredContent,
+  type RollingWindow,
+  type WeekRequestBinding,
+  type WeekRequestMode,
+  type WeekRequestReply,
+  type WeekTarget,
+} from "@stride/coach-agent";
+import {
+  type PlanJob,
+  type RollingWeeklyChannel,
+  rollingMasterIdOf,
+  snapshotLastGeneratedWeek,
+  type WeeklyPlanWeekRow,
+  weeklyMaxWeek,
+} from "@stride/coach-agent-worker";
 import { getLogger } from "@stride/common";
-import { addDays, mondayOnOrBefore, RollingJobRequest, shanghaiDay, weekFolder } from "@stride/contract";
-import type { PlanJobsService } from "../routes/planJobs.js";
-import { judgeUserScan } from "./rollingScan.js";
+import {
+  addDays,
+  mondayOnOrBefore,
+  RollingJobRequest,
+  type RollingMasterInput,
+  type RollingScope,
+  RollingScopeSchema,
+  shanghaiDay,
+  weekFolder,
+} from "@stride/contract";
+import type { PlanJobKeyLookup, PlanJobsService } from "../routes/planJobs.js";
+import { blockKeyOf, blockScopeOf, hasPublicationHole, residualWeekOmittable, type ScopePlanFacts, targetKeyOf, targetScopeOf } from "./rollingScope.js";
 import type { CoachToolGateway } from "./toolGateway.js";
 
 const logger = getLogger("coachApi:requestWeek");
@@ -10,57 +37,279 @@ const logger = getLogger("coachApi:requestWeek");
 interface WeekDeps {
   gateway: Pick<CoachToolGateway, "getMasterPlanMetadataForDate" | "getWeeklyPlan">;
   weeklyPlans: Pick<RollingWeeklyChannel, "listWeeklyPlanWeeks" | "getInjuryState">;
-  planJobs: PlanJobsService;
+  planJobs: Pick<PlanJobsService, "enqueue" | "get"> & Partial<PlanJobKeyLookup>;
 }
 
-export async function requestWeek({ gateway, weeklyPlans, planJobs }: WeekDeps, userId: string, day: string, target: "本周" | "下周") {
-  const asOf = new Date().toISOString();
+interface PlanFacts extends ScopePlanFacts {
+  master: RollingMasterInput;
+}
+
+interface JobResult {
+  decision?: unknown;
+  reason?: unknown;
+  publish_verified?: unknown;
+  weekly_weeks?: unknown;
+  omitted_weeks?: unknown;
+}
+
+const TRANSIENT_FAILURES = new Set(["publish_failed", "poison", "heartbeat_timeout", "rolling_queue_unclaimed"]);
+
+const FAILURE_HINTS: Record<string, string> = {
+  rolling_evidence_missing: "近期训练记录还不完整，请先完成同步并等待分析更新，再重新发送排课请求。",
+  rolling_schedule_conflict: "按当前的可用训练日和训练约束，这次排不出安全的课表。请检查可用训练日或调整计划后再试。",
+  rolling_state_changed: "计划状态在排课期间发生了变化，请刷新训练计划后重新发送排课请求。",
+  rolling_dependency_pending: "本周的排课还在进行，完成后再请求下周。",
+  rolling_publish_unsupported: "排课服务正在升级，请稍后重新发送排课请求。",
+  kernel_rolling_infeasible: "按最近的训练记录，这次排不出符合负荷要求的课表。请核对近期训练记录或调整赛季目标。",
+  kernel_rolling_no_master_plan: "目前没有覆盖这段时间的激活计划，请先启用赛季训练计划。",
+  kernel_rolling_master_plan_not_active: "赛季训练计划已停用，请先重新启用计划。",
+  kernel_rolling_master_plan_mismatch: "计划已经更新，请刷新训练计划后重新发送排课请求。",
+  kernel_rolling_content_invalid: "当前计划内容无法用于排课，请重新启用赛季训练计划。",
+  publish_failed: "排课任务没能进入队列，请稍后重新发送排课请求。",
+  rolling_queue_unclaimed: "排课请求排队超时未被处理，请重新发送排课请求。",
+};
+
+function rangeOf(week: string): string {
+  return `${week.slice(5)} 至 ${addDays(week, 6).slice(5)}`;
+}
+
+function parseResult(resultJson: string | null): JobResult | null {
+  if (resultJson === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(resultJson);
+    return typeof parsed === "object" && parsed !== null ? (parsed as JobResult) : null;
+  } catch {
+    return null;
+  }
+}
+
+function deliveredWeeksOf(result: JobResult | null): string[] {
+  if (result?.decision !== "completed" || result.publish_verified === false || !Array.isArray(result.weekly_weeks)) return [];
+  return result.weekly_weeks.flatMap((week) => {
+    const weekStart = (week as { week_start?: unknown }).week_start;
+    return typeof weekStart === "string" ? [weekStart] : [];
+  });
+}
+
+function failureMessageOf(errorCode: string | null): string {
+  const hint = errorCode === null ? undefined : FAILURE_HINTS[errorCode];
+  return hint ?? "这次排课没有成功，请核对近期训练记录后重新发送排课请求。";
+}
+
+async function finishedReply(
+  deps: WeekDeps,
+  userId: string,
+  job: PlanJob,
+  target: WeekTarget,
+  week: string,
+  range: string,
+  existingMessage: string,
+): Promise<WeekEvaluation> {
+  const published = await deps.gateway.getWeeklyPlan(userId, weekFolder(week));
+  if (published && deliveredWeeksOf(parseResult(job.resultJson)).includes(week)) {
+    return { message: `${target}课表已生成（${range}）。可以在「训练」里查看。` };
+  }
+  if (published) return { message: existingMessage };
+  const result = parseResult(job.resultJson);
+  const omitted = Array.isArray(result?.omitted_weeks) ? result.omitted_weeks : [];
+  const reason = typeof result?.reason === "string" ? result.reason : "";
+  return {
+    message: `排课任务已结束，但还没查到 ${range} 的课表。${omitted.length > 0 ? "本周没有可安全安排的剩余课程，已跳过本周。" : ""}${reason}`,
+  };
+}
+
+function planFactsOf(content: Record<string, unknown>, masterPlanId: string, revision: number, rows: WeeklyPlanWeekRow[]): PlanFacts | null {
+  try {
+    const master = fromStoredContent({
+      content,
+      masterPlanId,
+      lastGeneratedWeek: Math.max(
+        snapshotLastGeneratedWeek(content),
+        weeklyMaxWeek(
+          content,
+          rows.map((row) => row.week_start),
+        ),
+      ),
+    });
+    const unavailableDays = master.availability.detail?.unavailable_days;
+    return {
+      planStartMonday: master.planStartMonday,
+      masterPlanId,
+      revision,
+      unavailableDays,
+      master,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function crossBlockTarget(facts: PlanFacts, window: RollingWindow, currentWeek: number, weeklyRows: WeeklyPlanWeekRow[], asOf: string): number | null {
+  if (window.mode !== "catch_up" || window.startWeek !== currentWeek || window.endWeek !== currentWeek) return null;
+  const next = computeRollingWindow({ skeleton: facts.master.skeleton, planStartMonday: facts.planStartMonday, asOf, lastGeneratedWeek: currentWeek });
+  if (next === null || next.startWeek !== currentWeek + 1) return null;
+  if (weeklyRows.some((row) => row.week_start === addDays(facts.planStartMonday, currentWeek * 7))) return null;
+  if (
+    hasPublicationHole(
+      weeklyRows.map((row) => row.week_start),
+      facts.planStartMonday,
+      currentWeek,
+    )
+  )
+    return null;
+  return currentWeek + 1;
+}
+
+async function dependencyMessage(
+  deps: WeekDeps,
+  args: { userId: string; masterId: string; day: string; facts: PlanFacts; window: RollingWindow; currentWeek: number; weeklyRows: WeeklyPlanWeekRow[] },
+): Promise<WeekRequestReply | null> {
+  const currentMonday = addDays(args.facts.planStartMonday, (args.currentWeek - 1) * 7);
+  if (args.weeklyRows.some((row) => row.week_start === currentMonday)) return null;
+  if (residualWeekOmittable({ day: args.day, weekMonday: currentMonday, unavailableDays: args.facts.unavailableDays })) return null;
+  const currentRange = rangeOf(currentMonday);
+  const batch =
+    deps.planJobs.findByKey === undefined
+      ? null
+      : await deps.planJobs.findByKey(args.userId, blockKeyOf(args.userId, args.masterId, args.window.startWeek, args.day));
+  if (batch !== null && (batch.status === "queued" || batch.status === "running")) {
+    return { message: `本周（${currentRange}）的排课进行中，完成后可再请求下周。` };
+  }
+  const state =
+    batch !== null && batch.status === "failed" ? `本周排课没有成功：${failureMessageOf(batch.errorCode)}` : `本周（${currentRange}）的课表还没有生成`;
+  return { message: `${state}。下周需要衔接本周的实际安排，请先发送「帮我生成本周的课表」，完成后再请求下周。` };
+}
+
+interface WeekEvaluation {
+  message: string;
+  job?: { job_id: string; week_start: string };
+}
+
+export async function requestWeek(
+  deps: WeekDeps,
+  userId: string,
+  day: string,
+  target: WeekTarget,
+  now: () => Date = () => new Date(),
+  options: { mode?: WeekRequestMode; binding?: WeekRequestBinding | undefined } = {},
+): Promise<WeekRequestReply> {
+  const week = target === "本周" ? mondayOnOrBefore(day) : addDays(mondayOnOrBefore(day), 7);
+  const reply = await evaluateWeekRequest(deps, userId, day, target, now, options);
+  if (shanghaiDay(now().toISOString()) !== day) return reply;
+  const bound = options.binding?.target === target ? options.binding : undefined;
+  const jobId = reply.job?.job_id ?? bound?.jobId;
+  return {
+    ...reply,
+    binding: { target, day, weekStart: week, ...(jobId !== undefined ? { jobId } : {}), ...(bound?.ambiguous === true ? { ambiguous: true } : {}) },
+  };
+}
+
+async function evaluateWeekRequest(
+  deps: WeekDeps,
+  userId: string,
+  day: string,
+  target: WeekTarget,
+  now: () => Date,
+  options: { mode?: WeekRequestMode; binding?: WeekRequestBinding | undefined },
+): Promise<WeekEvaluation> {
+  const asOf = now().toISOString();
   const monday = mondayOnOrBefore(day);
   const week = target === "本周" ? monday : addDays(monday, 7);
-  const range = `${week.slice(5)} 至 ${addDays(week, 6).slice(5)}`;
+  const range = rangeOf(week);
   const existing = { message: `${range} 已有课表，保留了原安排。可以在「训练」里查看，或直接问我「${target}怎么练？」` };
   try {
     if (shanghaiDay(asOf) !== day) return { message: "日期已变化，请重新发送排课请求。" };
-    if (await gateway.getWeeklyPlan(userId, weekFolder(week))) return existing;
-    const active = await gateway.getMasterPlanMetadataForDate(userId, day);
+    if (options.mode === "status") {
+      const bound = options.binding;
+      const job = bound?.jobId === undefined || bound.target !== target || bound.weekStart !== week ? null : await deps.planJobs.get(userId, bound.jobId);
+      if (job !== null && job.jobType === "generate_rolling_block") {
+        if (job.status === "queued" || job.status === "running") {
+          return { message: `${target}课表（${range}）还在排课，完成后可在「训练」里查看。`, job: { job_id: job.jobId, week_start: week } };
+        }
+        if (job.status === "failed") return { message: `${target}课表没有生成。${failureMessageOf(job.errorCode)}` };
+        return finishedReply(deps, userId, job, target, week, range, existing.message);
+      }
+    }
+    if (await deps.gateway.getWeeklyPlan(userId, weekFolder(week))) return existing;
+    const active = await deps.gateway.getMasterPlanMetadataForDate(userId, day);
     if (active?.status !== "active") return { message: `目前没有覆盖本周的激活计划。请先启用赛季训练计划，再生成${target}课表。` };
     if (typeof active.content.end_date === "string" && active.content.end_date < week) {
       return { message: `当前计划在 ${active.content.end_date} 结束，未覆盖${target}。可以一起制定下一阶段的计划。` };
     }
     if (target === "本周" && day === addDays(monday, 6)) return { message: "今天是周日，本周没有可补排的日期。可以发送「帮我生成下周的课表」。" };
-    if (await weeklyPlans.getInjuryState(userId)) return { message: "当前处于伤病模式，已暂停常规排课。请先在「训练」中更新恢复状态。" };
+    if (await deps.weeklyPlans.getInjuryState(userId)) return { message: "当前处于伤病模式，已暂停常规排课。请先在「训练」中更新恢复状态。" };
     const masterId = rollingMasterIdOf(active.content, active.planId);
-    const weeklyRows = await weeklyPlans.listWeeklyPlanWeeks(userId, masterId);
+    const weeklyRows = await deps.weeklyPlans.listWeeklyPlanWeeks(userId, masterId);
     if (weeklyRows.some((row) => row.week_start === week)) return existing;
-    const decision = judgeUserScan({
-      plan: { userId, planId: active.planId, content: active.content },
-      context: { weeklyRows, eventWeekDoc: null, eventWeekActivities: [] },
+    const facts = planFactsOf(active.content, masterId, active.revision, weeklyRows);
+    if (facts === null) return { message: `当前计划内容无法用于${target}排课，请重新启用赛季训练计划。` };
+    const currentWeek = currentWeekOf(facts.planStartMonday, asOf);
+    const window = computeRollingWindow({
+      skeleton: facts.master.skeleton,
+      planStartMonday: facts.planStartMonday,
       asOf,
+      lastGeneratedWeek: facts.master.lastGeneratedWeek,
     });
-    const action = decision.actions.find((candidate) => candidate.kind === "rolling");
-    const window = decision.rollingWindow;
-    const requested = target === "本周" ? decision.currentWeek : decision.currentWeek + 1;
-    if (!action || !window || window.startWeek > requested || window.endWeek < requested) {
-      return { message: `当前计划可续排的范围没有覆盖 ${range}，这次没有生成新课表。` };
+    const notCovered = { message: `当前计划可续排的范围没有覆盖 ${range}，这次没有生成新课表。` };
+
+    const requestedWeek = target === "本周" ? currentWeek : currentWeek + 1;
+    const continuesBlock = window !== null && window.startWeek <= requestedWeek && requestedWeek <= window.endWeek;
+    let idempotencyKey: string;
+    let scope: RollingScope;
+    let targetOnly = false;
+    if (continuesBlock && window !== null) {
+      const currentMonday = addDays(facts.planStartMonday, (currentWeek - 1) * 7);
+      const residualOmittable =
+        window.startWeek <= currentWeek &&
+        currentWeek <= window.endWeek &&
+        residualWeekOmittable({ day, weekMonday: currentMonday, unavailableDays: facts.unavailableDays });
+      scope = RollingScopeSchema.parse(blockScopeOf({ facts, origin: "chat", day, window, omittableWeeks: residualOmittable ? [currentWeek] : [] }));
+      idempotencyKey = blockKeyOf(userId, masterId, window.startWeek, day);
+    } else if (target === "下周" && window !== null) {
+      const crossBlock = crossBlockTarget(facts, window, currentWeek, weeklyRows, asOf);
+      if (crossBlock === null) return notCovered;
+      const blocked = await dependencyMessage(deps, { userId, masterId, day, facts, window, currentWeek, weeklyRows });
+      if (blocked !== null) return blocked;
+      scope = RollingScopeSchema.parse(targetScopeOf({ facts, day, targetWeek: crossBlock }));
+      idempotencyKey = targetKeyOf(userId, masterId, active.revision, addDays(facts.planStartMonday, (crossBlock - 1) * 7), day);
+      targetOnly = true;
+    } else {
+      return notCovered;
     }
-    const submit = async (idempotencyKey: string) => {
-      const receipt = await planJobs.enqueue({ userId, jobType: action.jobType, inputJson: JSON.stringify(action.input), idempotencyKey });
-      const job = await planJobs.get(userId, receipt.jobId);
-      if (!job || job.jobType !== action.jobType || RollingJobRequest.parse(JSON.parse(job.inputJson)).master_plan_id !== masterId) {
-        throw new Error("rolling job does not match the active plan");
+
+    const submit = async (key: string): Promise<PlanJob> => {
+      const receipt = await deps.planJobs.enqueue({
+        userId,
+        jobType: "generate_rolling_block",
+        inputJson: JSON.stringify({ request_id: randomUUID(), master_plan_id: masterId, as_of: asOf, scope }),
+        idempotencyKey: key,
+      });
+      const job = await deps.planJobs.get(userId, receipt.jobId);
+      if (!job || job.jobType !== "generate_rolling_block") throw new Error("rolling job is missing after enqueue");
+      const stored = RollingJobRequest.parse(JSON.parse(job.inputJson));
+      if (
+        stored.master_plan_id !== masterId ||
+        stored.scope === undefined ||
+        stored.scope.day !== day ||
+        stored.scope.master_revision !== active.revision ||
+        stored.scope.kind !== scope.kind ||
+        !stored.scope.targets.includes(week)
+      ) {
+        throw new Error("rolling job does not match the request");
       }
       return job;
     };
-    let job = await submit(action.idempotencyKey);
-    if (job.status === "failed") job = await submit(`${action.idempotencyKey}:retry`);
-    if (job.status === "failed") return { message: "今天的排课重试未成功，请明天再查看训练安排。" };
-    if (job.status === "done") {
-      return (await gateway.getWeeklyPlan(userId, weekFolder(week))) ? existing : { message: `排课任务已结束，但还没查到 ${range} 的课表。` };
-    }
-    return {
-      message: `已提交 ${range} 的排课请求。系统会按当前计划整批排课。${target === "本周" ? "本周仅从明天起排课，若没有剩余跑课，将跳过本周。" : ""}完成后可在「训练」中查看。`,
-      job: { job_id: job.jobId, week_start: week },
-    };
+
+    let job = await submit(idempotencyKey);
+    if (job.status === "failed" && job.errorCode !== null && TRANSIENT_FAILURES.has(job.errorCode)) job = await submit(`${idempotencyKey}:retry`);
+    if (job.status === "failed") return { message: `${target}课表没有生成。${failureMessageOf(job.errorCode)}` };
+    if (job.status === "done") return finishedReply(deps, userId, job, target, week, range, existing.message);
+    const lead = targetOnly
+      ? "系统会衔接本周的实际训练，单独排下一周。"
+      : target === "本周"
+        ? "本周仅从明天起排课，若没有剩余跑课，将跳过本周。"
+        : "系统会按当前计划整批排课。";
+    return { message: `已提交 ${range} 的排课请求。${lead}完成后可在「训练」里查看。`, job: { job_id: job.jobId, week_start: week } };
   } catch (error) {
     logger.warn({ err: error, week }, "could not confirm weekly schedule generation");
     return { message: `暂时无法确认${target}排课状态，请稍后再试。` };
