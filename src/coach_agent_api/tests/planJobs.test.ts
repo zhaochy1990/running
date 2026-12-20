@@ -199,7 +199,7 @@ test("a not-in-the-wired-enum job_type is rejected, not enqueued", async () => {
   assert.equal(enqueued.length, 0);
 });
 
-test("a rolling-block job is re-validated against the rolling schema and enqueued (#858)", async () => {
+test("a rolling-block job is system-originated and refused on the public enqueue surface (#858)", async () => {
   const { service, enqueued } = fakePlanJobs();
   const app = appFor(service);
   const response = await app.request("/api/users/me/coach/plan-jobs", {
@@ -207,19 +207,18 @@ test("a rolling-block job is re-validated against the rolling schema and enqueue
     headers: { authorization: "Bearer x", "content-type": "application/json" },
     body: JSON.stringify({ job_type: "generate_rolling_block", request: { request_id: "roll-1", master_plan_id: "11111111-2222-3333-4444-555555555555" } }),
   });
-  assert.equal(response.status, 201);
-  assert.equal(enqueued.length, 1);
-  assert.equal(enqueued[0]?.jobType, "generate_rolling_block");
-  assert.deepEqual(JSON.parse(enqueued[0]!.inputJson), { request_id: "roll-1", master_plan_id: "11111111-2222-3333-4444-555555555555" });
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), { error: "invalid_job_type" });
+  assert.equal(enqueued.length, 0);
 
-  // per-type gate：滚动 job 带周课请求体（多余字段）被拒
   const wrongSchema = await app.request("/api/users/me/coach/plan-jobs", {
     method: "POST",
     headers: { authorization: "Bearer x", "content-type": "application/json" },
     body: JSON.stringify({ job_type: "generate_rolling_block", request: { request_id: "roll-1", week_name: "2026-08-17_08-23" } }),
   });
   assert.equal(wrongSchema.status, 400);
-  assert.deepEqual(await wrongSchema.json(), { error: "invalid_request" });
+  assert.deepEqual(await wrongSchema.json(), { error: "invalid_job_type" });
+  assert.equal(enqueued.length, 0);
 });
 
 test("the retired weekly-plan job_type is rejected as invalid_job_type (#858 R3)", async () => {
@@ -374,7 +373,7 @@ test("an admin token enqueues for the path user, not itself", async () => {
   const response = await adminAppFor(service, true).request("/api/admin/users/athlete-9/coach/plan-jobs", {
     method: "POST",
     headers: { authorization: "Bearer x", "content-type": "application/json" },
-    body: JSON.stringify({ job_type: "generate_rolling_block", request: { request_id: "req-1", master_plan_id: "11111111-2222-3333-4444-555555555555" } }),
+    body: JSON.stringify({ job_type: "generate_adjustment", request: { request_id: "req-1", event_week_start: "2026-08-17", reason: "pace_unmet" } }),
   });
   assert.equal(response.status, 201);
   assert.equal(enqueued.length, 1);

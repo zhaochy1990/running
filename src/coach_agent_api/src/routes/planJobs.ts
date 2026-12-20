@@ -19,6 +19,16 @@ export interface PlanJobsService {
 }
 
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const USER_INITIABLE_JOB_TYPES: readonly PlanJobType[] = ["generate_master_plan", "generate_adjustment"];
+const RESERVED_IDEMPOTENCY_PREFIXES = ["pipeline:", "pipeline-child:", "rolling:", "adjust:", "maintenance:"];
+
+function squatsReservedIdempotencyPrefix(key: string): boolean {
+  const normalized = key
+    .normalize("NFKD")
+    .replace(/[\p{M}\p{Cf}]/gu, "")
+    .toLowerCase();
+  return RESERVED_IDEMPOTENCY_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+}
 
 export function registerPlanJobRoutes(app: Hono<AuthEnv>, dependencies: { planJobs: PlanJobsService; auth: MiddlewareHandler<AuthEnv> }): void {
   app.post("/api/users/me/coach/plan-jobs", dependencies.auth, async (context) => {
@@ -98,12 +108,18 @@ async function readEnqueueRequest(
   if (!isRecord(value)) return { ok: false, error: "invalid_request" };
 
   const jobType = value.job_type;
-  if (typeof jobType !== "string" || !(PLAN_JOB_TYPES as readonly string[]).includes(jobType)) {
+  if (typeof jobType !== "string" || !(PLAN_JOB_TYPES as readonly string[]).includes(jobType) || !USER_INITIABLE_JOB_TYPES.includes(jobType as PlanJobType)) {
     return { ok: false, error: "invalid_job_type" };
   }
   const idempotencyKey = value.idempotency_key;
-  if (idempotencyKey !== undefined && (typeof idempotencyKey !== "string" || idempotencyKey.length === 0 || idempotencyKey.length > 128)) {
+  if (
+    idempotencyKey !== undefined &&
+    (typeof idempotencyKey !== "string" || idempotencyKey.length === 0 || idempotencyKey.length > 128 || squatsReservedIdempotencyPrefix(idempotencyKey))
+  ) {
     return { ok: false, error: "invalid_idempotency_key" };
+  }
+  if (isRecord(value.request) && "scope" in value.request) {
+    return { ok: false, error: "invalid_request" };
   }
   // Server-side re-validation: never trust the client's kernel request. The
   // request schema depends on the job type (per-type gate — a `generate_master_plan`
