@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { RollingJobRequest, RollingScopeSchema } from "./rolling.js";
 import { normalizeWeeklyPlan, WeeklyPlanSchema } from "./schema.js";
 
 /**
@@ -126,4 +127,93 @@ test("normalizeWeeklyPlan（LLM 宽松归一）对扩展字段零感知：剥掉
   assert.equal(normalized.week_index, undefined);
   assert.equal(normalized.planned_dose, undefined);
   assert.equal(normalized.sessions.length, 2);
+});
+
+function blockScope() {
+  return {
+    protocol: 1,
+    kind: "block",
+    origin: "chat",
+    day: "2030-01-12",
+    master_revision: 3,
+    start_week: 2,
+    end_week: 3,
+    earliest_date: "2030-01-13",
+    week_starts: ["2030-01-07", "2030-01-14"],
+    targets: ["2030-01-07", "2030-01-14"],
+    omittable: ["2030-01-07"],
+  };
+}
+
+function targetScope() {
+  return {
+    protocol: 1,
+    kind: "target_only",
+    origin: "chat",
+    day: "2030-02-23",
+    master_revision: 3,
+    start_week: 9,
+    end_week: 9,
+    earliest_date: "2030-02-25",
+    week_starts: ["2030-02-25"],
+    targets: ["2030-02-25"],
+    omittable: [],
+  };
+}
+
+test("滚动 scope：块范围与单周目标都通过契约往返", () => {
+  for (const scope of [blockScope(), targetScope()]) {
+    const parsed = RollingScopeSchema.parse(scope);
+    assert.deepEqual(JSON.parse(JSON.stringify(parsed)), scope);
+    const request = RollingJobRequest.parse({ request_id: "req-01", master_plan_id: "plan-A", as_of: "2030-01-12T12:00:00Z", scope });
+    assert.deepEqual(request.scope, parsed);
+  }
+});
+
+test("滚动 scope 可省略：旧任务请求照常合法，未知键被拒绝", () => {
+  assert.equal(RollingJobRequest.parse({ request_id: "req-01" }).scope, undefined);
+  assert.equal(RollingJobRequest.safeParse({ request_id: "req-01", scope: blockScope(), extra: 1 }).success, false);
+  assert.equal(RollingJobRequest.safeParse({ request_id: "req-01", scope: { ...blockScope(), nested: {} } }).success, false);
+});
+
+test("滚动 scope 拒绝非周一、重复、乱序、断档与周数不符的周集合", () => {
+  const invalid = [
+    { ...blockScope(), week_starts: ["2030-01-08", "2030-01-14"] },
+    { ...blockScope(), week_starts: ["2030-01-14", "2030-01-14"] },
+    { ...blockScope(), week_starts: ["2030-01-14", "2030-01-07"] },
+    { ...blockScope(), week_starts: ["2030-01-07", "2030-01-21"] },
+    { ...blockScope(), week_starts: ["2030-01-07"] },
+    { ...blockScope(), week_starts: [] },
+  ];
+  for (const scope of invalid) assert.equal(RollingScopeSchema.safeParse(scope).success, false, JSON.stringify(scope));
+});
+
+test("滚动 scope 要求目标属于周集合、可省略属于目标、最早可排日不早于服务日", () => {
+  const invalid = [
+    { ...blockScope(), targets: ["2030-01-21"] },
+    { ...blockScope(), targets: [] },
+    { ...blockScope(), targets: ["2030-01-07", "2030-01-07"] },
+    { ...blockScope(), omittable: ["2030-01-21"] },
+    { ...blockScope(), earliest_date: "2030-01-11" },
+    { ...blockScope(), earliest_date: "2030-02-01" },
+    { ...blockScope(), day: "2030-01-06" },
+  ];
+  for (const scope of invalid) assert.equal(RollingScopeSchema.safeParse(scope).success, false, JSON.stringify(scope));
+  assert.equal(RollingScopeSchema.safeParse({ ...blockScope(), day: "2030-01-07", earliest_date: "2030-01-07" }).success, true);
+});
+
+test("滚动 scope：单周目标只能是恰好一周、不可省略、最早可排日为目标周一", () => {
+  const invalid = [
+    { ...targetScope(), week_starts: ["2030-01-21", "2030-01-28"], end_week: 10 },
+    { ...targetScope(), targets: [] },
+    { ...targetScope(), omittable: ["2030-01-21"] },
+    { ...targetScope(), earliest_date: "2030-02-26" },
+    { ...targetScope(), origin: "scan" },
+    { ...targetScope(), protocol: 2 },
+    { ...targetScope(), kind: "block" },
+    { ...targetScope(), day: "2030-02-25" },
+    { ...targetScope(), day: "2030-02-16" },
+  ];
+  for (const scope of invalid) assert.equal(RollingScopeSchema.safeParse(scope).success, false, JSON.stringify(scope));
+  assert.equal(RollingScopeSchema.safeParse({ ...blockScope(), origin: "scan" }).success, true);
 });

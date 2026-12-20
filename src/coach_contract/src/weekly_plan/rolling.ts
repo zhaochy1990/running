@@ -1,7 +1,88 @@
 import { z } from "zod/v4";
+import { addDays, mondayOnOrBefore } from "../date.js";
 import type { Weekday } from "../master_plan/card.js";
 import type { AvailabilityDetail, LoadPlan, MasterPlanAnchor, PhaseDivisionIntent } from "../master_plan/policy.js";
 import type { WeeklyPlan } from "./schema.js";
+
+export const ROLLING_SCOPE_PROTOCOL_VERSION = 1;
+export const ROLLING_SCOPE_DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+export const ROLLING_SCOPE_VERSION = "rolling-scope/1";
+
+const scopeDay = z.string().regex(ROLLING_SCOPE_DAY_PATTERN);
+
+function sameMondayWeek(day: string, monday: string): boolean {
+  try {
+    return mondayOnOrBefore(day) === monday;
+  } catch {
+    return false;
+  }
+}
+
+function isAscendingUniqueMondays(days: string[]): boolean {
+  return days.every((day, index) => {
+    const previous = days[index - 1];
+    if (previous === undefined) return sameMondayWeek(day, day);
+    return sameMondayWeek(day, day) && sameMondayWeek(addDays(previous, 7), day);
+  });
+}
+
+function isCalendarDay(day: string): boolean {
+  try {
+    addDays(day, 0);
+    return ROLLING_SCOPE_DAY_PATTERN.test(day);
+  } catch {
+    return false;
+  }
+}
+
+function subsetOf(part: string[], whole: string[]): boolean {
+  return new Set(part).size === part.length && part.every((day) => whole.includes(day));
+}
+
+export const RollingScopeSchema = z
+  .object({
+    protocol: z.literal(ROLLING_SCOPE_PROTOCOL_VERSION),
+    kind: z.enum(["block", "target_only"]),
+    origin: z.enum(["chat", "scan"]),
+    day: scopeDay,
+    master_revision: z.number().int().nonnegative(),
+    start_week: z.number().int().positive(),
+    end_week: z.number().int().positive(),
+    earliest_date: scopeDay,
+    week_starts: z.array(scopeDay).min(1),
+    targets: z.array(scopeDay).min(1),
+    omittable: z.array(scopeDay),
+  })
+  .strict()
+  .superRefine((scope, ctx) => {
+    const weeks = scope.week_starts;
+    const reject = (message: string) => ctx.addIssue({ code: "custom", message });
+    if (weeks.length === 0 || !isAscendingUniqueMondays(weeks)) {
+      reject("week_starts 必须是升序、连续、无重复的周一");
+      return;
+    }
+    if (scope.end_week - scope.start_week + 1 !== weeks.length) reject("周数与起止周不一致");
+    if (!subsetOf(scope.targets, weeks)) reject("targets 必须是 week_starts 的无重复子集");
+    if (!subsetOf(scope.omittable, scope.targets)) reject("omittable 必须是 targets 的无重复子集");
+    const firstWeek = weeks[0];
+    const lastWeek = weeks[weeks.length - 1];
+    if (firstWeek === undefined || lastWeek === undefined || !isCalendarDay(scope.day) || !isCalendarDay(scope.earliest_date)) {
+      reject("服务日与最早可排日必须是有效的 YYYY-MM-DD");
+      return;
+    }
+    const lastSunday = addDays(lastWeek, 6);
+    if (scope.earliest_date < scope.day || scope.earliest_date > lastSunday) reject("earliest_date 必须不早于服务日且不晚于批内最后一个周日");
+    if (scope.kind === "block" && (scope.day < firstWeek || scope.day > lastSunday)) reject("块范围的服务日必须落在批内某一周");
+    if (scope.kind === "target_only") {
+      if (weeks.length !== 1) reject("target_only 只能包含一个目标周");
+      if (scope.targets.length !== 1 || scope.targets[0] !== weeks[0]) reject("target_only 的 targets 必须恰为目标周");
+      if (scope.omittable.length > 0) reject("target_only 不允许省略");
+      if (scope.origin !== "chat") reject("target_only 只能由明确请求发起");
+      if (scope.earliest_date !== weeks[0]) reject("target_only 的最早可排日必须是目标周一");
+      if (!sameMondayWeek(scope.day, addDays(firstWeek, -7))) reject("target_only 的服务日必须落在目标周的前一周");
+    }
+  });
+export type RollingScope = z.infer<typeof RollingScopeSchema>;
 
 /**
  * `generate_rolling_block` job 的请求契约（#858 PR-A Round 2）：滚动 job 不带
@@ -16,6 +97,7 @@ export const RollingJobRequest = z
     master_plan_id: z.string().min(1).optional(),
     /** 生成时点（ISO instant；缺省=现在，内部归一上海日历日）。 */
     as_of: z.string().datetime({ offset: true }).optional(),
+    scope: RollingScopeSchema.optional(),
   })
   .strict();
 export type RollingJobRequest = z.infer<typeof RollingJobRequest>;
