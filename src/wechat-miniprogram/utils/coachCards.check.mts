@@ -462,3 +462,17 @@ const week = {
 } as WeeklyPlanDetail;
 eq(weeklyJobView(weeklyCard, done, week).notes, ['周一  休息', '周二  轻松跑 8 km'], '读取正式课表，按日展示');
 eq(weeklyJobView(weeklyCard, done, { ...week, master_plan_id: 'new' }).badge, '暂无课表', '不串读新计划');
+const rolling = (state: string, weekStart = '2026-12-14') => ({ ...poll, rolling: { master_plan_id: 'p', master_revision: 3, week_start: weekStart, state } });
+eq(weeklyJobView(weeklyCard, rolling('pending')).badge, '生成中 75%', '待处理按进度刷新');
+eq(weeklyJobView(weeklyCard, { ...rolling('pending'), status: 'queued', progress_pct: 0 }).badge, '排队中', '排队中');
+eq(weeklyJobView(weeklyCard, { ...rolling('failed'), status: 'failed', error_code: 'rolling_evidence_missing' }).notes, ['近期训练记录还不完整，请先完成同步并等待分析更新后重试。'], '失败原因按稳定错误码提示');
+eq(weeklyJobView(weeklyCard, { ...rolling('failed'), status: 'failed', error_code: 'poison' }).notes, ['本次排课失败，请重新发送排课请求。'], '未知失败用通用提示');
+eq(weeklyJobView(weeklyCard, { ...rolling('stale'), status: 'done' }).badge, '计划已更新', '计划变化不采用新季周');
+eq(weeklyJobView(weeklyCard, { ...rolling('unverified'), status: 'done' }).badge, '待核实', '无法核实不报成功');
+eq(weeklyJobView(weeklyCard, { ...rolling('available'), status: 'done' }, week).badge, '已有课表', '同季可用但非本任务生成');
+eq(weeklyJobView(weeklyCard, { ...rolling('available'), status: 'done' }).badge, '暂无课表', '可用但周详情缺失');
+eq(weeklyJobView(weeklyCard, { ...rolling('delivered'), status: 'done', result_json: null }, week).badge, '已排课', '已交付按原目标周与归链计划核对周详情');
+eq(weeklyJobView(weeklyCard, { ...rolling('delivered'), status: 'done', result_json: null }, { ...week, master_plan_id: 'new' }).badge, '暂无课表', '绑定计划与周详情不一致不串读');
+eq(weeklyJobView(weeklyCard, { ...rolling('delivered'), status: 'done', result_json: JSON.stringify({ master_plan_id: 'p' }) }, week).badge, '已排课', '已交付');
+eq(weeklyJobView(weeklyCard, { ...rolling('delivered', '2026-12-21'), status: 'done', result_json: JSON.stringify({ master_plan_id: 'p' }) }, week).badge, '暂无课表', '不接受响应把目标换成其他周');
+eq(weeklyJobView(weeklyCard, { ...done, result_json: JSON.stringify({ decision: 'no_op', delivery_unverified: true }) }, week).badge, '暂无课表', '未核实的完成不冒认');

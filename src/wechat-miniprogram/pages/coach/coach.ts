@@ -1295,7 +1295,7 @@ Page<CoachPageData, CoachPageHandlers>({
     const session = this.data.currentSessionId;
     planActionInFlight = job_id;
     try {
-      const job = await pollPlanJob(job_id);
+      const job = await pollPlanJob(job_id, week_start);
       const week = job.status === 'done' ? await getWeeklyPlan(userId, weekFolderName(week_start)).catch((error) => {
         if (error instanceof ApiError && error.statusCode === 404) return undefined;
         throw error;

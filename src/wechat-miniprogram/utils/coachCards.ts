@@ -15,7 +15,7 @@ import type { MasterPlanCard, MasterPlanFormCard } from '../services/master-plan
 import type { RaceStrategy } from '../services/race-strategy';
 import type { PlanJobPollResponse } from '../services/plan-jobs';
 import { shanghaiShiftDays, shanghaiWeekdayLabel, weekFolderName } from './date';
-import type { CustomWorkoutCard, WeeklyPlanDetail, WorkoutOpCard } from '../types/plan';
+import type { CustomWorkoutCard, WeeklyPlanContentStructured, WeeklyPlanDetail, WorkoutOpCard } from '../types/plan';
 import type { CoachChartSpec, SegmentChartItem } from './coachChartLayout';
 import { theme } from './theme';
 
@@ -973,22 +973,50 @@ export interface WeeklyJob {
   week_start: string;
 }
 
+const WEEKLY_FAILURE_NOTES: Record<string, string> = {
+  rolling_evidence_missing: '近期训练记录还不完整，请先完成同步并等待分析更新后重试。',
+  rolling_schedule_conflict: '按当前的可用训练日，这次排不出安全的课表，请检查可用训练日后再试。',
+  rolling_state_changed: '计划在排课期间发生了变化，请刷新训练计划后重新发送排课请求。',
+  rolling_queue_unclaimed: '排课请求没能被处理，请重新发送排课请求。',
+  publish_failed: '排课请求没能进入队列，请重新发送排课请求。',
+};
+
+function weeklySessionNotes(content: WeeklyPlanContentStructured): string[] {
+  return [...content.sessions]
+    .sort((a, b) => a.date.localeCompare(b.date) || a.session_index - b.session_index)
+    .map((session) => `${shanghaiWeekdayLabel(session.date)}  ${session.kind === 'rest' ? '休息' : session.summary}`);
+}
+
 export function weeklyJobView(card: CoachCardView, job: PlanJobPollResponse, week?: WeeklyPlanDetail): CoachCardView {
   const request = card.data as WeeklyJob;
   if (job.job_id !== request.job_id || job.job_type !== 'generate_rolling_block') throw new Error('unexpected weekly job');
-  if (job.status === 'queued' || job.status === 'running') {
+  const rolling = job.rolling;
+  if (rolling !== undefined && rolling.week_start !== request.week_start) {
+    return { ...card, badge: '暂无课表', statusTone: 'warning', notes: ['返回的周与请求不一致，请在「训练」里核实。'], buttonText: '' };
+  }
+  if (job.status === 'queued' || job.status === 'running' || rolling?.state === 'pending') {
     return { ...card, badge: job.status === 'queued' ? '排队中' : `生成中 ${job.progress_pct}%`, buttonText: '刷新进度' };
   }
-  if (job.status === 'failed') {
-    return { ...card, badge: '未完成', statusTone: 'warning', notes: ['本次排课失败，请重新发送排课请求。'], buttonText: '' };
+  if (job.status === 'failed' || rolling?.state === 'failed') {
+    const code = job.error_code ?? '';
+    return { ...card, badge: '未完成', statusTone: 'warning', notes: [WEEKLY_FAILURE_NOTES[code] ?? '本次排课失败，请重新发送排课请求。'], buttonText: '' };
+  }
+  if (rolling?.state === 'stale') {
+    return { ...card, badge: '计划已更新', statusTone: 'warning', notes: ['排课时的计划已经变化，请在「训练」里查看当前计划。'], buttonText: '查看训练计划', url: '/pages/training-plan/training-plan' };
+  }
+  if (rolling?.state === 'unverified') {
+    return { ...card, badge: '待核实', statusTone: 'warning', notes: ['还没查到这一周的有效课表，请在「训练」里核实。'], buttonText: '' };
   }
   const result = typeof job.result_json === 'string' ? JSON.parse(job.result_json) : job.result_json;
-  if (job.status !== 'done' || !week || !result?.master_plan_id || result.master_plan_id !== week.master_plan_id ||
+  const planId = rolling !== undefined ? rolling.master_plan_id : result?.master_plan_id;
+  if (job.status !== 'done' || !week || !planId || planId !== week.master_plan_id ||
       week.week_name !== weekFolderName(request.week_start) || week.status !== 'active' ||
       !week.content || typeof week.content !== 'object' || !week.content.sessions?.length) {
     return { ...card, badge: '暂无课表', statusTone: 'warning', notes: ['未查到该计划的有效周课表，请核对当前训练计划。'] };
   }
-  const notes = [...week.content.sessions].sort((a, b) => a.date.localeCompare(b.date) || a.session_index - b.session_index)
-    .map((session) => `${shanghaiWeekdayLabel(session.date)}  ${session.kind === 'rest' ? '休息' : session.summary}`);
+  const notes = weeklySessionNotes(week.content);
+  if (rolling?.state === 'available') {
+    return { ...card, badge: '已有课表', statusTone: 'success', notes: ['这一周已有可用安排（不是本次任务生成的）。', ...notes], buttonText: '查看训练计划', url: '/pages/training-plan/training-plan' };
+  }
   return { ...card, badge: '已排课', statusTone: 'success', notes, buttonText: '查看训练计划', url: '/pages/training-plan/training-plan' };
 }
