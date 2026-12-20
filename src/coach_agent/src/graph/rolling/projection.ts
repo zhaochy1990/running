@@ -42,6 +42,7 @@ import { halfMarathonTrainingPace, runwayWeeks as raceRunwayWeeks } from "../mas
 import { longRunMaxKmOfZone } from "../master_plan/phasing/sessionCaps.js";
 import type { AdjustRecipe } from "./adjust/recipes.js";
 import { type ExistingWeekRef, evaluateAdjustWindow } from "./adjust/window.js";
+import { type RollingProjectionScope, scopedPublishableDocs, scopedRollingWindow } from "./scope.js";
 import { buildWeeklyDocs, freezePastSessions, mergeAdjustedWeekDocs } from "./weeklyDocs.js";
 import { currentWeekOf, evaluateRollingWindow, type RollingWindow } from "./window.js";
 
@@ -80,11 +81,12 @@ export type RollingOutcome =
       deviation: Array<{ week: number; newKm: number; baseKm: number; pct: number }>;
       scheduled: ScheduledOutcome;
       weeklyDocs: WeeklyPlan[];
+      omittedWeeks?: string[];
       /** 丹尼尔斯符合性审计原样返回（fail>0 不改 decision——由调用方判定，PR-C 再接偏差通知）。 */
       audit: DanielsAudit;
       evidence: PhaseEvidence;
     }
-  | { decision: "no_op"; reason: string }
+  | { decision: "no_op"; reason: string; omittedWeeks?: string[] }
   | { decision: "infeasible"; reason: string; failedChecks: Array<{ id: string; detail: string }> };
 
 /** 共享内核的 completed 产物（rolling completed + 调整投影的 diff 扩展）。 */
@@ -103,7 +105,7 @@ export interface CoreCompleted {
 
 export type CoreOutcome =
   | CoreCompleted
-  | { decision: "no_op"; reason: string }
+  | { decision: "no_op"; reason: string; omittedWeeks?: string[] }
   | { decision: "infeasible"; reason: string; failedChecks: Array<{ id: string; detail: string }> };
 
 /**
@@ -144,6 +146,34 @@ export interface RollingProjectionInput {
   asOf: string;
   /** 测试钩子：series 周里程缩放（默认 1）——adaptive 验证用，不进生产。 */
   actualKmScale?: number;
+  scope?: RollingProjectionScope;
+}
+
+export function prePlanSeedKm(series: WeeklySeries, planStartMonday: string): number[] | null {
+  const kmOfMonday = new Map(series.weeks.map((week) => [week.weekStart, week.km]));
+  const seed: number[] = [];
+  for (let offset = -4; offset < 0; offset += 1) {
+    const km = kmOfMonday.get(addDays(planStartMonday, offset * 7));
+    if (km === undefined) return null;
+    seed.push(km);
+  }
+  return seed;
+}
+
+function raceWeekOf(skeleton: LoadPlan): number {
+  return skeleton.weeks.find((week) => week.role === "race")?.week ?? skeleton.weeks.at(-1)?.week ?? 0;
+}
+
+function nextBlockOf(skeleton: LoadPlan, week: number, raceWeek: number): { startWeek: number; endWeek: number } | null {
+  const row = skeleton.weeks.find((candidate) => candidate.week === week);
+  if (row === undefined) return null;
+  const block = skeleton.blocks.find((candidate) => week >= candidate.start_week && week <= candidate.end_week);
+  const endWeek = row.canonical === "final_quality" ? raceWeek : Math.min(block?.end_week ?? week, raceWeek);
+  return { startWeek: week, endWeek };
+}
+
+function scopedInfeasible(id: string, detail: string): CoreOutcome {
+  return { decision: "infeasible", reason: `${id}：${detail}`, failedChecks: [{ id, detail }] };
 }
 
 /**
@@ -165,6 +195,8 @@ export async function runRollingProjection(deps: RollingDeps, input: RollingProj
 export async function runProjectionCore(deps: RollingDeps, input: RollingProjectionInput, adjust?: ProjectionAdjustOverrides): Promise<CoreOutcome> {
   const { master, userId } = input;
   const asOfDay = shanghaiDay(input.asOf);
+  const scope = input.scope;
+  if (scope !== undefined && scope.day !== asOfDay) return scopedInfeasible("rolling_day_changed", `任务冻结于 ${scope.day}，当前服务日为 ${asOfDay}`);
   const targetSec = parseHms(master.race.targetTime);
   if (targetSec === null)
     return {
@@ -231,7 +263,8 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
           avg4_km: r1(baselineRaw.avg4_km * scale),
           pre_peak_km: r1(baselineRaw.pre_peak_km * scale),
         };
-  const recentWeeksKm = series.weeks.slice(-4).map((week) => r1(week.km * scale));
+  const prePlanSeed = scope === undefined ? null : prePlanSeedKm(series, master.planStartMonday);
+  const recentWeeksKm = prePlanSeed ?? series.weeks.slice(-4).map((week) => r1(week.km * scale));
 
   // ②b 历史实际周（#858 自适应链路）：已完成整周（1..currentWeek−1，不含进行中
   // 的当前周）的实际 km 喂给展开器——否则 W1..Wn 的 km 是展开器自建的重建计划
@@ -247,7 +280,9 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
   // 能力投影带（批行与长跑上限同源）：调整投影按 recipe.vdotShift 偏移——配速放缓一档
   // =VDOT −1；长跑上限取投影第 1 周（计划起点能力）的 E 带（devops#1054）
   const vdotShift = adjust?.recipe.vdotShift ?? 0;
-  const projection = projectZones(vdot + vdotShift, targetSec, RACE_DISTANCES_M[master.race.distance ?? "FM"], master.totalWeeks);
+  const anchorWeek = scope === undefined ? 1 : Math.max(1, currentWeek);
+  const projection = projectZones(vdot + vdotShift, targetSec, RACE_DISTANCES_M[master.race.distance ?? "FM"], master.totalWeeks - anchorWeek + 1);
+  const projectedZones = (week: number) => (week >= anchorWeek ? projection.weeks[week - anchorWeek] : undefined);
   const skeletonNew = buildLoadPlan({
     intent: master.policy,
     distance: master.race.distance ?? "FM",
@@ -282,6 +317,18 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
     });
     if (adjustDecision.kind === "no_op") return { decision: "no_op", reason: adjustDecision.reason };
     window = adjustDecision.window;
+  } else if (scope !== undefined) {
+    const scoped = scopedRollingWindow({
+      scope,
+      planStartMonday: master.planStartMonday,
+      totalWeeks: master.totalWeeks,
+      raceWeek: raceWeekOf(skeletonNew),
+      currentWeek,
+      nextBlockOf: (week) => nextBlockOf(skeletonNew, week, raceWeekOf(skeletonNew)),
+    });
+    if (scoped.kind === "invalid") return scopedInfeasible(scoped.id, scoped.reason);
+    if (scoped.kind === "no_op") return { decision: "no_op", reason: scoped.reason };
+    window = scoped.window;
   } else {
     const windowDecision = evaluateRollingWindow({
       skeleton: skeletonNew,
@@ -307,7 +354,7 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
     const qualityCap = adjust?.recipe.qualityCap;
     const batchWeeks = skeletonForBatch.weeks.filter((week) => week.week >= window.startWeek && week.week <= window.endWeek);
     const rows: ContentWeekRow[] = batchWeeks.map((week) => {
-      const projected = projection.weeks[week.week - 1];
+      const projected = projectedZones(week.week);
       if (projected === undefined) throw new Error(`projectZones 缺第 ${week.week} 周带`);
       return {
         week: week.week,
@@ -337,7 +384,7 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
       asOfDay,
       activities,
       existingDoc,
-      zones: projection.weeks[window.startWeek - 2]?.zones ?? null,
+      zones: projectedZones(window.startWeek - 1)?.zones ?? null,
     });
     const batchInput: ContentGeneratorInput = {
       rows,
@@ -401,21 +448,36 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
       // 只出跑课并在批内首周提示补选）。
       strength: master.availability.strength ?? null,
     });
-    if (adjust !== undefined) {
+    let omittedWeeks: string[] | undefined;
+    if (scope !== undefined) {
+      weeklyDocs = freezePastSessions(weeklyDocs, addDays(scope.earliestDate, -1));
+      const publishable = scopedPublishableDocs(weeklyDocs, scope, master.planStartMonday);
+      if (publishable.kind === "conflict") {
+        return scopedInfeasible(
+          "rolling_schedule_conflict",
+          `必须交付的周没有可安全发布的课程：${publishable.missingWeeks.map((missing) => `第 ${missing.week} 周（${missing.monday}）`).join("、")}`,
+        );
+      }
+      weeklyDocs = publishable.docs;
+      if (publishable.omittedWeeks.length > 0) omittedWeeks = publishable.omittedWeeks;
+    } else if (adjust !== undefined) {
       weeklyDocs = mergeAdjustedWeekDocs(weeklyDocs, adjust.existingDocs, asOfDay);
     } else if (window.mode === "catch_up" && window.startWeek === currentWeek) {
       weeklyDocs = freezePastSessions(weeklyDocs, asOfDay);
     }
     // 无可安全发布的周（未来无 run / 周日 / 跨周）→ 显式 no-op，绝不回退成
     // 未冻结的新文档重写过去安排。
-    if (weeklyDocs.length === 0) return { decision: "no_op", reason: "批窗内没有可安全发布的未来课程（已过日期不重写）" };
+    if (weeklyDocs.length === 0)
+      return { decision: "no_op", reason: "批窗内没有可安全发布的未来课程（已过日期不重写）", ...(omittedWeeks !== undefined ? { omittedWeeks } : {}) };
 
     // ⑩ 审计基于最终可发布日历（devops#1054）：追赶冻结、调整合并之后再审——已过日期
     // 的课不审、不聚合，周文档与审计描述的是同一份课表。fail>0 照录 warn、decision
     // 仍 completed，调用方判定。
+    const publishedWeeks = new Set(weeklyDocs.map((doc) => doc.week_index ?? 0));
+    const auditScope = scopedAuditScope(scheduled, rows, publishedWeeks, scope);
     const items = danielsAudit(
-      publishedAuditInputOf(scheduled, weeklyDocs, { rows, planStartMonday: master.planStartMonday, asOfDay, activities }),
-      batchInput,
+      publishedAuditInputOf(auditScope.scheduled, weeklyDocs, { rows: auditScope.rows, planStartMonday: master.planStartMonday, asOfDay, activities }),
+      { ...batchInput, rows: auditScope.rows },
     );
     const audit: DanielsAudit = {
       items,
@@ -425,12 +487,17 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
         fail: items.filter((item) => item.verdict === "fail").length,
       },
     };
-    if (master.race.distance === "HM" && audit.summary.fail > 0)
+    const auditFailures = items.filter((item) => item.verdict === "fail");
+    if (scope !== undefined && audit.summary.fail > 0) {
+      return scopedInfeasible("rolling_schedule_conflict", `课表硬校验失败：${auditFailures.map((item) => `${item.item}（${item.actual}）`).join("；")}`);
+    }
+    if (master.race.distance === "HM" && audit.summary.fail > 0) {
       return {
         decision: "infeasible",
         reason: "半马课表硬校验失败",
-        failedChecks: items.filter((item) => item.verdict === "fail").map((item) => ({ id: item.item, detail: item.actual })),
+        failedChecks: auditFailures.map((item) => ({ id: item.item, detail: item.actual })),
       };
+    }
     if (audit.summary.fail > 0)
       logger.warn(
         { fail: audit.summary.fail, items: items.filter((item) => item.verdict === "fail").map((item) => item.item) },
@@ -445,6 +512,7 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
       ...(adjust !== undefined ? { diff: diffOfWeeks(weeklyDocs, adjust.existingWeeks) } : {}),
       scheduled,
       weeklyDocs,
+      ...(omittedWeeks !== undefined ? { omittedWeeks } : {}),
       audit,
       evidence,
     };
@@ -455,6 +523,33 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
       failedChecks: [{ id: "rolling_generation_failed", detail: error instanceof Error ? error.message : String(error) }],
     };
   }
+}
+
+function scopedAuditScope(
+  scheduled: ScheduledOutcome,
+  rows: ContentWeekRow[],
+  publishedWeeks: Set<number>,
+  scope: RollingProjectionScope | undefined,
+): { scheduled: ScheduledOutcome; rows: ContentWeekRow[] } {
+  if (scope?.kind !== "target_only") return { scheduled, rows };
+  const indexes = scheduled.weeks.flatMap((week, index) => (publishedWeeks.has(week.week) ? [index] : []));
+  const at =
+    <T>(entries: T[][]) =>
+    (index: number): T[] =>
+      entries[index] ?? [];
+  return {
+    scheduled: {
+      ...scheduled,
+      weeks: indexes.flatMap((index) => {
+        const week = scheduled.weeks[index];
+        return week === undefined ? [] : [week];
+      }),
+      checks: indexes.map(at(scheduled.checks)),
+      scheduleChecks: indexes.map(at(scheduled.scheduleChecks)),
+      distribution: scheduled.distribution.filter((entry) => publishedWeeks.has(entry.week)),
+    },
+    rows: rows.filter((row) => publishedWeeks.has(row.week)),
+  };
 }
 
 /**

@@ -86,6 +86,8 @@ export type {
   MaintenanceInput,
   RollingDeps,
   RollingOutcome,
+  RollingProjectionInput,
+  RollingProjectionScope,
   RollingWindow,
 } from "./graph/rolling/index.js";
 export {

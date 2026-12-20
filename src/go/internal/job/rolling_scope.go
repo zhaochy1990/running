@@ -97,7 +97,7 @@ func (scope *RollingScope) Valid() bool {
 		if scope.Origin != rollingScopeOriginChat && scope.Origin != rollingScopeOriginScan {
 			return false
 		}
-		return !day.Before(first) && !day.After(lastSunday)
+		return !day.Before(first.AddDate(0, 0, -7)) && !day.After(lastSunday)
 	case RollingScopeKindTargetOnly:
 		serviceMondayOffset := (int(day.Weekday()) - int(time.Monday) + 7) % 7
 		serviceMonday := day.AddDate(0, 0, -serviceMondayOffset)

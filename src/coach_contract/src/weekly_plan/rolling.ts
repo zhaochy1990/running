@@ -72,7 +72,9 @@ export const RollingScopeSchema = z
     }
     const lastSunday = addDays(lastWeek, 6);
     if (scope.earliest_date < scope.day || scope.earliest_date > lastSunday) reject("earliest_date 必须不早于服务日且不晚于批内最后一个周日");
-    if (scope.kind === "block" && (scope.day < firstWeek || scope.day > lastSunday)) reject("块范围的服务日必须落在批内某一周");
+    if (scope.kind === "block" && (scope.day < addDays(firstWeek, -7) || scope.day > lastSunday)) {
+      reject("块范围的服务日必须落在批内某一周或批首周的前一周");
+    }
     if (scope.kind === "target_only") {
       if (weeks.length !== 1) reject("target_only 只能包含一个目标周");
       if (scope.targets.length !== 1 || scope.targets[0] !== weeks[0]) reject("target_only 的 targets 必须恰为目标周");

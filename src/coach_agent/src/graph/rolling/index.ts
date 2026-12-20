@@ -19,7 +19,9 @@ export type {
   RollingOutcome,
   RollingProjectionInput,
 } from "./projection.js";
-export { diffOfWeeks, fromMasterArtifact, runProjectionCore, runRollingProjection } from "./projection.js";
+export { diffOfWeeks, fromMasterArtifact, prePlanSeedKm, runProjectionCore, runRollingProjection } from "./projection.js";
+export type { RollingProjectionScope, ScopedPublishDecision, ScopedWindow, ScopedWindowDecision } from "./scope.js";
+export { mondayOfWeek, scopedPublishableDocs, scopedRollingWindow, weekIndexAt, weekRange } from "./scope.js";
 export { fromStoredContent, storedWeeklyDocOf } from "./storedContent.js";
 export type { WeeklyDocsInput } from "./weeklyDocs.js";
 export { buildWeeklyDocs, freezePastSessions, mergeAdjustedWeekDocs } from "./weeklyDocs.js";

@@ -196,10 +196,13 @@ test("滚动 scope 要求目标属于周集合、可省略属于目标、最早�
     { ...blockScope(), omittable: ["2030-01-21"] },
     { ...blockScope(), earliest_date: "2030-01-11" },
     { ...blockScope(), earliest_date: "2030-02-01" },
-    { ...blockScope(), day: "2030-01-06" },
+    { ...blockScope(), day: "2030-12-30" },
   ];
   for (const scope of invalid) assert.equal(RollingScopeSchema.safeParse(scope).success, false, JSON.stringify(scope));
   assert.equal(RollingScopeSchema.safeParse({ ...blockScope(), day: "2030-01-07", earliest_date: "2030-01-07" }).success, true);
+  const boundaryTrigger = { ...blockScope(), day: "2030-01-06", earliest_date: "2030-01-07" };
+  assert.equal(RollingScopeSchema.safeParse(boundaryTrigger).success, true, "the service day may sit in the week before the batch");
+  assert.equal(RollingScopeSchema.safeParse({ ...boundaryTrigger, earliest_date: "2030-01-25" }).success, false);
 });
 
 test("滚动 scope：单周目标只能是恰好一周、不可省略、最早可排日为目标周一", () => {
@@ -210,7 +213,7 @@ test("滚动 scope：单周目标只能是恰好一周、不可省略、最早�
     { ...targetScope(), earliest_date: "2030-02-26" },
     { ...targetScope(), origin: "scan" },
     { ...targetScope(), protocol: 2 },
-    { ...targetScope(), kind: "block" },
+    { ...targetScope(), kind: "block", day: "2030-02-16" },
     { ...targetScope(), day: "2030-02-25" },
     { ...targetScope(), day: "2030-02-16" },
   ];
