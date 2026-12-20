@@ -20,8 +20,15 @@ import (
 // tier cannot enter.
 
 type batchApplyWeeklyPlansRequest struct {
-	MasterPlanID string           `json:"master_plan_id" binding:"required"`
-	Weeks        []map[string]any `json:"weeks" binding:"required"`
+	MasterPlanID           string                      `json:"master_plan_id" binding:"required"`
+	Weeks                  []map[string]any            `json:"weeks" binding:"required"`
+	Mode                   string                      `json:"mode"`
+	Protocol               int                         `json:"protocol"`
+	JobID                  string                      `json:"job_id"`
+	ClaimAttempt           *int                        `json:"claim_attempt"`
+	ExpectedDay            string                      `json:"expected_day"`
+	ExpectedMasterRevision *int64                      `json:"expected_master_revision"`
+	Boundary               []weeklyPlanBoundaryRequest `json:"boundary"`
 }
 
 type batchApplyWeeklyPlanResult struct {
@@ -32,17 +39,23 @@ type batchApplyWeeklyPlanResult struct {
 }
 
 type batchApplyWeeklyPlansResponse struct {
-	Results []batchApplyWeeklyPlanResult `json:"results"`
+	Results    []batchApplyWeeklyPlanResult `json:"results"`
+	Mode       string                       `json:"mode"`
+	Protocol   int                          `json:"protocol,omitempty"`
+	WeekStarts []string                     `json:"week_starts"`
 }
 
 type internalWeekRowResponse struct {
 	WeekStart    string  `json:"week_start"`
 	MasterPlanID *string `json:"master_plan_id"`
+	PlanID       string  `json:"plan_id"`
 	Revision     int64   `json:"revision"`
 }
 
 type listInternalWeeksResponse struct {
-	Weeks []internalWeekRowResponse `json:"weeks"`
+	Weeks               []internalWeekRowResponse `json:"weeks"`
+	Protocol            int                       `json:"protocol"`
+	InsertOnlySupported bool                      `json:"insert_only_supported"`
 }
 
 // registerInternal mounts the rolling weekly channel on the default-deny
@@ -111,6 +124,23 @@ func (w *weeklyPlanRoutes) batchApply(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
+	requestedWeeks := make([]string, 0, len(body.Weeks))
+	for _, document := range body.Weeks {
+		weekName, _ := document["week_name"].(string)
+		weekStart, _, ok := weekIdentity(weekName)
+		if !ok {
+			c.JSON(http.StatusUnprocessableEntity, errorResponse{Error: "invalid_content"})
+			return
+		}
+		requestedWeeks = append(requestedWeeks, weekStart)
+	}
+	guard, rejection := w.authorizeRollingPublish(ctx, userID, body, requestedWeeks)
+	if rejection != nil {
+		c.JSON(rejection.status, errorResponse{Error: rejection.code})
+		return
+	}
+	insertOnly := guard != nil
+	mode, _ := rollingApplyMode(body)
 	// Phase 1 validates every week and pre-resolves the replacement
 	// expectation, so content errors and cross-plan conflicts are rejected
 	// before anything is written.
@@ -148,6 +178,13 @@ func (w *weeklyPlanRoutes) batchApply(c *gin.Context) {
 				c.JSON(http.StatusConflict, errorResponse{Error: "weekly_plan_master_plan_conflict"})
 				return
 			}
+			if insertOnly {
+				c.JSON(http.StatusConflict, weeklyPlanExistsResponse{
+					Error: "weekly_plan_exists", Mode: rollingApplyModeInsertOnly,
+					WeekStart: weekStart, PlanID: active.PlanID, Revision: active.Revision,
+				})
+				return
+			}
 			replacement = &storage.WeeklyPlanReplacement{PlanID: active.PlanID, Revision: active.Revision}
 		}
 		items = append(items, storage.WeeklyPlanBatchItem{
@@ -158,7 +195,12 @@ func (w *weeklyPlanRoutes) batchApply(c *gin.Context) {
 	// Phase 2 applies the whole batch in one storage transaction: revision
 	// expectations, cross-plan checks and workout materialization commit or
 	// roll back together, so a conflict on any week leaves every week untouched.
-	applied, err := w.store.ApplyStructuredWeeklyPlansBatch(ctx, userID, items, masterPlanID.String())
+	var applied []storage.WeeklyPlanBatchResult
+	if insertOnly {
+		applied, err = w.store.ApplyRollingWeeklyPlans(ctx, userID, items, masterPlanID.String(), *guard)
+	} else {
+		applied, err = w.store.ApplyStructuredWeeklyPlansBatch(ctx, userID, items, masterPlanID.String())
+	}
 	if errors.Is(err, storage.ErrWeeklyPlanInvalidBatch) {
 		c.JSON(http.StatusUnprocessableEntity, errorResponse{Error: "invalid_content"})
 		return
@@ -166,6 +208,16 @@ func (w *weeklyPlanRoutes) batchApply(c *gin.Context) {
 	if errors.Is(err, storage.ErrWeeklyPlanMasterPlanConflict) {
 		c.JSON(http.StatusConflict, errorResponse{Error: "weekly_plan_master_plan_conflict"})
 		return
+	}
+	if insertOnly && errors.Is(err, storage.ErrWeeklyPlanExists) {
+		c.JSON(http.StatusConflict, weeklyPlanExistsResponse{Error: "weekly_plan_exists", Mode: rollingApplyModeInsertOnly})
+		return
+	}
+	if insertOnly {
+		if code, conflicted := rollingPublishConflictCode(err); conflicted {
+			c.JSON(http.StatusConflict, errorResponse{Error: code})
+			return
+		}
 	}
 	if errors.Is(err, storage.ErrMasterPlanConflict) || errors.Is(err, storage.ErrWeeklyPlanExists) || errors.Is(err, storage.ErrWeeklyPlanConflict) {
 		c.JSON(http.StatusConflict, errorResponse{Error: "weekly_plan_changed"})
@@ -183,7 +235,7 @@ func (w *weeklyPlanRoutes) batchApply(c *gin.Context) {
 			Revision: week.Revision, Replaced: week.Replaced,
 		})
 	}
-	c.JSON(http.StatusCreated, batchApplyWeeklyPlansResponse{Results: results})
+	c.JSON(http.StatusCreated, batchApplyWeeklyPlansResponse{Results: results, Mode: mode, Protocol: body.Protocol, WeekStarts: requestedWeeks})
 }
 
 // listInternalWeeks returns the weeks materialized for one master plan
@@ -236,9 +288,9 @@ func (w *weeklyPlanRoutes) listInternalWeeks(c *gin.Context) {
 			return
 		}
 		weeks = append(weeks, internalWeekRowResponse{
-			WeekStart: start.Format("2006-01-02"), MasterPlanID: plan.MasterPlanID, Revision: plan.Revision,
+			WeekStart: start.Format("2006-01-02"), MasterPlanID: plan.MasterPlanID, PlanID: plan.PlanID, Revision: plan.Revision,
 		})
 	}
 	sort.Slice(weeks, func(i, j int) bool { return weeks[i].WeekStart < weeks[j].WeekStart })
-	c.JSON(http.StatusOK, listInternalWeeksResponse{Weeks: weeks})
+	c.JSON(http.StatusOK, listInternalWeeksResponse{Weeks: weeks, Protocol: rollingPublishProtocol, InsertOnlySupported: w.jobs != nil})
 }

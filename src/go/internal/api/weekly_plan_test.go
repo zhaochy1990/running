@@ -40,6 +40,8 @@ type fakeWeeklyPlanStore struct {
 	lastAppliedContinueRev bool
 	feedback               map[string]storage.WeeklyFeedback
 	now                    time.Time
+	rollingGuard           *storage.RollingPublishGuard
+	rollingErr             error
 }
 
 func (f *fakeWeeklyPlanStore) ApplyStructuredWeeklyPlan(

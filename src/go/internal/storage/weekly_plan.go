@@ -54,6 +54,25 @@ type WeeklyPlanApplyOptions struct {
 	ContinueRevision bool
 }
 
+var (
+	ErrWeeklyPlanDayChanged      = errors.New("storage: rolling publish crossed the expected Shanghai day")
+	ErrMasterPlanRevisionChanged = errors.New("storage: master plan revision changed since the rolling scope was frozen")
+	ErrWeeklyPlanBoundaryChanged = errors.New("storage: rolling boundary week changed since generation")
+	ErrRollingInjuryStateActive  = errors.New("storage: rolling publish blocked by an active injury state")
+)
+
+type WeeklyPlanBoundaryExpectation struct {
+	WeekStart string
+	PlanID    string
+	Revision  int64
+}
+
+type RollingPublishGuard struct {
+	ExpectedMasterRevision *int64
+	ExpectedDay            string
+	Boundary               []WeeklyPlanBoundaryExpectation
+}
+
 func (s *Store) AutoMigrateWeeklyPlan(ctx context.Context) error {
 	db := s.db.WithContext(ctx)
 	// #585 convergence on an existing table: the draft intermediate state is
@@ -408,6 +427,18 @@ func (s *Store) ApplyStructuredWeeklyPlan(
 func (s *Store) ApplyStructuredWeeklyPlansBatch(
 	ctx context.Context, userID string, items []WeeklyPlanBatchItem, masterPlanID string,
 ) ([]WeeklyPlanBatchResult, error) {
+	return s.applyWeeklyPlansBatch(ctx, userID, items, masterPlanID, nil)
+}
+
+func (s *Store) ApplyRollingWeeklyPlans(
+	ctx context.Context, userID string, items []WeeklyPlanBatchItem, masterPlanID string, guard RollingPublishGuard,
+) ([]WeeklyPlanBatchResult, error) {
+	return s.applyWeeklyPlansBatch(ctx, userID, items, masterPlanID, &guard)
+}
+
+func (s *Store) applyWeeklyPlansBatch(
+	ctx context.Context, userID string, items []WeeklyPlanBatchItem, masterPlanID string, guard *RollingPublishGuard,
+) ([]WeeklyPlanBatchResult, error) {
 	uid, err := canonicalUserID(userID)
 	if err != nil {
 		return nil, err
@@ -434,7 +465,9 @@ func (s *Store) ApplyStructuredWeeklyPlansBatch(
 				return fmt.Errorf("storage: lock active master plan: %w", err)
 			}
 			matched := false
-			for _, master := range masters {
+			var activeMaster *MasterPlan
+			for i := range masters {
+				master := &masters[i]
 				if master.Status != MasterPlanStatusActive || master.ActiveFlag == nil || *master.ActiveFlag != 1 {
 					continue
 				}
@@ -442,14 +475,26 @@ func (s *Store) ApplyStructuredWeeklyPlansBatch(
 					MasterPlanID string `json:"master_plan_id"`
 				}
 				_ = json.Unmarshal([]byte(master.Content), &embedded)
-				matched = master.PlanID == masterPlanID || embedded.MasterPlanID == masterPlanID
+				if master.PlanID == masterPlanID || embedded.MasterPlanID == masterPlanID {
+					matched = true
+					activeMaster = master
+				}
 			}
 			if !matched {
 				return ErrMasterPlanConflict
 			}
+			if guard != nil {
+				if err := guardRollingPublishTx(tx, uid, activeMaster, *guard, time.Now()); err != nil {
+					return err
+				}
+			}
 			for _, week := range prepared {
+				replacement := week.item.Replacement
+				if guard != nil {
+					replacement = nil
+				}
 				created, replaced, err := applyWeeklyPlanTx(
-					tx, uid, week.item.WeekStart, week.item.Content, week.item.Replacement,
+					tx, uid, week.item.WeekStart, week.item.Content, replacement,
 					&link, true, true,
 				)
 				if err != nil {
@@ -468,6 +513,47 @@ func (s *Store) ApplyStructuredWeeklyPlansBatch(
 		return nil, err
 	}
 	return results, nil
+}
+
+func guardRollingPublishTx(tx *gorm.DB, uid string, activeMaster *MasterPlan, guard RollingPublishGuard, now time.Time) error {
+	var injuries []PlanInjuryState
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("user_id = ?", uid).Find(&injuries).Error; err != nil {
+		return fmt.Errorf("storage: lock injury state: %w", err)
+	}
+	if len(injuries) > 0 {
+		return ErrRollingInjuryStateActive
+	}
+	if guard.ExpectedMasterRevision != nil && (activeMaster.Revision == nil || *activeMaster.Revision != *guard.ExpectedMasterRevision) {
+		return ErrMasterPlanRevisionChanged
+	}
+	if guard.ExpectedDay != "" && timefmt.ShanghaiDayStr(now) != guard.ExpectedDay {
+		return ErrWeeklyPlanDayChanged
+	}
+	for _, boundary := range guard.Boundary {
+		var rows []WeeklyPlan
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("user_id = ? AND week_start = ?", uid, boundary.WeekStart).
+			Order("revision DESC, created_at DESC").
+			Find(&rows).Error; err != nil {
+			return fmt.Errorf("storage: lock boundary week: %w", err)
+		}
+		var current *WeeklyPlan
+		for i := range rows {
+			if rows[i].Status == WeeklyPlanStatusActive {
+				current = &rows[i]
+			}
+		}
+		if boundary.PlanID == "" {
+			if current != nil {
+				return ErrWeeklyPlanBoundaryChanged
+			}
+			continue
+		}
+		if current == nil || current.PlanID != boundary.PlanID || current.Revision != boundary.Revision {
+			return ErrWeeklyPlanBoundaryChanged
+		}
+	}
+	return nil
 }
 
 // applyWeeklyPlanTx is the single-week apply step shared by the admin path, the

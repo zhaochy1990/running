@@ -28,6 +28,7 @@ type WeeklyPlanStore interface {
 	GetActiveWeeklyPlan(ctx context.Context, userID, weekStart string) (*storage.WeeklyPlan, error)
 	ApplyStructuredWeeklyPlan(ctx context.Context, userID, weekStart, content string, replacement *storage.WeeklyPlanReplacement, opts ...storage.WeeklyPlanApplyOptions) (*storage.WeeklyPlan, *storage.WeeklyPlan, error)
 	ApplyStructuredWeeklyPlansBatch(ctx context.Context, userID string, items []storage.WeeklyPlanBatchItem, masterPlanID string) ([]storage.WeeklyPlanBatchResult, error)
+	ApplyRollingWeeklyPlans(ctx context.Context, userID string, items []storage.WeeklyPlanBatchItem, masterPlanID string, guard storage.RollingPublishGuard) ([]storage.WeeklyPlanBatchResult, error)
 	GetWeeklyFeedback(ctx context.Context, userID, weekStart string) (*storage.WeeklyFeedback, error)
 	PutWeeklyFeedback(ctx context.Context, userID, weekStart, content string) (storage.WeeklyFeedback, error)
 }
@@ -37,14 +38,15 @@ type weeklyPlanRoutes struct {
 	pusher   WorkoutPusher
 	swstore  ScheduledWorkoutStore
 	bodyComp BodyCompositionStore
+	jobs     JobGetter
 	log      *zap.Logger
 }
 
-func newWeeklyPlanRoutes(store WeeklyPlanStore, pusher WorkoutPusher, swstore ScheduledWorkoutStore, bodyComp BodyCompositionStore, log *zap.Logger) *weeklyPlanRoutes {
+func newWeeklyPlanRoutes(store WeeklyPlanStore, pusher WorkoutPusher, swstore ScheduledWorkoutStore, bodyComp BodyCompositionStore, jobs JobGetter, log *zap.Logger) *weeklyPlanRoutes {
 	if log == nil {
 		log = logging.Default()
 	}
-	return &weeklyPlanRoutes{store: store, pusher: pusher, swstore: swstore, bodyComp: bodyComp, log: log}
+	return &weeklyPlanRoutes{store: store, pusher: pusher, swstore: swstore, bodyComp: bodyComp, jobs: jobs, log: log}
 }
 
 // registerReads mounts the Weekly Plan read surface on the shared authenticated
