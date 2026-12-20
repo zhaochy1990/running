@@ -494,6 +494,38 @@ test("a publish rejected while the run still owns the job fails with the stable 
   );
 });
 
+test("a publish refused by a plan state change is recomputed once on the same day and scope", async () => {
+  let attempts = 0;
+  const h = harness({ projection: () => completed([3, 4]) });
+  h.publish.outcome = async () => {
+    attempts += 1;
+    if (attempts === 1) throw new RollingPublishRejectedError("rolling_state_changed");
+    h.publish.rows.push(row("2026-08-24", "plan-own"), row("2026-08-31", "plan-own"));
+    return {
+      kind: "applied",
+      weeks: [
+        { week_start: "2026-08-24", plan_id: "plan-own", revision: 1, replaced: false },
+        { week_start: "2026-08-31", plan_id: "plan-own", revision: 1, replaced: false },
+      ],
+    };
+  };
+  const result = parse(await createRollingJobHandler(h.deps, NOW)(h.job, heartbeat));
+  assert.equal(result.decision, "completed");
+  assert.equal(result.publish_verified, true);
+  assert.equal(h.observed.length, 2, "the schedule is rebuilt from fresh reads before the second write");
+  assert.equal(attempts, 2);
+
+  const stubborn = harness({ projection: () => completed([3, 4]) });
+  stubborn.publish.outcome = async () => {
+    throw new RollingPublishRejectedError("rolling_state_changed");
+  };
+  await assert.rejects(createRollingJobHandler(stubborn.deps, NOW)(stubborn.job, heartbeat), (error: unknown) => {
+    assert.equal(permanentCode(error), "rolling_state_changed");
+    return true;
+  });
+  assert.equal(stubborn.publish.publishes.length, 2, "never more than one recomputation");
+});
+
 test("kernel outcomes map to stable codes and temporary evidence faults stay retryable", async () => {
   const cases: Array<[RollingOutcome, string | null]> = [
     [{ decision: "infeasible", reason: "取数失败", failedChecks: [{ id: "context_unavailable", detail: "timeout" }] }, null],

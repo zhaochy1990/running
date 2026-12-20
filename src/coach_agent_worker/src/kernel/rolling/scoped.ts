@@ -1,4 +1,5 @@
 import type { RollingOutcome } from "@stride/coach-agent";
+import { getLogger } from "@stride/common";
 import {
   addDays,
   ROLLING_SCOPE_VERSION,
@@ -34,6 +35,8 @@ interface ReceiptWeek {
   revision: number;
   replaced?: boolean;
 }
+
+const logger = getLogger("plan-job/rolling-scoped");
 
 const MAX_SAME_DAY_PASSES = 2;
 
@@ -176,13 +179,16 @@ async function expireAcrossDays(publish: RollingPublishChannel, request: ScopedR
   return stateChanged(`the request was frozen on ${scope.day} and expired on ${today} without publishing ${missing.join(",")}`);
 }
 
-async function rejectedPublish(deps: RollingHandlerDeps, job: PlanJob, error: RollingPublishRejectedError): Promise<HandlerResult> {
-  if (error.code === "rolling_job_mismatch") {
-    const current = deps.jobs === undefined ? null : await deps.jobs.get(job.jobId).catch(() => null);
-    if (current === null || current.status !== "running" || current.attempts !== job.attempts) return { result: "", abandoned: true };
-  }
+async function ownsJob(deps: RollingHandlerDeps, job: PlanJob): Promise<boolean> {
+  if (deps.jobs === undefined) return true;
+  const current = await deps.jobs.get(job.jobId).catch(() => null);
+  return current !== null && current.status === "running" && current.attempts === job.attempts;
+}
+
+function rejectedPublish(job: PlanJob, error: RollingPublishRejectedError, owned: boolean): HandlerResult {
+  if (error.code === "rolling_job_mismatch" && !owned) return { result: "", abandoned: true };
   const code = error.code === "rolling_guard_unsupported" ? ERROR_CODES.ROLLING_PUBLISH_UNSUPPORTED : ERROR_CODES.ROLLING_STATE_CHANGED;
-  throw newPermanentError(code, error);
+  throw newPermanentError(code, new Error(`${error.code} while publishing job ${job.jobId}`));
 }
 
 function receiptMatchesRows(receipt: WeeklyPlanAppliedWeek[], docs: WeeklyPlan[], rows: WeeklyPlanWeekRow[]): boolean {
@@ -200,6 +206,7 @@ export async function runScopedRollingJob(
   job: PlanJob,
   hb: Heartbeat,
   now: () => Date,
+  retryOnConflict = true,
 ): Promise<HandlerResult> {
   const { scope } = request;
   const publish = deps.publish;
@@ -279,8 +286,13 @@ export async function runScopedRollingJob(
       weeks: docs,
     });
   } catch (error) {
-    if (error instanceof RollingPublishRejectedError) return rejectedPublish(deps, job, error);
-    throw error;
+    if (!(error instanceof RollingPublishRejectedError)) throw error;
+    const owned = await ownsJob(deps, job);
+    if (error.code === "rolling_state_changed" && owned && retryOnConflict && serviceDay() === scope.day) {
+      logger.warn({ jobId: job.jobId }, "rolling publish met a changed plan state; recomputing once on the same day and scope");
+      return runScopedRollingJob(deps, request, job, hb, now, false);
+    }
+    return rejectedPublish(job, error, owned);
   }
 
   const rowsFinal = await readRows();
