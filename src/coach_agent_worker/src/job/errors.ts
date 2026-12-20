@@ -60,10 +60,16 @@ export const ERROR_CODES = {
   /** Stale-running reconcile: no heartbeat for too long. */
   HEARTBEAT_TIMEOUT: "heartbeat_timeout",
   ROLLING_QUEUE_UNCLAIMED: "rolling_queue_unclaimed",
+  ROLLING_STATE_CHANGED: "rolling_state_changed",
+  ROLLING_SCHEDULE_CONFLICT: "rolling_schedule_conflict",
+  ROLLING_EVIDENCE_MISSING: "rolling_evidence_missing",
+  ROLLING_DEPENDENCY_PENDING: "rolling_dependency_pending",
+  ROLLING_PUBLISH_UNSUPPORTED: "rolling_publish_unsupported",
 } as const;
 
 export type HandlerResult = {
   /** Serialized as `result_json` when the job finishes done (e.g. plan content). */
   result: string;
+  abandoned?: boolean;
 };
 export type Handler = (job: PlanJob, hb: Heartbeat) => Promise<HandlerResult>;

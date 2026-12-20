@@ -44,11 +44,14 @@ async function main(): Promise<void> {
   const store = new GoJobClient(workerConfig.goApi.baseUrl, workerConfig.goApi.internalToken);
 
   const dataProvider = new MySqlDataProvider(stridePool, { goAPI: workerConfig.goApi });
+  const weeklyPlanChannel = new GoWeeklyPlanClient(workerConfig.goApi.baseUrl, workerConfig.goApi.internalToken);
   const handlers = createPlanJobHandlers({
     masterGraph: await masterPlanGraph(coachConfig, dataProvider),
     dataProvider,
     rolling: rollingDeps(coachConfig, dataProvider),
-    weeklyPlans: new GoWeeklyPlanClient(workerConfig.goApi.baseUrl, workerConfig.goApi.internalToken),
+    weeklyPlans: weeklyPlanChannel,
+    rollingPublish: weeklyPlanChannel,
+    jobs: store,
   });
 
   const dispatcher = new PlanJobDispatcher(store, handlers, publisher, workerConfig.retry, {

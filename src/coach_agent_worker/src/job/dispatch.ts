@@ -54,6 +54,10 @@ export class PlanJobDispatcher {
     logger.info({ jobId: job.jobId, jobType: job.jobType, userId: job.userId, attempt: job.attempts }, "processing plan-job");
     try {
       const result = await handler(job, this.heartbeat(job));
+      if (result.abandoned === true) {
+        logger.warn({ jobId: job.jobId, attempt: job.attempts }, "plan-job run no longer owns the job; leaving its state untouched");
+        return;
+      }
       await this.finishDone(job, result);
     } catch (error) {
       await this.handleFailure(job, message, error);

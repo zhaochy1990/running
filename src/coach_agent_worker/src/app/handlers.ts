@@ -1,6 +1,6 @@
 import type { MasterPlanContextProvider, MasterPlanLlmModels } from "@stride/coach-agent";
 import type { MySqlDataProvider } from "../data/mysqlDataProvider.js";
-import type { RollingWeeklyChannel } from "../goClient/weeklyPlanClient.js";
+import type { RollingPublishChannel, RollingWeeklyChannel } from "../goClient/weeklyPlanClient.js";
 import type { Handler } from "../job/errors.js";
 import type { PlanJobType } from "../job/model.js";
 import { createAdjustJobHandler } from "../kernel/adjust/handler.js";
@@ -8,6 +8,7 @@ import { createMaintenanceJobHandler } from "../kernel/maintenance/handler.js";
 import { createMasterPlanJobHandler } from "../kernel/master/handler.js";
 import type { MasterPlanGraphShim } from "../kernel/master/kernel.js";
 import { createRollingJobHandler } from "../kernel/rolling/handler.js";
+import type { RollingJobOwnership } from "../kernel/rolling/scoped.js";
 
 export interface PlanJobHandlerDeps {
   masterGraph: MasterPlanGraphShim;
@@ -19,6 +20,8 @@ export interface PlanJobHandlerDeps {
   };
   /** 滚动周课落库通道，Go internal 端点。 */
   weeklyPlans: RollingWeeklyChannel;
+  jobs?: RollingJobOwnership;
+  rollingPublish?: RollingPublishChannel;
 }
 
 /**
@@ -47,6 +50,8 @@ export function createPlanJobHandlers(deps: PlanJobHandlerDeps): Map<PlanJobType
         masterPlans: deps.dataProvider,
         weeklyPlans: deps.weeklyPlans,
         weeklyDocs: deps.dataProvider,
+        ...(deps.rollingPublish !== undefined ? { publish: deps.rollingPublish } : {}),
+        ...(deps.jobs !== undefined ? { jobs: deps.jobs } : {}),
       }),
     ],
     [
