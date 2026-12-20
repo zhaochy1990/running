@@ -1,6 +1,8 @@
-import { SystemMessage, ToolMessage } from "@langchain/core/messages";
+import type { BaseMessage } from "@langchain/core/messages";
+import { AIMessage, SystemMessage, ToolMessage } from "@langchain/core/messages";
 import { Command, END, type GraphNode } from "@langchain/langgraph";
 import { buildChatModel, getLogger } from "@stride/common";
+import { shanghaiDay } from "@stride/contract";
 import type { ModelConfig } from "../config/config.js";
 import { type ActiveSkill, type SkillPackReader, skillBindingSchema } from "../skills-runtime/activePack.js";
 import type { SkillSnapshot } from "../skills-runtime/trial.js";
@@ -9,6 +11,7 @@ import { readableSkillChain } from "./qa/skillPackTools.js";
 import { createSkillSelector, type SkillCatalogEntry } from "./qa/skillSelector.js";
 import { RACE_STRATEGY_REQUEST } from "./race_strategy/handoff.js";
 import { type AgentsState, IntentClassificationSchema, type IntentLabel } from "./state.js";
+import { activeWeekRequestOf, type WeekTarget, weekRequestOf, weekRequestOfMessage } from "./weekRequest.js";
 
 const logger = getLogger("orchestrator");
 
@@ -104,12 +107,19 @@ export function getOrchestratorNode(
   const node: GraphNode<typeof AgentsState> = async (state, invocation) => {
     const latest = state.messages.at(-1);
     const request = latest?.getType() === "human" ? userMessageText(latest.content).trim() : "";
-    const week = requestedWeek(request);
-    const schedule = week && routes[week];
-    if (schedule) {
+    const schedule = weekRouteOf(request, state.messages, shanghaiDay(new Date().toISOString()), (node) => routes[node]);
+    if (schedule?.kind === "reply") {
+      return {
+        messages: [new AIMessage(schedule.message)],
+        intent: { intent: "weekly_plan" as const },
+        raceStrategy: null,
+        activeSkill: null,
+      };
+    }
+    if (schedule?.kind === "route") {
       return new Command({
         update: { intent: { intent: "weekly_plan" }, raceStrategy: null, activeSkill: null },
-        goto: schedule,
+        goto: schedule.node,
       });
     }
     if (request === RACE_STRATEGY_REQUEST) {
@@ -209,14 +219,29 @@ function undecidedClassification(): ReturnType<typeof IntentClassificationSchema
   return { success: false, error: undefined as never };
 }
 
-function requestedWeek(request: string): "current_week" | "next_week" | undefined {
-  const text = request
-    .replace(/\s/g, "")
-    .replace(/^(?:教练[，,]?)?(?:请|麻烦)?(?:帮我|给我|为我|我想|我要)?/, "")
-    .replace(/吧?[。！!]?$/, "");
-  const match =
-    /^(?:生成|安排|制定|排|出)(?:一下|一份|个)?(本|这|下一?)(?:周|星期)的?(?:训练)?(?:课表|计划|课程|安排|课)$/.exec(text) ??
-    /^(本|这|下一?)周排(?:一下)?课$/.exec(text);
-  if (!match) return undefined;
-  return match[1]?.startsWith("下") ? "next_week" : "current_week";
+export type WeekRoute = { kind: "route"; node: "current_week" | "next_week" } | { kind: "reply"; message: string };
+
+export function weekRouteOf(
+  request: string,
+  messages: readonly BaseMessage[],
+  today: string,
+  routeTo: (node: "current_week" | "next_week") => string | typeof END | undefined,
+): WeekRoute | undefined {
+  const intent = weekRequestOf(request);
+  if (intent === undefined) return undefined;
+  const nodeOf = (target: WeekTarget): "current_week" | "next_week" => (target === "下周" ? "next_week" : "current_week");
+  if (intent.kind === "generate") {
+    return routeTo(nodeOf(intent.target)) === undefined ? undefined : { kind: "route", node: nodeOf(intent.target) };
+  }
+  const binding = activeWeekRequestOf(messages, today);
+  if (intent.kind === "status") {
+    if (binding === null || (intent.target !== undefined && intent.target !== binding.target)) return undefined;
+    return routeTo(nodeOf(binding.target)) === undefined ? undefined : { kind: "route", node: nodeOf(binding.target) };
+  }
+  if (binding === null) {
+    const previous = messages.length >= 2 ? weekRequestOfMessage(messages[messages.length - 2]!) : null;
+    const stale = previous === null ? "" : `上次排的是 ${previous.weekStart} 那一周。`;
+    return { kind: "reply", message: `请直接告诉我要生成哪一周的课表，例如「帮我生成下周的课表」。${stale}` };
+  }
+  return routeTo(nodeOf(binding.target)) === undefined ? undefined : { kind: "route", node: nodeOf(binding.target) };
 }

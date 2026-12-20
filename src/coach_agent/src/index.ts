@@ -31,6 +31,7 @@ export type { SkillCatalogEntry, SkillSelectionInput } from "./agents/qa/skillSe
 export { assertWeeksLinkedToPhases, masterPlanToContent } from "./agents/training/content.js";
 export type { CoachTurnScopeValue } from "./agents/turnScope.js";
 export { CoachTurnScope } from "./agents/turnScope.js";
+export type { WeekJobCard, WeekRequestBinding, WeekRequestIntent, WeekRequestMode, WeekRequestReply, WeekTarget } from "./agents/weekRequest.js";
 export type { CoachAgentConfig, ModelConfig } from "./config/config.js";
 export { getAgentConfig, loadConfig } from "./config/config.js";
 export { isQualityRunningActivity, isRunningActivity } from "./data/activityClassification.js";
@@ -89,6 +90,9 @@ export type {
   RollingProjectionInput,
   RollingProjectionScope,
   RollingWindow,
+  ScopedPublishDecision,
+  ScopedWindow,
+  ScopedWindowDecision,
 } from "./graph/rolling/index.js";
 export {
   buildMaintenanceWeek,
@@ -104,10 +108,15 @@ export {
   isMaintenanceWeeklyDoc,
   MAINTENANCE_COACH_NOTE_PREFIX,
   mergeAdjustedWeekDocs,
+  mondayOfWeek,
   recipeFor,
   runAdjustProjection,
   runRollingProjection,
+  scopedPublishableDocs,
+  scopedRollingWindow,
   storedWeeklyDocOf,
+  weekIndexAt,
+  weekRange,
 } from "./graph/rolling/index.js";
 export type { ActiveSkill, SkillBinding, SkillPackCall, SkillPackCallOutcome, SkillPackReader } from "./skills-runtime/activePack.js";
 export { ActiveSkillPack, currentSkillPack, gatewayIdSchema, runWithSkillPack, skillBindingSchema } from "./skills-runtime/activePack.js";

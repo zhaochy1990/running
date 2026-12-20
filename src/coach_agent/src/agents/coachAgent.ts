@@ -10,10 +10,20 @@ import type { RaceTargetBindingGateway } from "../tools/raceStrategyContext.js";
 import { getAgentNode, makeAgentNode } from "./agents.js";
 import { CoachContext } from "./context.js";
 import { withLangfuseInvokeTracing } from "./langfuse.js";
+import { userMessageText } from "./messages.js";
 import type { PackToolGateway } from "./qa/skillPackAgent.js";
 import { AgentsState } from "./state.js";
 import { getStrengthReviewAgent } from "./strengthReview.js";
 import { createTrainingNode } from "./training/agent.js";
+import {
+  activeWeekRequestOf,
+  type WeekRequestBinding,
+  type WeekRequestMode,
+  type WeekRequestReply,
+  type WeekTarget,
+  weekRequestKwargs,
+  weekRequestOf,
+} from "./weekRequest.js";
 
 export { CoachContext, type CoachToolRuntime } from "./context.js";
 
@@ -26,7 +36,7 @@ export interface CoachAgentOptions {
   store?: BaseStore;
   /** #508 体感写端口（走 Go API PATCH）；缺省时 qa agent 纯只读，不采集体感。 */
   activityFeelWriter?: ActivityFeelWriter;
-  requestWeek?: (userId: string, day: string, target: "本周" | "下周") => Promise<{ message: string; job?: { job_id: string; week_start: string } }>;
+  requestWeek?: (userId: string, day: string, target: WeekTarget, mode: WeekRequestMode, binding?: WeekRequestBinding) => Promise<WeekRequestReply | undefined>;
   /** #891 聊天内绑赛的 per-thread race target 持久化 seam；缺省时 bind_race_target 不可用。 */
   raceTargetGateway?: RaceTargetBindingGateway;
   skillPacks?: SkillPackReader;
@@ -51,15 +61,30 @@ export async function createCoachAgent(dataProvider: DataProvider, config: Coach
   const strengthReview = getStrengthReviewAgent(dataProvider, getAgentConfig(config, "qa"));
 
   const scheduleWeek =
-    (target: "本周" | "下周"): GraphNode<typeof AgentsState> =>
-    async (_state, invocation) => {
+    (target: WeekTarget): GraphNode<typeof AgentsState> =>
+    async (state, invocation) => {
       const { userId, asof } = CoachContext.parse(invocation.context);
-      const reply = await options.requestWeek?.(userId, asof, target);
-      const message = new AIMessage({
-        content: reply?.message ?? `当前无法提交${target}排课，请稍后再试。`,
-        additional_kwargs: reply?.job ? { card: { $type: "weekly-plan-job", data: reply.job } } : {},
-      });
-      return { messages: [message] };
+      const latest = state.messages.at(-1);
+      const intent = latest?.getType() === "human" ? weekRequestOf(userMessageText(latest.content).trim()) : undefined;
+      const binding = activeWeekRequestOf(state.messages, asof);
+      const mode: WeekRequestMode = intent?.kind === "status" || (intent?.kind === "carry_over" && binding?.jobId !== undefined) ? "status" : "generate";
+      const reply = await options.requestWeek?.(userId, asof, target, mode, binding ?? undefined);
+      if (reply?.binding === undefined) {
+        return {
+          messages: [
+            new AIMessage({
+              content: reply?.message ?? `当前无法提交${target}排课，请稍后再试。`,
+              additional_kwargs: reply?.job ? { card: { $type: "weekly-plan-job", data: reply.job } } : {},
+            }),
+          ],
+        };
+      }
+      const stored: WeekRequestBinding = {
+        ...reply.binding,
+        ...(binding !== null && binding.target !== target ? { ambiguous: true } : {}),
+      };
+      const card = reply.job ? { $type: "weekly-plan-job" as const, data: reply.job } : undefined;
+      return { messages: [new AIMessage({ content: reply.message, additional_kwargs: weekRequestKwargs(stored, card) })] };
     };
 
   const graph = new StateGraph(AgentsState)
