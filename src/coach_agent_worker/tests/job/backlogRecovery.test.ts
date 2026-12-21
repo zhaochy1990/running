@@ -115,18 +115,11 @@ test("six-task serial backlog: requests waiting past the window all execute and 
   }
 });
 
-test("control: the same backlog without publish markers loses the requests that waited past the window", async () => {
+test("even loss of all marker responses cannot close a backlog after publication began", async () => {
   const { store, executed, closedPerSweep } = await serialBacklog(false);
-  assert.equal(executed.length, 3, "the fourth request is still waiting when the window passes");
-  assert.deepEqual(closedPerSweep, [0, 0, 0, 3, 0, 0]);
-  for (const row of store.rows.values()) {
-    if (executed.includes(row.jobId)) {
-      assert.equal(row.status, "done");
-      continue;
-    }
-    assert.equal(row.status, "failed", `${row.jobId} without a marker and without a claim is closed as never published`);
-    assert.equal(row.errorCode, ERROR_CODES.ROLLING_QUEUE_UNCLAIMED);
-  }
+  assert.equal(executed.length, BACKLOG_SIZE);
+  assert.deepEqual(closedPerSweep, new Array(BACKLOG_SIZE).fill(0));
+  for (const row of store.rows.values()) assert.equal(row.status, "done");
 });
 
 test("outage recovery: published rows beyond the window execute, rows created without a pointer are closed", async () => {
@@ -185,7 +178,7 @@ test("a pointer whose marker was lost still runs inside the window", async () =>
     300,
   );
   assert.equal(receipt.published, true);
-  assert.equal(rowOf(store, receipt.jobId).stage, "");
+  assert.equal(rowOf(store, receipt.jobId).stage, "publishing");
 
   const executed: string[] = [];
   const dispatcher = recordingDispatcher(store, publisher, () => NIGHT, executed);
@@ -293,7 +286,7 @@ test("publish failure fail-closes the row without marking it", async () => {
   assert.ok(failedJobId);
   const row = rowOf(store, failedJobId);
   assert.equal(row.status, "failed");
-  assert.equal(row.stage, "");
+  assert.equal(row.stage, "publishing");
   assert.equal(store.markAttempts, 0);
 });
 

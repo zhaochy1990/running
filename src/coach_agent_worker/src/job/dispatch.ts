@@ -26,13 +26,14 @@ export class PlanJobDispatcher {
   ) {}
 
   /** Handle one message. Resolves (ack) when handled; rejects (nack/requeue) on infra fault. */
-  async dispatch(message: PlanJobMessage): Promise<void> {
+  async dispatch(message: PlanJobMessage, redelivered = true): Promise<void> {
     const job = await this.store.get(message.jobId);
     if (job === null) {
       // Orphan pointer (row never written / already cleaned): drop it.
       logger.warn({ jobId: message.jobId }, "dropping orphan plan-job message");
       return;
     }
+    if (job.status === "running" && !redelivered) return;
     if (isTerminal(job.status)) {
       logger.debug({ jobId: job.jobId, status: job.status }, "job already terminal, dropping duplicate");
       return;
@@ -80,7 +81,7 @@ export class PlanJobDispatcher {
         from: "running",
         to: "running",
         attemptsDelta: 1,
-        attemptsLt: this.policy.maxAttempts,
+        attemptsLt: Math.min(job.attempts + 1, this.policy.maxAttempts),
         heartbeatAt: now,
       });
       if (reclaimed === null) return false;
@@ -124,7 +125,7 @@ export class PlanJobDispatcher {
       job.updatedAt = this.options.now();
       // Guarded on running: if the reconcile retired the job while the kernel
       // was still working, the heartbeat must not resurrect it.
-      await this.transitionOrLose(job, { from: "running", to: "running", stage, progressPct, heartbeatAt: job.heartbeatAt });
+      await this.transitionOrLose(job, { from: "running", attemptsLt: job.attempts + 1, to: "running", stage, progressPct, heartbeatAt: job.heartbeatAt });
     };
   }
 
@@ -139,6 +140,7 @@ export class PlanJobDispatcher {
     job.completedAt = now;
     job.updatedAt = now;
     await this.store.transition(job.jobId, {
+      attemptsLt: job.attempts + 1,
       from: "running",
       to: "done",
       stage: "outputting",
@@ -161,7 +163,13 @@ export class PlanJobDispatcher {
       job.errorCode = "retryable";
       job.errorMessage = errorMessage(error);
       job.updatedAt = this.options.now();
-      await this.store.transition(job.jobId, { from: "running", to: "queued", errorCode: "retryable", errorMessage: job.errorMessage });
+      await this.store.transition(job.jobId, {
+        from: "running",
+        attemptsLt: job.attempts + 1,
+        to: "queued",
+        errorCode: "retryable",
+        errorMessage: job.errorMessage,
+      });
       await this.publisher.publishRetry(message, decision.delayMs);
       logger.warn({ jobId: job.jobId, attempts: job.attempts, delayMs: decision.delayMs, error: errorMessage(error) }, "plan-job failed, scheduled retry");
       return;
@@ -178,7 +186,7 @@ export class PlanJobDispatcher {
     job.errorMessage = message;
     job.completedAt = now;
     job.updatedAt = now;
-    await this.store.transition(job.jobId, { from: "running", to: "failed", errorCode: code, errorMessage: message });
+    await this.store.transition(job.jobId, { from: "running", attemptsLt: job.attempts + 1, to: "failed", errorCode: code, errorMessage: message });
     logger.info({ jobId: job.jobId, jobType: job.jobType, errorCode: code }, "plan-job failed");
   }
 }

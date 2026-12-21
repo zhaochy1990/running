@@ -11,7 +11,7 @@ function unclaimedRollingRequest(row: PlanJob, olderThan: Date): boolean {
     row.status !== "queued" ||
     row.attempts !== 0 ||
     row.heartbeatAt !== null ||
-    row.stage === PUBLISHED_STAGE ||
+    row.stage !== "" ||
     row.createdAt.getTime() >= olderThan.getTime() ||
     row.idempotencyKey?.includes(":retry") === true
   ) {

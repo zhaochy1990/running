@@ -63,6 +63,9 @@ export class PlanJobEnqueuer {
       // pointer in flight or done: publishing again would double-run the kernel.
       return { jobId: created.jobId, estimatedDurationSeconds, published: false };
     }
+    if (spec.jobType === "generate_rolling_block") {
+      await this.store.transition(created.jobId, { from: "queued", to: "queued", attemptsLt: 1, stage: "publishing" });
+    }
     try {
       await this.publisher.publishWork({ jobId: created.jobId, userId: spec.userId });
     } catch (error) {

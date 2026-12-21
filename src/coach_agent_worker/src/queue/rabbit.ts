@@ -160,7 +160,7 @@ export class RabbitPublisher implements QueuePublisher {
   }
 }
 
-export type DeliveryHandler = (message: PlanJobMessage) => Promise<void>;
+export type DeliveryHandler = (message: PlanJobMessage, redelivered: boolean) => Promise<void>;
 
 /** Consumes the work queue with manual acks (mirrors Go `mq.Consumer`). */
 export class RabbitConsumer {
@@ -205,7 +205,7 @@ export class RabbitConsumer {
     }
     logger.info({ jobId: message.jobId, userId: message.userId }, "plan-job message received");
     try {
-      await handle(message);
+      await handle(message, raw.fields.redelivered);
       void ch.ack(raw);
     } catch (error) {
       logger.warn({ jobId: message.jobId, error: String(error) }, "plan-job handler faulted, requeueing");

@@ -80,7 +80,9 @@ async function main(): Promise<void> {
   process.once("SIGTERM", () => void shutdown("SIGTERM"));
 
   try {
-    await RabbitConsumer.create(queue).run(workerConfig.queues, workerConfig.consumer.prefetch, (message) => dispatcher.dispatch(message));
+    await RabbitConsumer.create(queue).run(workerConfig.queues, workerConfig.consumer.prefetch, (message, redelivered) =>
+      dispatcher.dispatch(message, redelivered),
+    );
   } finally {
     await shutdown("consumer-exit");
   }
