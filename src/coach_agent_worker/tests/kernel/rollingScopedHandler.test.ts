@@ -740,3 +740,10 @@ test("the scoped worker passes only recorded activation times and same-season ma
     assert.deepEqual(h.observed[0]!.scope!.historicalWeeks, createdAt ? [{ monday: "2026-08-10", since: Date.parse("2026-08-09T01:00Z") }] : undefined);
   }
 });
+
+test("a predecessor removed after enqueue cannot be silently bypassed by the worker", async () => {
+  const h = harness({ rows: [{ ...row("2026-08-10", "prior"), broken_predecessor: true }], projection: () => completed([3, 4]) });
+  await assert.rejects(createRollingJobHandler(h.deps, NOW)(h.job, heartbeat), (e: unknown) => permanentCode(e) === "rolling_state_changed");
+  assert.equal(h.observed.length, 0);
+  assert.equal(h.publish.publishes.length, 0);
+});

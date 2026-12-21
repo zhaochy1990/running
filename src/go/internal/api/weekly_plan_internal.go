@@ -52,14 +52,15 @@ type batchApplyWeeklyPlansResponse struct {
 }
 
 type internalWeekRowResponse struct {
-	CatchUpStart    bool      `json:"catch_up_start,omitempty"`
-	OmittedPrevious bool      `json:"omitted_previous,omitempty"`
-	Materialized    bool      `json:"materialized"`
-	CreatedAt       time.Time `json:"created_at"`
-	WeekStart       string    `json:"week_start"`
-	MasterPlanID    *string   `json:"master_plan_id"`
-	PlanID          string    `json:"plan_id"`
-	Revision        int64     `json:"revision"`
+	BrokenPredecessor bool      `json:"broken_predecessor,omitempty"`
+	CatchUpStart      bool      `json:"catch_up_start,omitempty"`
+	OmittedPrevious   bool      `json:"omitted_previous,omitempty"`
+	Materialized      bool      `json:"materialized"`
+	CreatedAt         time.Time `json:"created_at"`
+	WeekStart         string    `json:"week_start"`
+	MasterPlanID      *string   `json:"master_plan_id"`
+	PlanID            string    `json:"plan_id"`
+	Revision          int64     `json:"revision"`
 }
 
 type listInternalWeeksResponse struct {
@@ -318,14 +319,19 @@ func (w *weeklyPlanRoutes) listInternalWeeks(c *gin.Context) {
 			return
 		}
 		weeks = append(weeks, internalWeekRowResponse{
-			CreatedAt: plan.CreatedAt, Materialized: materialized[plan.PlanID], WeekStart: start.Format("2006-01-02"), MasterPlanID: plan.MasterPlanID, PlanID: plan.PlanID, Revision: plan.Revision,
+			BrokenPredecessor: plan.CatchUpProof != nil, CreatedAt: plan.CreatedAt, Materialized: materialized[plan.PlanID], WeekStart: start.Format("2006-01-02"), MasterPlanID: plan.MasterPlanID, PlanID: plan.PlanID, Revision: plan.Revision,
 		})
 	}
 	sort.Slice(weeks, func(i, j int) bool { return weeks[i].WeekStart < weeks[j].WeekStart })
-	for i := 1; i < len(weeks); i++ {
-		prev, _ := job.ParseRollingDay(weeks[i-1].WeekStart)
-		if prev.AddDate(0, 0, 7).Format(time.DateOnly) == weeks[i].WeekStart {
-			continue
+	for i := range weeks {
+		if !weeks[i].BrokenPredecessor {
+			if i == 0 {
+				continue
+			}
+			prev, _ := job.ParseRollingDay(weeks[i-1].WeekStart)
+			if prev.AddDate(0, 0, 7).Format(time.DateOnly) == weeks[i].WeekStart {
+				continue
+			}
 		}
 		if reader, ok := w.store.(interface {
 			VerifiedRollingGaps(context.Context, string, []storage.WeeklyPlan) (map[string]bool, map[string]bool, error)
@@ -336,7 +342,10 @@ func (w *weeklyPlanRoutes) listInternalWeeks(c *gin.Context) {
 				return
 			}
 			for k := range weeks {
-				weeks[k].CatchUpStart = weeks[k].Materialized && resumed[weeks[k].PlanID]
+				weeks[k].CatchUpStart = k > 0 && weeks[k-1].Materialized && weeks[k].Materialized && resumed[weeks[k].PlanID]
+				if weeks[k].CatchUpStart {
+					weeks[k].BrokenPredecessor = false
+				}
 				weeks[k].OmittedPrevious = weeks[k].Materialized && proof[weeks[k].PlanID]
 			}
 		}

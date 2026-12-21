@@ -164,7 +164,7 @@ func (s *Store) RecordPushedScheduledWorkout(
 		}
 		if in.PriorID != nil {
 			if err := tx.Model(&ScheduledWorkout{}).
-				Where("id = ? AND status = ?", *in.PriorID, ScheduledWorkoutStatusPushed).
+				Where("id = ? AND user_id = ? AND status = ? AND workout_id <=> ?", *in.PriorID, uid, ScheduledWorkoutStatusPushed, row.WorkoutID).
 				Update("status", ScheduledWorkoutStatusSuperseded).
 				Error; err != nil {
 				return fmt.Errorf("storage: supersede prior scheduled workout: %w", err)
@@ -176,6 +176,14 @@ func (s *Store) RecordPushedScheduledWorkout(
 		return 0, err
 	}
 	return row.ID, nil
+}
+
+func (s *Store) ConfirmCustomWorkoutRemoval(ctx context.Context, userID, workoutID string, id int64) error {
+	uid, err := canonicalUserID(userID)
+	if err != nil {
+		return err
+	}
+	return s.db.WithContext(ctx).Model(&ScheduledWorkout{}).Where("id=? AND user_id=? AND workout_id=? AND status=?", id, uid, workoutID, ScheduledWorkoutStatusPushed).Updates(map[string]any{"status": ScheduledWorkoutStatusSkipped, "updated_at": time.Now().UTC()}).Error
 }
 
 func stringPtr2(s string) *string { return &s }

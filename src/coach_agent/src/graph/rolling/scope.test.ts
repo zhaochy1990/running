@@ -1012,6 +1012,17 @@ test("HM Friday and Saturday after one LR publish only a safe next week for an o
       }
 });
 
+function withCalendar(doc?: Parameters<typeof deterministicDeps>[0], courses: NonNullable<RollingFacts["reserved"]> = []) {
+  const run = deterministicDeps(doc);
+  const read = run.deps.contextProvider.loadRollingFacts;
+  run.deps.contextProvider.loadRollingFacts = async (user, start, end, through) => {
+    assert.equal(user, "athlete-test");
+    assert.ok(through && through >= end);
+    return { ...(await read(user, start, end, through)), reserved: courses.filter((r) => r.date >= end && r.date <= through) };
+  };
+  return run;
+}
+
 test("W0 replays every day up to W1 without publishing the preceding week", async () => {
   const results = [];
   for (let i = 0; i < 7; i++) {
@@ -1020,7 +1031,7 @@ test("W0 replays every day up to W1 without publishing the preceding week", asyn
     const day = addDays("2026-08-03", i);
     const outcome = await runScoped(
       master,
-      deterministicDeps().deps,
+      withCalendar().deps,
       scopeOf({ day, earliestDate: addDays(day, 1), weekStarts: [START_DATE], targets: [START_DATE] }),
     );
     results.push(outcome.decision === "completed" ? outcome.weeklyDocs.map((w) => w.week_name.slice(0, 10)) : outcome.reason);
@@ -1104,7 +1115,7 @@ test("P3 checks actual and fixed Saturdays before a Friday LR moved to Sunday", 
         }) as WeeklyPlan["sessions"][number];
       const lr = session(fri, "LR", 14);
       doc.sessions = [lr, ...(prefix && km ? [session(sat, km < 0 ? "T" : "E", Math.abs(km))] : [])];
-      const run = deterministicDeps(async (d) => (d === monday ? doc : null));
+      const run = withCalendar(async (d) => (d === monday ? doc : null));
       const read = run.deps.contextProvider.loadRollingFacts;
       run.deps.contextProvider.loadRollingFacts = async (...args) => {
         const f = await read(...args);
@@ -1142,7 +1153,7 @@ test("P3 checks actual and fixed Saturdays before a Friday LR moved to Sunday", 
 
 test("W0 missing watch calendar, unreadable plan and historical gaps never decay as empty days", async () => {
   for (const missing of ["watch", "doc", "load", "classification"]) {
-    const run = deterministicDeps(async () => {
+    const run = withCalendar(async () => {
       if (missing === "doc") throw Error("unavailable");
       return null;
     });
@@ -1164,9 +1175,7 @@ test("W0 missing watch calendar, unreadable plan and historical gaps never decay
 });
 
 test("W0 standalone course enters the seed exactly once and an unverified watch dose blocks publication", async () => {
-  for (const missing of [false, true]) {
-    const run = deterministicDeps();
-    const read = run.deps.contextProvider.loadRollingFacts;
+  for (const mode of ["distance", "time", "low", "mismatch", "missing", "future"]) {
     const day = "2026-08-07",
       date = "2026-08-09";
     const spec = {
@@ -1181,7 +1190,7 @@ test("W0 standalone course enters the seed exactly once and an unverified watch 
           steps: [
             {
               step_kind: "work",
-              duration: { kind: "distance_m", value: 8000 },
+              duration: mode === "time" ? { kind: "time_s", value: 2760 } : { kind: "distance_m", value: mode === "mismatch" ? 10000 : 8000 },
               target: { kind: "pace_s_km", low: 330, high: 360 },
               note: null,
               hr_cap_bpm: null,
@@ -1190,23 +1199,34 @@ test("W0 standalone course enters the seed exactly once and an unverified watch 
         },
       ],
     };
-    run.deps.contextProvider.loadRollingFacts = async (...args) => ({
-      ...(await read(...args)),
-      reserved: [{ id: "prior-course", date, kind: "run", spec, meters: 8000, dose: missing ? null : 40 }],
-    });
+    const run = withCalendar(undefined, [
+      {
+        id: "prior-course",
+        date,
+        kind: "run",
+        spec,
+        meters: mode === "mismatch" ? 5000 : 8000,
+        dose: mode === "missing" ? null : mode === "low" ? 1 : mode === "mismatch" ? 45 : 36,
+      },
+    ]);
+    const snapshot = createAssessmentSnapshot();
+    snapshot.running_calibration.as_of_date = mode === "future" ? "2026-08-10" : "2026-08-06";
+    const frozen = new FrozenMasterPlanContextProvider(snapshot);
+    run.deps.contextProvider.loadSnapshot = frozen.loadSnapshot.bind(frozen);
+    const read = run.deps.contextProvider.loadRollingFacts;
     const { master } = storedPlan();
     master.lastGeneratedWeek = 0;
     const r = await runScoped(master, run.deps, scopeOf({ day, earliestDate: addDays(day, 1), targets: [START_DATE], weekStarts: [START_DATE] }));
-    if (missing) {
-      assert.equal(r.decision, "infeasible");
+    if (!["distance", "time"].includes(mode)) {
+      assert.equal(r.decision, "infeasible", mode);
       assert.equal(run.modelCalls.length, 0);
       continue;
     }
     assert.equal(r.decision, "completed");
     if (r.decision !== "completed") continue;
     const first = r.scheduled.loadSeries[0]!;
-    const initial = (await read("a", "2026-02-01", day)).loads[0]!;
-    const p = advancePmc(advancePmc(advancePmc({ acute: initial.acuteLoad!, chronic: initial.chronicLoad! }, 0), 40), first.loadPt);
+    const initial = (await read("athlete-test", "2026-02-01", day, START_DATE)).loads[0]!;
+    const p = advancePmc(advancePmc(advancePmc({ acute: initial.acuteLoad!, chronic: initial.chronicLoad! }, 0), 36), first.loadPt);
     assert.equal(first.atl, Math.round(p.acute * 10) / 10);
     assert.equal(first.ctl, Math.round(p.chronic * 10) / 10);
   }
@@ -1256,7 +1276,7 @@ test("S6 same day calendar replays only pending dose and never infers a completi
       ],
     } as const;
     doc.sessions = [{ ...doc.sessions[0]!, date: day, total_distance_m: 8000, estimated_dose: 40, spec } as unknown as WeeklyPlan["sessions"][number]];
-    const run = deterministicDeps(async () => doc),
+    const run = withCalendar(async () => doc),
       read = run.deps.contextProvider.loadRollingFacts;
     run.deps.contextProvider.loadRollingFacts = async (...args) => {
       const f = await read(...args);
@@ -1291,9 +1311,77 @@ test("S6 same day calendar replays only pending dose and never infers a completi
     assert.equal(r.decision, "completed", r.decision === "infeasible" ? r.reason : "");
     if (r.decision !== "completed") continue;
     const first = r.scheduled.loadSeries[0]!,
-      prior = (await read("u", "2026-02-01", day)).loads[1]!;
+      prior = (await read("athlete-test", "2026-02-01", day, START_DATE)).loads[1]!;
     const p = advancePmc(advancePmc(advancePmc({ acute: prior.acuteLoad!, chronic: prior.chronicLoad! }, mode === "early" ? 106 : 66), 0), first.loadPt);
     assert.equal(first.atl, Math.round(p.acute * 10) / 10);
     assert.equal(first.ctl, Math.round(p.chronic * 10) / 10);
+  }
+});
+
+test("W0 missing only the independent calendar cannot establish a free prefix on any request day", async () => {
+  const decisions = [];
+  for (let i = 0; i < 7; i++) {
+    const { master } = storedPlan([]);
+    master.lastGeneratedWeek = 0;
+    const day = addDays("2026-08-03", i),
+      run = deterministicDeps();
+    const f = await run.deps.contextProvider.loadRollingFacts("u", "2026-02-01", day);
+    delete f.reserved;
+    const frozen = new FrozenMasterPlanContextProvider(createAssessmentSnapshot(), [], f);
+    run.deps.contextProvider.loadRollingFacts = frozen.loadRollingFacts!;
+    const result = await runScoped(master, run.deps, scopeOf({ day, earliestDate: addDays(day, 1), targets: [START_DATE], weekStarts: [START_DATE] }));
+    decisions.push(result.decision === "infeasible" ? result.failedChecks[0]?.id : result.decision);
+  }
+  assert.deepEqual(decisions, Array(7).fill("rolling_evidence_missing"));
+});
+
+test("W0 reads both calendar sources through the frozen end and propagates either query failure", async () => {
+  const { DataProviderMasterPlanContextProvider } = await import("../../data/masterPlanContextProvider.js");
+  for (const mode of ["empty", "missing-push", "missing-independent", "error-push", "error-independent", "occupied"]) {
+    const run = deterministicDeps(),
+      day = "2026-08-09",
+      end = "2026-08-16";
+    const f = await run.deps.contextProvider.loadRollingFacts("athlete-test", "2026-02-01", day);
+    const calls: string[][] = [];
+    const base = {
+      getActivitiesByDateRange: async () => f.activities,
+      getDailyTrainingLoadByDateRange: async () => f.loads,
+      getSyncCoverage: async () => null,
+      ...(mode === "missing-push"
+        ? {}
+        : {
+            getFixedRuns: async (...args: string[]) => {
+              calls.push(args);
+              if (mode === "error-push") throw Error("push");
+              return [];
+            },
+          }),
+      ...(mode === "missing-independent"
+        ? {}
+        : {
+            getReservedWorkouts: async (...args: string[]) => {
+              calls.push(args);
+              if (mode === "error-independent") throw Error("independent");
+              return mode === "occupied" ? [{ id: "watch", watch: true, date: START_DATE }] : [];
+            },
+          }),
+    };
+    const provider = new DataProviderMasterPlanContextProvider(base as unknown as ConstructorParameters<typeof DataProviderMasterPlanContextProvider>[0]);
+    run.deps.contextProvider.loadRollingFacts = provider.loadRollingFacts.bind(provider);
+    const { master } = storedPlan();
+    master.lastGeneratedWeek = 0;
+    const outcome = await runScoped(master, run.deps, scopeOf({ day, earliestDate: START_DATE, weekStarts: [START_DATE], targets: [START_DATE] }));
+    if (mode === "empty") {
+      assert.equal(outcome.decision, "completed");
+      assert.deepEqual(calls, [
+        ["athlete-test", "2026-08-03", end],
+        ["athlete-test", day, end],
+      ]);
+    } else {
+      assert.equal(outcome.decision, "infeasible", mode);
+      if (outcome.decision === "infeasible")
+        assert.equal(outcome.failedChecks[0]?.id, mode.startsWith("error") ? "context_unavailable" : "rolling_evidence_missing");
+      assert.equal(run.modelCalls.length, 0);
+    }
   }
 });

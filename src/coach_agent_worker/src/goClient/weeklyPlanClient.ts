@@ -17,6 +17,7 @@ export interface WeeklyPlanWeekRow {
   master_plan_id: string | null;
   revision: number;
   plan_id?: string | null;
+  broken_predecessor?: boolean;
   catch_up_start?: boolean;
   omitted_previous?: boolean;
   materialized?: boolean;
@@ -140,6 +141,7 @@ interface ListWeeksResponse {
     master_plan_id?: unknown;
     revision?: unknown;
     plan_id?: unknown;
+    broken_predecessor?: boolean;
     catch_up_start?: boolean;
     omitted_previous?: boolean;
     materialized?: boolean;
@@ -353,6 +355,7 @@ export class GoWeeklyPlanClient implements RollingWeeklyChannel, RollingPublishC
       master_plan_id: typeof row.master_plan_id === "string" ? row.master_plan_id : null,
       revision: Number(row.revision ?? 0),
       ...(typeof row.created_at === "string" ? { created_at: row.created_at } : {}),
+      ...(row.broken_predecessor === true ? { broken_predecessor: true } : {}),
       ...(row.catch_up_start === true ? { catch_up_start: true } : {}),
       ...(row.omitted_previous === true ? { omitted_previous: true } : {}),
       ...(typeof row.materialized === "boolean" ? { materialized: row.materialized } : {}),

@@ -65,6 +65,13 @@ func (f *fakePusher) DeleteScheduledWorkout(_ context.Context, _, date, name str
 	return true, nil
 }
 
+func (f *fakeScheduledWorkoutStore) ConfirmCustomWorkoutRemoval(_ context.Context, _, workout string, id int64) error {
+	if f.prior != nil && f.prior.ID == id && f.priorWorkoutID == workout && f.prior.Status == storage.ScheduledWorkoutStatusPushed {
+		f.prior.Status = storage.ScheduledWorkoutStatusSkipped
+	}
+	return nil
+}
+
 type fakeScheduledWorkoutStore struct {
 	prior          *storage.ScheduledWorkout
 	priorWorkoutID string

@@ -6,6 +6,8 @@ import {
   effectiveFixedWeek,
   fromStoredContent,
   knownRollingClass,
+  longRunResidual,
+  type MasterPlanContextProvider,
   pendingRuns,
   type RollingFacts,
   type RollingWindow,
@@ -13,6 +15,7 @@ import {
   rollingMasterForDay,
   schedulingAvailabilityOf,
   storedWeeklyDocOf,
+  verifiedReservedRun,
   verifyRollingFacts,
   type WeekRequestBinding,
   type WeekRequestMode,
@@ -32,6 +35,7 @@ import {
   shanghaiDay,
   weekFolder,
 } from "@stride/contract";
+import { z } from "zod";
 import type { PlanJobKeyLookup, PlanJobsService } from "../routes/planJobs.js";
 import { hasUsableRun, resolveRollingWeek, scopedRequestOf } from "./rollingAttribution.js";
 import { blockKeyOf, blockScopeOf, hasPublicationHole, type ScopePlanFacts, targetKeyOf, targetScopeOf } from "./rollingScope.js";
@@ -40,6 +44,7 @@ import type { CoachToolGateway } from "./toolGateway.js";
 const logger = getLogger("coachApi:requestWeek");
 
 interface WeekDeps {
+  loadSnapshot?: MasterPlanContextProvider["loadSnapshot"];
   latestCompute?: (userId: string, asOf: string) => Promise<"zero" | "running" | null>;
   loadFacts?: (userId: string, start: string, end: string, fixedThrough?: string) => Promise<RollingFacts>;
   gateway: Pick<CoachToolGateway, "getMasterPlanMetadataForDate" | "getWeeklyPlan">;
@@ -111,6 +116,19 @@ async function evidenceHint(deps: WeekDeps, userId: string, missing: string | un
   return FAILURE_HINTS.rolling_evidence_missing!;
 }
 
+const residualSchema = z.object({
+  since: z.number(),
+  remaining: z.array(z.number().int().min(0).max(6)).max(7),
+  daysMax: z.number().int().positive(),
+  double: z.boolean(),
+  quality: z.number().nonnegative(),
+  target: z.number().positive(),
+  lr: z.number().positive(),
+  easy: z.number().positive(),
+  capMinutes: z.number().positive(),
+  windows: z.array(z.number().nonnegative()).nullable(),
+});
+
 function evidenceGap(job: PlanJob) {
   const m = job.errorMessage?.match(/rolling_evidence_missing：(\d{4}-\d{2}-\d{2}) ([^；]+)/);
   const day = m?.[1],
@@ -126,7 +144,18 @@ function evidenceGap(job: PlanJob) {
           : "安排";
   const identity = detail.match(/\[(\d{4}-\d{2}-\d{2})\/(\d+)\]/);
   const subject = kind === "手表" ? "手表日期或活动与课程的完成关联" : detail.startsWith("保留") ? "自建或手表课的日期、剂量和关联" : kind;
-  return { day, kind, identity, hint: day ? day + " 的" + subject + "待核实。" : "" };
+  const course = detail.match(/\[reserved:([^:\]]+):(\d{4}-\d{2}-\d{2})\]/);
+  const long = detail.match(/\[long:([^:\]]+):(\{.*\})\]/);
+  return {
+    day,
+    kind,
+    identity,
+    course,
+    long,
+    legacyCourse: !course && detail.startsWith("保留的自建或手表课"),
+    calendar: detail.includes("[calendar]"),
+    hint: day ? day + " 的" + subject + "待核实。" : "",
+  };
 }
 
 async function repairedEvidence(deps: WeekDeps, user: string, job: PlanJob, asOf: string, scope: RollingScope, masterId: string) {
@@ -138,8 +167,33 @@ async function repairedEvidence(deps: WeekDeps, user: string, job: PlanJob, asOf
   const facts = verifyRollingFacts(raw, asOf);
   const newer = (t?: Date) => !!t && t > job.updatedAt && t.getTime() <= Date.parse(asOf);
   if (!facts.pmc) return facts.watch ? facts.missing + " 的手表记录待核实。" : await evidenceHint(deps, user, facts.missing, asOf, raw);
+  const beforeStart = scope.start_week === 1 && scope.day < scope.week_starts[0]!;
+  if ((beforeStart || gap.course || gap.legacyCourse) && !facts.calendarRead) return gap.hint;
+  if (gap.course || gap.legacyCourse || (gap.calendar && beforeStart)) {
+    if (gap.calendar) await deps.gateway.getWeeklyPlan(user, weekFolder(monday));
+    const first = gap.course?.[2] ?? scope.targets[0];
+    if (!first || !scope.targets.includes(first)) return gap.hint;
+    const rows = facts.reserved.filter((r) => (gap.course ? encodeURIComponent(r.id) === gap.course[1] : r.date === missing));
+    if (!gap.calendar && (rows.length > 1 || (rows.length === 1 && !newer(rows[0]!.updatedAt)))) return gap.hint;
+    if (!facts.reserved.length) return null;
+    if (!deps.loadSnapshot) return gap.hint;
+    const snapshot = await deps.loadSnapshot(user, asOf);
+    return facts.reserved.every((row) => verifiedReservedRun(row, snapshot.running_calibration, asOf, first)) ? null : gap.hint;
+  }
   const activities = facts.runs.filter((a) => a.shanghaiDay === missing);
   const updated = activities.some((a) => newer(a.computedAt) || newer(a.syncedAt));
+  if (gap.long) {
+    const run = activities.find((a) => encodeURIComponent(a.labelId) === gap.long?.[1]);
+    if (!run || !(newer(run.computedAt) || newer(run.syncedAt)) || !facts.runs.every(knownRollingClass)) return gap.hint;
+    if (!facts.runs.some((a) => a.strideSessionClass?.startsWith("long_"))) return null;
+    if (!run.strideSessionClass?.startsWith("long_")) return gap.hint;
+    try {
+      const params = residualSchema.parse(JSON.parse(gap.long[2]!));
+      return longRunResidual({ ...params, monday, runs: facts.runs, km: facts.km }) ? null : gap.hint;
+    } catch {
+      return gap.hint;
+    }
+  }
   if (gap.kind === "分类" || (gap.kind === "长跑" && !facts.runs.some((a) => a.strideSessionClass?.startsWith("long_"))))
     return updated && facts.runs.every(knownRollingClass) ? null : gap.hint;
   if (gap.kind === "手表") {
@@ -170,7 +224,6 @@ async function repairedEvidence(deps: WeekDeps, user: string, job: PlanJob, asOf
       return gap.hint;
     return null;
   }
-  if (gap.kind === "安排" && job.errorMessage?.includes(" 保留的自建或手表课") && raw.reserved?.length === 0) return null;
   if (gap.kind === "负荷")
     return raw.loads.some((l) => l.date === missing && newer(l.computedAt)) ||
       raw.activities.some((a) => a.shanghaiDay === missing && (newer(a.computedAt) || newer(a.syncedAt)))

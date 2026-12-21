@@ -1,11 +1,14 @@
 import { isDeepStrictEqual } from "node:util";
-import { addDays, type LoadWeek, mondayOnOrBefore, shanghaiDay, type WeeklyPlan } from "@stride/contract";
+import { addDays, type LoadWeek, mondayOnOrBefore, RunWorkoutSchema, shanghaiDay, type WeeklyPlan, workoutTotals } from "@stride/contract";
 import { isRunLikeActivity, normalizeSessionClass, QUALITY_SESSION_CLASSES } from "../../data/activityClassification.js";
 import type { DailyTrainingLoad, DataProvider, FixedRun, ReservedWorkout, SyncCoverage } from "../../data/dataProvider.js";
+import type { ContextSnapshot } from "../master_plan/context.js";
 import { type AvailabilityConstraints, doubleSessionAllowed } from "../master_plan/phasing/content/schedule/availability.js";
 import { DOUBLE_ADMISSION_KM } from "../master_plan/phasing/content/schedule/gates.js";
 import { advancePmc, type PmcState } from "../master_plan/phasing/content/schedule/scheduler.js";
+import { sessionKm } from "../master_plan/phasing/content/validators.js";
 import type { PhasingActivityInput } from "../master_plan/phasing/evidence.js";
+import { estimatePlannedRunLoad } from "../training_load/plannedRunLoad.js";
 
 export async function rollingMasterForDay(source: Pick<DataProvider, "getMasterPlanMetadataForDate">, user: string, day: string, start?: string) {
   const current = await source.getMasterPlanMetadataForDate(user, day);
@@ -145,7 +148,7 @@ export function verifyRollingFacts(facts: RollingFacts | undefined, asOf: string
   const runs = activities.filter((a) => a.shanghaiDay >= monday && a.shanghaiDay <= day);
   return {
     pmc,
-    calendarRead: facts.fixed !== undefined,
+    calendarRead: Array.isArray(facts.fixed) && Array.isArray(facts.reserved),
     reserved: facts.reserved ?? [],
     fixed: facts.fixed ?? [],
     initial,
@@ -156,6 +159,34 @@ export function verifyRollingFacts(facts: RollingFacts | undefined, asOf: string
     monday,
     km: runs.reduce((n, a) => n + a.distanceM! / 1000, 0),
   };
+}
+
+export function verifiedReservedRun(r: ReservedWorkout, calibration: ContextSnapshot["running_calibration"], asOf: string, firstOpen: string) {
+  const parsed = RunWorkoutSchema.safeParse(r.spec);
+  const day = shanghaiDay(asOf),
+    cutoff = Date.parse(asOf);
+  if (
+    !r.id ||
+    r.date <= day ||
+    r.date >= firstOpen ||
+    r.watch ||
+    r.kind !== "run" ||
+    !parsed.success ||
+    parsed.data.date !== r.date ||
+    !parsed.data.type ||
+    (r.updatedAt && !(r.updatedAt.getTime() <= cutoff)) ||
+    !calibration?.threshold_speed_mps ||
+    calibration.as_of_date > day ||
+    (calibration.computed_at && !(Date.parse(calibration.computed_at) <= cutoff))
+  )
+    return null;
+  const spec = parsed.data;
+  const distance = workoutTotals(spec).total_distance_m;
+  const km = distance === null ? sessionKm(spec) : distance / 1000;
+  if (!km || !Number.isFinite(km) || !r.meters || !(Math.abs(km * 1000 - r.meters) <= 1)) return null;
+  const load = estimatePlannedRunLoad(spec, calibration.threshold_speed_mps, calibration.threshold_hr, calibration.rhr_baseline);
+  if (!load || load.unestimatedSteps || !r.dose || r.dose !== Math.round(load.expectedDose)) return null;
+  return { spec, meters: km * 1000, dose: Math.round(load.expectedDose) };
 }
 
 export function cannotCompleteWeek(

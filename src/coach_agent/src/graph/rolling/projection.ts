@@ -22,7 +22,6 @@ import {
   planningStartDate,
   RACE_DISTANCES_M,
   type RollingMasterInput,
-  RunWorkoutSchema,
   shanghaiDay,
   type WeeklyPlan,
 } from "@stride/contract";
@@ -47,7 +46,17 @@ import { halfMarathonTrainingPace, runwayWeeks as raceRunwayWeeks } from "../mas
 import { longRunMaxKmOfZone } from "../master_plan/phasing/sessionCaps.js";
 import type { AdjustRecipe } from "./adjust/recipes.js";
 import { type ExistingWeekRef, evaluateAdjustWindow } from "./adjust/window.js";
-import { cannotCompleteWeek, checkFixedWeek, completedWork, knownRollingClass, longRunResidual, pendingRuns, seasonPeak, verifyRollingFacts } from "./facts.js";
+import {
+  cannotCompleteWeek,
+  checkFixedWeek,
+  completedWork,
+  knownRollingClass,
+  longRunResidual,
+  pendingRuns,
+  seasonPeak,
+  verifiedReservedRun,
+  verifyRollingFacts,
+} from "./facts.js";
 import { loadChecks, measuredWeeks, reducedCourses, repairLoad, reviewLoad } from "./recheck.js";
 import { mondaySlotOpen, type RollingProjectionScope, residualDays, scopedPublishableDocs, scopedRollingWindow } from "./scope.js";
 import { buildWeeklyDocs, freezePastSessions, mergeAdjustedWeekDocs } from "./weeklyDocs.js";
@@ -352,35 +361,36 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
   let pmc = todayOpen ? facts?.dayStart : facts?.pmc;
   if (facts && scope && currentWeek >= 0) {
     const beforeStart = currentWeek === 0;
-    if (beforeStart && (!deps.existingWeeklyDoc || !facts.calendarRead))
-      return scopedInfeasible("rolling_evidence_missing", facts.monday + " 赛季前安排待核实");
     const current = skeletonNew.weeks[anchorWeek - 1]!;
     const open = scope.targets.filter((d) => !scope.fixedWeeks.includes(d));
     if (!open.length) return { decision: "no_op", reason: "冻结范围已生效" };
+    if (beforeStart && (!deps.existingWeeklyDoc || !facts.calendarRead))
+      return scopedInfeasible("rolling_evidence_missing", facts.monday + " 赛季前安排待核实 [calendar]");
     const requested = open.includes(facts.monday);
     const unknown = facts.runs.find((a) => !knownRollingClass(a));
     if (unknown) return scopedInfeasible("rolling_evidence_missing", unknown.shanghaiDay + " 分类待核实");
     const needsCredit = !beforeStart && remainingMax > 0 && (requested || !scope.currentPublished);
     const hasLong = facts.runs.find((a) => a.strideSessionClass?.startsWith("long_"));
-    const long =
+    const residual =
       needsCredit && hasLong && current.role !== "race"
-        ? longRunResidual({
-            monday: facts.monday,
+        ? {
             since: scope.activeSince,
-            runs: facts.runs,
             remaining: remainingDays,
             daysMax: remainingMax,
             double: doubleSessionAllowed(current.km, DOUBLE_ADMISSION_KM, availability),
             quality: current.q,
-            km: facts.km,
             target: current.km,
             lr: current.lr,
             easy: easyMidOfZones(projectedZones(currentWeek)!.zones) ?? 0,
             capMinutes: current.role === "taper" || current.canonical === "recovery" ? 60 : 90,
             windows: availability.windowMinutes,
-          })
+          }
         : null;
-    if (needsCredit && hasLong && !long) return scopedInfeasible("rolling_evidence_missing", hasLong.shanghaiDay + " 已跑长跑的归属、强度或距离无法核实。");
+    const long = residual && longRunResidual({ ...residual, runs: facts.runs, monday: facts.monday, km: facts.km });
+    if (needsCredit && hasLong && !long) {
+      const key = residual?.since == null ? "" : ` [long:${encodeURIComponent(hasLong.labelId)}:${JSON.stringify(residual)}]`;
+      return scopedInfeasible("rolling_evidence_missing", hasLong.shanghaiDay + " 已跑长跑的归属、强度或距离无法核实。" + key);
+    }
     const impossible =
       current.role !== "race" &&
       (long
@@ -398,32 +408,23 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
     const firstOpen = open.find((d) => d !== omitted);
     const reserved: WeeklyPlan["sessions"] = [];
     for (const r of facts.reserved) {
-      const parsed = RunWorkoutSchema.safeParse(r.spec);
-      if (
-        !firstOpen ||
-        r.date <= asOfDay ||
-        r.date >= firstOpen ||
-        r.watch ||
-        r.kind !== "run" ||
-        !parsed.success ||
-        parsed.data.date !== r.date ||
-        !parsed.data.type ||
-        !r.meters ||
-        !r.dose ||
-        (r.updatedAt && !(r.updatedAt.getTime() <= Date.parse(input.asOf)))
-      )
-        return scopedInfeasible("rolling_evidence_missing", r.date + " 保留的自建或手表课与待排范围重叠，或缺少可核实的剂量和身份。");
+      const checked = firstOpen && verifiedReservedRun(r, snapshot.running_calibration, input.asOf, firstOpen);
+      if (!checked)
+        return scopedInfeasible(
+          "rolling_evidence_missing",
+          `${r.date} 保留的自建或手表课与待排范围重叠，或缺少可核实的剂量和身份。 [reserved:${encodeURIComponent(r.id)}:${firstOpen}]`,
+        );
       reserved.push({
         schema: "plan-session/v1",
         kind: "run",
         date: r.date,
         session_index: reserved.length,
-        estimated_dose: r.dose,
-        total_distance_m: r.meters,
+        estimated_dose: checked.dose,
+        total_distance_m: checked.meters,
         total_duration_s: null,
-        summary: parsed.data.name,
+        summary: checked.spec.name,
         notes_md: null,
-        spec: parsed.data,
+        spec: checked.spec,
       });
     }
     const overlap = firstOpen && facts.fixed.find((r) => r.date >= firstOpen || r.planned >= firstOpen || (r.date >= asOfDay && r.monday < facts!.monday));

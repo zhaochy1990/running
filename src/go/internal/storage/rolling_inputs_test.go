@@ -144,10 +144,19 @@ func TestRollingVerifiedGapsKeepMultipleProofsAndRealCatchUpSeparate(t *testing.
 		}
 		raw, _ := json.Marshal(map[string]any{"master_plan_id": master, "scope": scope})
 		result, _ := json.Marshal(map[string]any{"decision": "completed", "publish_verified": true, "master_plan_id": master, "master_revision": rev, "window": map[string]any{"mode": "catch_up", "start_week": scope.StartWeek}, "omitted_weeks": omitted, "weekly_weeks": []map[string]any{{"plan_id": id, "revision": 1, "week_start": monday}}})
-		if err := st.db.Create(&jobModel{ID: uuid.NewString(), UserID: &uid, Type: job.RollingJobType, Status: "done", Attempts: 1, InputJSON: string(raw), ResultJSON: string(result), CreatedAt: time.Now(), UpdatedAt: time.Now()}).Error; err != nil {
+		jobID := uuid.NewString()
+		if err := st.db.Create(&jobModel{ID: jobID, UserID: &uid, Type: job.RollingJobType, Status: "done", Attempts: 1, InputJSON: string(raw), ResultJSON: string(result), CreatedAt: time.Now(), UpdatedAt: time.Now()}).Error; err != nil {
 			t.Fatal(err)
 		}
 		plans = append(plans, WeeklyPlan{PlanID: id, MasterPlanID: &master, Revision: 1, WeekStart: monday})
+		if i == 2 {
+			_, unbound, err := st.VerifiedRollingGaps(ctx, uid, plans)
+			if err != nil || unbound[id] {
+				t.Fatalf("unbound receipt should not bridge a deleted row: %v", err)
+			}
+			proof := catchUpProof(jobID, plans[1])
+			plans[2].CatchUpProof = &proof
+		}
 	}
 	for _, rev := range []int64{1, 2} {
 		plans[2].Revision = rev

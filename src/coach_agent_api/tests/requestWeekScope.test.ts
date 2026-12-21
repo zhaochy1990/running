@@ -690,3 +690,159 @@ test("explicit state recovery uses the original scope once and requires the same
   await retry(W8_SATURDAY);
   assert.equal(h.jobs.size, 2);
 });
+
+test("repaired reserved identity can stay on the calendar beside another course", async () => {
+  for (const mode of ["fix", "remove", "legacy"]) {
+    const h = harness({ rows: weeksUpTo(8) });
+    const raw = saturdayFacts(true, "easy"),
+      date = W8_SUNDAY;
+    const spec = {
+      schema: "run-workout/v1",
+      name: "E",
+      type: "E",
+      date,
+      note: null,
+      blocks: [
+        {
+          repeat: 1,
+          steps: [
+            {
+              step_kind: "work",
+              duration: { kind: "distance_m", value: 8000 },
+              target: { kind: "pace_s_km", low: 330, high: 360 },
+              note: null,
+              hr_cap_bpm: null,
+            },
+          ],
+        },
+      ],
+    };
+    const stamp = new Date(W8_SATURDAY + "T09:00:00+08:00");
+    const row = { id: "course", date, kind: "run", spec, meters: 8000, dose: 1, updatedAt: stamp };
+    const reserved = mode === "legacy" ? [row] : [row, { ...row, id: "other", dose: 36, updatedAt: raw.loads[0]!.computedAt }];
+    Object.assign(h.deps, {
+      loadFacts: async () => ({ ...raw, fixed: [], reserved }),
+      loadSnapshot: async () => ({ running_calibration: { threshold_speed_mps: 4.25, as_of_date: W8_MONDAY } }),
+    });
+    const first = await requestWeek(h.deps, USER_ID, W8_SATURDAY, "下周", at(W8_SATURDAY));
+    const job = [...h.jobs.values()][0]!;
+    Object.assign(job, {
+      status: "failed",
+      errorCode: "rolling_evidence_missing",
+      updatedAt: new Date(W8_SATURDAY + "T09:30:00+08:00"),
+      errorMessage: "rolling_evidence_missing：2026-10-04 保留的自建或手表课" + (mode === "legacy" ? "" : " [reserved:course:2026-10-05]"),
+    });
+    const retry = () => requestWeek(h.deps, USER_ID, W8_SATURDAY, "下周", at(W8_SATURDAY), { mode: "retry", binding: first.binding });
+    await retry();
+    assert.equal(h.jobs.size, 1);
+    row.updatedAt = raw.loads[0]!.computedAt;
+    await retry();
+    assert.equal(h.jobs.size, 1);
+    if (mode !== "remove") row.dose = 36;
+    else {
+      reserved.shift();
+      reserved[0]!.dose = 0;
+      await retry();
+      assert.equal(h.jobs.size, 1);
+      reserved[0]!.dose = 36;
+    }
+    await retry();
+    assert.equal(h.jobs.size, 2);
+    assert.deepEqual(scopeOf(h.enqueued[0]!), scopeOf(h.enqueued[1]!));
+    await retry();
+    assert.equal(h.jobs.size, 2);
+  }
+});
+
+test("a long_easy duration or lap repair must belong to the missing activity", async () => {
+  for (const field of ["duration", "lap"]) {
+    const h = harness({ rows: weeksUpTo(7) });
+    const raw = saturdayFacts(true, "long_easy"),
+      a = raw.activities[0]!;
+    a.distanceM = 14000;
+    const lap = { lapType: "type2", exerciseType: 2, lapIndex: 1, durationS: field === "lap" ? 200 : 350, distanceM: 1000 };
+    Object.assign(a, { labelId: "long-id", durationS: field === "duration" ? null : 4800, laps: [lap] });
+    Object.assign(h.deps, { loadFacts: async () => raw });
+    const first = await requestWeek(h.deps, USER_ID, W8_SATURDAY, "下周", at(W8_SATURDAY));
+    const job = [...h.jobs.values()][0]!;
+    const residual = {
+      since: Date.parse(W8_MONDAY),
+      remaining: [6],
+      daysMax: 1,
+      double: false,
+      quality: 0,
+      target: 50,
+      lr: 14,
+      easy: 330,
+      capMinutes: 60,
+      windows: null,
+    };
+    Object.assign(job, {
+      status: "failed",
+      errorCode: "rolling_evidence_missing",
+      updatedAt: new Date(W8_SATURDAY + "T09:30:00+08:00"),
+      errorMessage: "rolling_evidence_missing：2026-10-03 已跑长跑 [long:long-id:" + JSON.stringify(residual) + "]",
+    });
+    const retry = () => requestWeek(h.deps, USER_ID, W8_SATURDAY, "下周", at(W8_SATURDAY), { mode: "retry", binding: first.binding });
+    await retry();
+    assert.equal(h.jobs.size, 1);
+    a.durationS = 4800;
+    lap.durationS = 350;
+    a.labelId = "other";
+    await retry();
+    assert.equal(h.jobs.size, 1);
+    a.labelId = "long-id";
+    await retry();
+    assert.equal(h.jobs.size, 2);
+    assert.deepEqual(scopeOf(h.enqueued[0]!), scopeOf(h.enqueued[1]!));
+  }
+});
+
+test("W0 retry checks the original calendar span and does not spend a retry while either source is absent", async () => {
+  const day = "2026-08-08",
+    h = harness({ rows: [] });
+  const raw = saturdayFacts(true);
+  const shift = (d: string) => addDays(d, -56);
+  for (const l of raw.loads) {
+    l.date = shift(l.date);
+    l.computedAt = at(day)();
+  }
+  for (const a of raw.activities) {
+    a.shanghaiDay = shift(a.shanghaiDay);
+    a.date = new Date(a.shanghaiDay + "T06:00:00+08:00");
+    a.computedAt = at(day)();
+  }
+  let missing = "reserved";
+  const ranges: string[] = [];
+  Object.assign(h.deps, {
+    loadFacts: async (_: string, _from: string, _day: string, through: string) => {
+      ranges.push(through);
+      return { ...raw, ...(missing === "fixed" ? {} : { fixed: [] }), ...(missing === "reserved" ? {} : { reserved: [] }) };
+    },
+  });
+  const first = await requestWeek(h.deps, USER_ID, day, "下周", at(day));
+  const job = [...h.jobs.values()][0]!;
+  Object.assign(job, {
+    status: "failed",
+    errorCode: "rolling_evidence_missing",
+    updatedAt: new Date(day + "T09:15:00+08:00"),
+    errorMessage: "rolling_evidence_missing：2026-08-03 赛季前安排待核实 [calendar]",
+  });
+  const retry = () => requestWeek(h.deps, USER_ID, day, "下周", at(day), { mode: "retry", binding: first.binding });
+  await retry();
+  missing = "fixed";
+  await retry();
+  assert.equal(h.jobs.size, 1);
+  missing = "";
+  await retry();
+  assert.equal(h.jobs.size, 2);
+  assert.deepEqual(ranges, Array(3).fill("2026-09-06"));
+  assert.deepEqual(scopeOf(h.enqueued[0]!), scopeOf(h.enqueued[1]!));
+});
+
+test("loss of a protected catch-up predecessor blocks even if the successor is now first", async () => {
+  const { hasPublicationHole } = await import("../src/coach/rollingScope.js");
+  const rows = [{ week_start: "2026-08-31", broken_predecessor: true, materialized: true, omitted_previous: true }];
+  assert.equal(hasPublicationHole(rows, "2026-08-10", 5), true);
+  assert.equal(hasPublicationHole(rows, "2026-08-10", 4), false);
+});

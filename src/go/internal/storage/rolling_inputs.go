@@ -74,7 +74,7 @@ func rollingInputs(tx *gorm.DB, uid string, scope *job.RollingScope, lock bool) 
 		args  []any
 	}{
 		{"SELECT plan_id,status,revision,created_at,content FROM master_plan WHERE user_id=? ORDER BY plan_id", []any{uid}},
-		{"SELECT plan_id,revision,status,master_plan_id,week_start,created_at,content FROM weekly_plan WHERE user_id=? ORDER BY week_start", []any{uid}},
+		{"SELECT plan_id,revision,status,master_plan_id,week_start,created_at,omission_job_id,catch_up_proof,content FROM weekly_plan WHERE user_id=? ORDER BY week_start", []any{uid}},
 		{"SELECT workout_id,date,source,kind,status,updated_at,plan_id,session_index,spec_json,total_distance_m,total_duration_s,estimated_dose FROM workout WHERE user_id=? AND date BETWEEN ? AND ? ORDER BY workout_id", []any{uid, first.Format(time.DateOnly), end}},
 		{"SELECT id,week_folder,planned_date,date,kind,pushed_at,updated_at,session_index,workout_id,status,completed_label_id,spec_json FROM scheduled_workout WHERE user_id=? AND (planned_date BETWEEN ? AND ? OR date BETWEEN ? AND ?) ORDER BY id", watchArgs},
 		{"SELECT l.label_id,l.lap_index,l.lap_type,l.exercise_type,l.distance_m,l.duration_s FROM laps l JOIN activities a ON l.user_id=a.user_id AND l.label_id=a.label_id WHERE a.user_id=? AND a.date>=? AND a.date<? ORDER BY l.label_id,l.lap_index,l.lap_type", []any{uid, first.UTC(), day.AddDate(0, 0, 1).UTC()}},
@@ -133,9 +133,11 @@ func checkRollingInputs(tx *gorm.DB, uid string, guard *RollingPublishGuard, mas
 	if err != nil {
 		return err
 	}
+	day, _ := job.ParseRollingDay(scope.Day)
+	serviceMonday := day.AddDate(0, 0, -(int(day.Weekday())+6)%7)
+	guard.proofWeek, guard.catchUpWeek, guard.catchUpProof = "", "", ""
 	if guard.OmittedWeek != "" {
-		day, _ := job.ParseRollingDay(scope.Day)
-		monday := day.AddDate(0, 0, -(int(day.Weekday())+6)%7)
+		monday := serviceMonday
 		next := monday.AddDate(0, 0, 7).Format(time.DateOnly)
 		if guard.OmittedWeek != monday.Format(time.DateOnly) || !slices.Contains(scope.Targets, next) || (scope.Kind != job.RollingScopeKindTargetOnly && !slices.Contains(scope.Omittable, guard.OmittedWeek)) {
 			return ErrWeeklyPlanBoundaryChanged
@@ -152,9 +154,34 @@ func checkRollingInputs(tx *gorm.DB, uid string, guard *RollingPublishGuard, mas
 	if actual != guard.ExpectedInputs {
 		return ErrWeeklyPlanBoundaryChanged
 	}
+	if scope.Kind == job.RollingScopeKindBlock && scope.WeekStarts[0] == serviceMonday.Format(time.DateOnly) {
+		first := scope.WeekStarts[0]
+		if guard.proofWeek != "" {
+			first = guard.proofWeek
+		}
+		if slices.ContainsFunc(items, func(item WeeklyPlanBatchItem) bool { return item.WeekStart == first }) {
+			var prior WeeklyPlan
+			result := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("user_id=? AND master_plan_id=? AND status='active' AND week_start<?", uid, lineage, scope.WeekStarts[0]).Order("week_start DESC").Limit(1).Find(&prior)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 1 && len(prior.WeekStart) >= 10 && prior.WeekStart[:10] < serviceMonday.AddDate(0, 0, -7).Format(time.DateOnly) {
+				guard.catchUpWeek = first
+				guard.catchUpProof = catchUpProof(guard.JobID, prior)
+			}
+		}
+	}
 	var other []Workout
 	last, _ := job.ParseRollingDay(scope.WeekStarts[len(scope.WeekStarts)-1])
-	if err := tx.Model(&Workout{}).Where("user_id=? AND status=? AND source<>? AND date BETWEEN ? AND ?", uid, WorkoutStatusActive, WorkoutSourceWeekly, scope.Day, last.AddDate(0, 0, 6).Format(time.DateOnly)).Order("workout_id").Find(&other).Error; err != nil {
+	end := last.AddDate(0, 0, 6).Format(time.DateOnly)
+	var pending int64
+	if err := tx.Model(&ScheduledWorkout{}).Where("user_id=? AND workout_id IS NOT NULL AND status IN ? AND (date BETWEEN ? AND ? OR workout_id IN (SELECT workout_id FROM workout WHERE user_id=? AND status=? AND date BETWEEN ? AND ?))", uid, []string{ScheduledWorkoutStatusPushed, ScheduledWorkoutStatusCompleted}, scope.Day, end, uid, WorkoutStatusActive, scope.Day, end).Count(&pending).Error; err != nil {
+		return err
+	}
+	if pending != 0 {
+		return ErrWeeklyPlanBoundaryChanged
+	}
+	if err := tx.Model(&Workout{}).Where("user_id=? AND status=? AND source<>? AND date BETWEEN ? AND ?", uid, WorkoutStatusActive, WorkoutSourceWeekly, scope.Day, end).Order("workout_id").Find(&other).Error; err != nil {
 		return err
 	}
 	if len(other) != len(guard.FixedWorkoutIDs) {
@@ -271,6 +298,10 @@ func (s *Store) MaterializedRuns(ctx context.Context, uid string, plans []Weekly
 	return valid, nil
 }
 
+func catchUpProof(jobID string, prior WeeklyPlan) string {
+	return fmt.Sprintf("%s|%s|%.10s|%d", jobID, prior.PlanID, prior.WeekStart, prior.Revision)
+}
+
 func (s *Store) VerifiedRollingGaps(ctx context.Context, uid string, plans []WeeklyPlan) (map[string]bool, map[string]bool, error) {
 	resumed := map[string]bool{}
 	verified := map[string]bool{}
@@ -287,24 +318,36 @@ func (s *Store) VerifiedRollingGaps(ctx context.Context, uid string, plans []Wee
 		if !ok || scope.MasterRowID != active.PlanID || *scope.MasterRevision != *active.Revision {
 			continue
 		}
+		day, _ := job.ParseRollingDay(scope.Day)
+		monday := day.AddDate(0, 0, -(int(day.Weekday())+6)%7)
+		next := monday.AddDate(0, 0, 7).Format(time.DateOnly)
 		for _, p := range plans {
-			if p.OmissionJobID != nil && *p.OmissionJobID == j.ID && p.MasterPlanID != nil && *p.MasterPlanID == master && p.Revision == 1 && len(p.WeekStart) >= 10 && slices.Contains(scope.Targets, p.WeekStart[:10]) {
-				day, _ := job.ParseRollingDay(scope.Day)
-				next := day.AddDate(0, 0, 7-(int(day.Weekday())+6)%7)
-				if next.Format(time.DateOnly) == p.WeekStart[:10] {
-					verified[p.PlanID] = true
+			if p.MasterPlanID == nil || *p.MasterPlanID != master || p.Revision != 1 || len(p.WeekStart) < 10 || !slices.Contains(scope.Targets, p.WeekStart[:10]) {
+				continue
+			}
+			date := p.WeekStart[:10]
+			omitted := p.OmissionJobID != nil && *p.OmissionJobID == j.ID && date == next && (scope.Kind == job.RollingScopeKindTargetOnly || slices.Contains(scope.Omittable, monday.Format(time.DateOnly)))
+			if omitted {
+				verified[p.PlanID] = true
+			}
+			if p.CatchUpProof == nil || scope.Kind != job.RollingScopeKindBlock || scope.WeekStarts[0] != monday.Format(time.DateOnly) || (!omitted && date != scope.WeekStarts[0]) {
+				continue
+			}
+			var prior WeeklyPlan
+			for _, prev := range plans {
+				if prev.MasterPlanID != nil && *prev.MasterPlanID == master && len(prev.WeekStart) >= 10 && prev.WeekStart[:10] < date && prev.WeekStart > prior.WeekStart {
+					prior = prev
 				}
+			}
+			if prior.PlanID != "" && *p.CatchUpProof == catchUpProof(j.ID, prior) {
+				resumed[p.PlanID] = true
 			}
 		}
 		if j.Status != "done" {
 			continue
 		}
 		var result struct {
-			Decision string `json:"decision"`
-			Window   struct {
-				Mode  string `json:"mode"`
-				Start int    `json:"start_week"`
-			} `json:"window"`
+			Decision string   `json:"decision"`
 			Verified bool     `json:"publish_verified"`
 			Master   string   `json:"master_plan_id"`
 			Revision int64    `json:"master_revision"`
@@ -317,21 +360,6 @@ func (s *Store) VerifiedRollingGaps(ctx context.Context, uid string, plans []Wee
 		}
 		if json.Unmarshal([]byte(j.ResultJSON), &result) != nil || result.Decision != "completed" || !result.Verified || result.Master != master || result.Revision != *active.Revision {
 			continue
-		}
-		day, _ := job.ParseRollingDay(scope.Day)
-		monday := day.AddDate(0, 0, -(int(day.Weekday())+6)%7)
-		next := monday.AddDate(0, 0, 7).Format(time.DateOnly)
-		if len(result.Omitted) == 0 && scope.Kind == job.RollingScopeKindBlock && result.Window.Mode == "catch_up" && result.Window.Start == scope.StartWeek && scope.WeekStarts[0] == monday.Format(time.DateOnly) && slices.Contains(scope.Targets, scope.WeekStarts[0]) {
-			for _, w := range result.Weeks {
-				if w.Start != scope.WeekStarts[0] || w.Revision != 1 {
-					continue
-				}
-				for _, p := range plans {
-					if p.PlanID == w.ID && p.MasterPlanID != nil && *p.MasterPlanID == master && p.Revision == w.Revision && len(p.WeekStart) >= 10 && p.WeekStart[:10] == w.Start {
-						resumed[p.PlanID] = true
-					}
-				}
-			}
 		}
 		if len(result.Omitted) != 1 || result.Omitted[0] != monday.Format(time.DateOnly) || !slices.Contains(scope.Targets, next) || (scope.Kind != "target_only" && !slices.Contains(scope.Omittable, result.Omitted[0])) {
 			continue

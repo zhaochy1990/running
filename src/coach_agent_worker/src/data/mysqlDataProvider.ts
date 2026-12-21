@@ -307,11 +307,15 @@ export class MySqlDataProvider implements DataProvider {
   async getReservedWorkouts(userId: string, day: string, end: string) {
     const [rows] = await this.pool.query<RowDataPacket[]>(
       `SELECT w.workout_id,w.date,w.kind,w.spec_json,w.total_distance_m,w.estimated_dose,w.updated_at,
-      EXISTS(SELECT 1 FROM scheduled_workout s WHERE s.user_id=w.user_id AND s.workout_id=w.workout_id AND s.status IN ('pushed','completed')) AS linked
-      FROM workout w WHERE w.user_id=? AND w.source<>'weekly' AND w.status='active' AND (w.date BETWEEN ? AND ? OR EXISTS(
-        SELECT 1 FROM scheduled_workout s WHERE s.user_id=w.user_id AND s.workout_id=w.workout_id AND s.status IN ('pushed','completed') AND s.date BETWEEN ? AND ?))
-      ORDER BY w.workout_id`,
-      [userId, day, end, day, end],
+        EXISTS(SELECT 1 FROM scheduled_workout s WHERE s.user_id=w.user_id AND s.workout_id=w.workout_id AND s.status IN ('pushed','completed')) AS linked
+       FROM workout w WHERE w.user_id=? AND w.source<>'weekly' AND w.status='active' AND w.date BETWEEN ? AND ?
+       AND NOT EXISTS(SELECT 1 FROM scheduled_workout s WHERE s.user_id=w.user_id AND s.status IN ('pushed','completed') AND s.date BETWEEN ? AND ?
+         AND (s.workout_id=w.workout_id OR (s.workout_id IS NOT NULL AND w.source='watch' AND w.provider=s.provider AND w.provider_entity_id=s.provider_workout_id AND w.date=s.date)))
+       UNION ALL
+       SELECT s.workout_id,s.date,s.kind,NULL,NULL,NULL,s.updated_at,1 FROM scheduled_workout s
+       WHERE s.user_id=? AND s.workout_id IS NOT NULL AND s.status IN ('pushed','completed') AND s.date BETWEEN ? AND ?
+       ORDER BY workout_id,date`,
+      [userId, day, end, day, end, userId, day, end],
     );
     return rows.map((r) => ({
       id: String(r.workout_id),

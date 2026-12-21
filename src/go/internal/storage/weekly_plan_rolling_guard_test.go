@@ -316,3 +316,130 @@ func TestRollingPriorCustomNeedsExactAcknowledgementAndSnapshot(t *testing.T) {
 		t.Fatalf("prior changed %v", e)
 	}
 }
+
+func TestRollingArchivedCustomStillPushed(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	uid, master, rev := rollingGuardFixture(t, st)
+	guard := claimedGuard(t, st, uid, master, rollingGuardFor(rev, timefmt.ShanghaiDayStr(time.Now())))
+	_, scope, _ := job.DecodeRollingRequest(guard.InputJSON)
+	row, e := st.UpsertCustomWorkout(ctx, uid, UpsertCustomWorkoutInput{Date: rollingDate(-1), Kind: "run", Name: "custom", SaveToken: uuid.NewString()})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = st.ArchiveCustomWorkout(ctx, uid, row.WorkoutID); e != nil {
+		t.Fatal(e)
+	}
+	push := RecordPushedWorkoutInput{WorkoutID: row.WorkoutID, PushDate: rollingDate(8), Name: "moved", Kind: "run", SpecJSON: "{}", Provider: "coros", ProviderWorkoutID: "synthetic"}
+	first, e := st.RecordPushedScheduledWorkout(ctx, uid, push)
+	if e != nil {
+		t.Fatal(e)
+	}
+	push.PriorID = &first
+	push.PushDate = rollingDate(9)
+	second, e := st.RecordPushedScheduledWorkout(ctx, uid, push)
+	if e != nil {
+		t.Fatal(e)
+	}
+	apply := func() error {
+		_, e := st.ApplyRollingWeeklyPlans(ctx, uid, []WeeklyPlanBatchItem{rollingWeek(rollingDate(7)), rollingWeek(rollingDate(14))}, master, guard)
+		return e
+	}
+	guard.ExpectedInputs, e = st.RollingInputs(ctx, uid, scope)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = apply(); !errors.Is(e, ErrWeeklyPlanBoundaryChanged) {
+		t.Fatalf("unresolved push permitted: %v", e)
+	}
+	for _, bad := range []struct {
+		user, workout string
+		id            int64
+	}{{uuid.NewString(), row.WorkoutID, second}, {uid, uuid.NewString(), second}, {uid, row.WorkoutID, first}} {
+		if err := st.ConfirmCustomWorkoutRemoval(ctx, bad.user, bad.workout, bad.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := st.GetLatestScheduledWorkoutForWorkout(ctx, uid, row.WorkoutID); err != nil || got.Status != "pushed" {
+		t.Fatal("wrong push removed")
+	}
+	if e = st.ConfirmCustomWorkoutRemoval(ctx, uid, row.WorkoutID, second); e != nil {
+		t.Fatal(e)
+	}
+	if e = apply(); !errors.Is(e, ErrWeeklyPlanBoundaryChanged) {
+		t.Fatalf("stale snapshot permitted: %v", e)
+	}
+	guard.ExpectedInputs, e = st.RollingInputs(ctx, uid, scope)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = apply(); e != nil {
+		t.Fatal(e)
+	}
+}
+
+func TestRollingCatchupProofWithLostResponse(t *testing.T) {
+	for _, omit := range []bool{false, true} {
+		st := openTestStore(t)
+		ctx := context.Background()
+		uid, master, rev := rollingGuardFixture(t, st)
+		g := claimedGuard(t, st, uid, master, rollingGuardFor(rev, timefmt.ShanghaiDayStr(time.Now())))
+		_, sc, _ := job.DecodeRollingRequest(g.InputJSON)
+		content := fmt.Sprintf(`{"master_plan_id":%q,"start_date":%q,"end_date":%q}`, master, rollingDate(-21), rollingDate(20))
+		if e := st.db.Model(&MasterPlan{}).Where("plan_id=?", master).Update("content", content).Error; e != nil {
+			t.Fatal(e)
+		}
+		seedBatchWeek(t, st, uid, master, rollingDate(-21), rollingDate(-21), "first")
+		prior := seedBatchWeek(t, st, uid, master, rollingDate(-14), rollingDate(-14), "prior")
+		sc.StartWeek = 4
+		sc.EndWeek = 5
+		sc.WeekStarts = []string{rollingDate(0), rollingDate(7)}
+		sc.Targets = sc.WeekStarts
+		sc.Omittable = sc.WeekStarts[:1]
+		sc.EarliestDate = time.Now().In(timefmt.ShanghaiWeekStart(time.Now()).Location()).AddDate(0, 0, 1).Format(time.DateOnly)
+		if !omit && sc.EarliestDate >= rollingDate(7) {
+			continue
+		}
+		items := []WeeklyPlanBatchItem{{WeekStart: rollingDate(0), Content: batchWeeklyContent(rollingDate(0), rollingDate(6), "catch-up")}, rollingWeek(rollingDate(7))}
+		if omit {
+			items = items[1:]
+			g.OmittedWeek = rollingDate(0)
+		}
+		if !sc.Valid() {
+			t.Fatal("scope")
+		}
+		raw, _ := json.Marshal(map[string]any{"master_plan_id": master, "scope": sc})
+		g.InputJSON = string(raw)
+		if e := st.db.Model(&jobModel{}).Where("id=?", g.JobID).Update("input_json", g.InputJSON).Error; e != nil {
+			t.Fatal(e)
+		}
+		var err error
+		g.ExpectedInputs, err = st.RollingInputs(ctx, uid, sc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		applied, err := st.ApplyRollingWeeklyPlans(ctx, uid, items, master, g)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e := st.db.Model(&jobModel{}).Where("id=?", g.JobID).Updates(map[string]any{"status": "done", "result_json": `{"decision":"no_op"}`}).Error; e != nil {
+			t.Fatal(e)
+		}
+		for _, removed := range []bool{false, true} {
+			if removed {
+				if e := st.db.Where("plan_id=?", prior.PlanID).Delete(&WeeklyPlan{}).Error; e != nil {
+					t.Fatal(e)
+				}
+			}
+			plans, e := st.ListActiveWeeklyPlans(ctx, uid)
+			if e != nil {
+				t.Fatal(e)
+			}
+			skipped, resumed, e := st.VerifiedRollingGaps(ctx, uid, plans)
+			id := applied[0].PlanID
+			if e != nil || resumed[id] == removed || skipped[id] != omit {
+				t.Errorf("omit=%v removed=%v resumed=%v skipped=%v err=%v", omit, removed, resumed[id], skipped[id], e)
+			}
+		}
+	}
+}

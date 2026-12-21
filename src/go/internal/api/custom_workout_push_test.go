@@ -5,6 +5,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -168,5 +169,15 @@ func TestPushCustomWorkoutStrengthKindRoutesToStrengthPusher(t *testing.T) {
 	}
 	if pusher.strCalls != 1 {
 		t.Fatalf("strCalls = %d, want 1", pusher.strCalls)
+	}
+}
+
+func TestRePushAfterUnconfirmedRemovalDoesNotSupersede(t *testing.T) {
+	h, _, pusher, swstore := newCustomPushHarness(t)
+	pushedPriorFor(swstore, "2026-08-11")
+	pusher.deleteErr = errors.New("offline")
+	response := h.postCustomPush(t, "u1", "w-custom", "")
+	if response.Code != http.StatusConflict || pusher.runCalls != 0 || len(swstore.recorded) != 0 || swstore.prior.Status != storage.ScheduledWorkoutStatusPushed {
+		t.Fatalf("failed prior removal was treated as superseded: %d", response.Code)
 	}
 }

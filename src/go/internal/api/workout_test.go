@@ -308,7 +308,7 @@ func pushedSwRow(workoutID, provider, providerWorkoutID, date string) *storage.S
 	return &storage.ScheduledWorkout{
 		Status: storage.ScheduledWorkoutStatusPushed, Date: date,
 		Provider: &p, ProviderWorkoutID: &pw, WorkoutID: &workoutID,
-		Name: "[STRIDE] 递进课",
+		Name: "[STRIDE] 4km×3组",
 	}
 }
 
@@ -322,6 +322,9 @@ func TestDeleteCustomWorkoutSweepsWatchCopy(t *testing.T) {
 		t.Fatalf("code = %d, want 204", w.Code)
 	}
 	// COROS has no by-ID delete: the sweep runs on the push date + [STRIDE] name.
+	if swstore.prior.Status != storage.ScheduledWorkoutStatusSkipped {
+		t.Fatal("confirmed sweep did not retire push")
+	}
 	if len(pusher.deleteCalls) != 1 {
 		t.Fatalf("deleteCalls = %v, want 1 entry", pusher.deleteCalls)
 	}
@@ -333,6 +336,7 @@ func TestDeleteCustomWorkoutSweepsWatchCopy(t *testing.T) {
 func TestDeleteCustomWorkoutByProviderWorkoutID(t *testing.T) {
 	h, store, pusher, swstore := newCustomPushHarness(t)
 	byID := &fakePusherByID{fakePusher: pusher}
+	pusher.info.Name = "garmin"
 	swstore.prior = pushedSwRow("w-custom", "garmin", "12345", "2026-08-12")
 	swstore.priorWorkoutID = "w-custom"
 	h.svc = NewService(Config{
@@ -346,6 +350,9 @@ func TestDeleteCustomWorkoutByProviderWorkoutID(t *testing.T) {
 	w := h.do(http.MethodDelete, "/api/users/me/custom-workouts/w-custom", h.bearer(t, "u1"))
 	if w.Code != http.StatusNoContent {
 		t.Fatalf("code = %d, want 204", w.Code)
+	}
+	if swstore.prior.Status != storage.ScheduledWorkoutStatusSkipped {
+		t.Fatal("confirmed delete did not retire push")
 	}
 	if len(byID.byIDCalls) != 1 || byID.byIDCalls[0] != "12345" {
 		t.Fatalf("byIDCalls = %v, want [12345]", byID.byIDCalls)
@@ -374,6 +381,11 @@ func TestDeleteCustomWorkoutWatchFailureStillDeletes(t *testing.T) {
 	swstore.prior = pushedSwRow("w-custom", "coros", "C-9", "2026-08-12")
 	swstore.priorWorkoutID = "w-custom"
 	pusher.deleteErr = errors.New("coros down")
+	defer func() {
+		if swstore.prior.Status != storage.ScheduledWorkoutStatusPushed {
+			t.Fatal("failed removal closed push")
+		}
+	}()
 
 	w := h.do(http.MethodDelete, "/api/users/me/custom-workouts/w-custom", h.bearer(t, "u1"))
 	// The local archive is already committed; provider failure is swallowed.

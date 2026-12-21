@@ -130,6 +130,7 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
                 planJobs,
                 latestCompute: planJobStore.latestCompute.bind(planJobStore),
                 loadFacts: factsProvider.loadRollingFacts.bind(factsProvider),
+                loadSnapshot: factsProvider.loadSnapshot.bind(factsProvider),
               },
               userId,
               day,

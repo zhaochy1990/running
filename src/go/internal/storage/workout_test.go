@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -184,7 +185,7 @@ func TestUpdateCustomWorkoutDate(t *testing.T) {
 	uid := uuid.NewString()
 
 	row, err := st.UpsertCustomWorkout(ctx, uid, UpsertCustomWorkoutInput{
-		Date: "2026-02-02", Kind: "run", Name: "自建节奏跑", SaveToken: "token-move",
+		Date: "2026-02-02", Kind: "run", Name: "自建节奏跑", SaveToken: "token-move", SpecJSON: stringPtr2(`{"date":"2026-02-02","type":"E"}`),
 	})
 	if err != nil {
 		t.Fatalf("upsert: %v", err)
@@ -196,6 +197,10 @@ func TestUpdateCustomWorkoutDate(t *testing.T) {
 	got, err := st.GetCustomWorkout(ctx, uid, row.WorkoutID)
 	if err != nil || got == nil {
 		t.Fatalf("get after move: %v %v", got, err)
+	}
+	var spec map[string]string
+	if got.SpecJSON == nil || json.Unmarshal([]byte(*got.SpecJSON), &spec) != nil || spec["date"] != "2026-02-05" || spec["type"] != "E" {
+		t.Fatal("spec not moved")
 	}
 	if got.Date != "2026-02-05" || got.WorkoutID != row.WorkoutID ||
 		got.SaveToken == nil || *got.SaveToken != *row.SaveToken {

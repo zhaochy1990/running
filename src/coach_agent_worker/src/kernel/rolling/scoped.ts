@@ -236,6 +236,8 @@ export async function runScopedRollingJob(
   const readInputs = () => publish.rollingInputs(job.userId, rollingMasterId, job.jobId, scope);
   const expectedInputs = await readInputs();
   const rowsBefore = await readRows();
+  if (rowsBefore.some((r) => r.broken_predecessor && r.master_plan_id === rollingMasterId && r.week_start <= scope.day))
+    stateChanged("catch-up predecessor changed");
   if (
     rowsBefore.some(
       (r) =>

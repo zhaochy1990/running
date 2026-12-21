@@ -171,6 +171,9 @@ func (w *workoutRoutes) syncCustomWorkoutToWatch(ctx context.Context, uid string
 		id := prior.ID
 		priorID = &id
 		if prior.Status == storage.ScheduledWorkoutStatusPushed {
+			if prior.Provider != nil && *prior.Provider != info.Name {
+				return nil, &customWatchSyncError{status: http.StatusConflict, detail: "Prior watch provider changed"}
+			}
 			priorWasPushed = true
 			priorPushedDate = prior.Date
 		}
@@ -185,7 +188,15 @@ func (w *workoutRoutes) syncCustomWorkoutToWatch(ctx context.Context, uid string
 			sweepDates[priorPushedDate] = true
 		}
 		for sweepDate := range sweepDates {
-			if _, err := w.pusher.DeleteScheduledWorkout(ctx, uid, sweepDate, workout.Name); err != nil {
+			name := workout.Name
+			if priorWasPushed && priorPushedDate == sweepDate && prior.Name != "" {
+				name = prior.Name
+			}
+			deleted, err := w.pusher.DeleteScheduledWorkout(ctx, uid, sweepDate, name)
+			if priorWasPushed && priorPushedDate == sweepDate && (!deleted || err != nil) {
+				return nil, &customWatchSyncError{status: http.StatusConflict, detail: "Prior watch workout removal is unconfirmed"}
+			}
+			if err != nil {
 				w.log.Warn("best-effort delete prior STRIDE workouts failed; continuing push",
 					zapErr(err), zap.String("user", uid), zap.String("date", sweepDate))
 			}

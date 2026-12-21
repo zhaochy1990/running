@@ -51,6 +51,7 @@ type WorkoutPusher interface {
 // ScheduledWorkoutStore reads/writes scheduled_workout execution rows. Satisfied
 // by *storage.Store.
 type ScheduledWorkoutStore interface {
+	ConfirmCustomWorkoutRemoval(ctx context.Context, userID, workoutID string, id int64) error
 	GetLatestScheduledWorkoutForPlanSession(ctx context.Context, userID, weekFolder, plannedDate string, sessionIndex int) (*storage.ScheduledWorkout, error)
 	GetLatestScheduledWorkoutForWorkout(ctx context.Context, userID, workoutID string) (*storage.ScheduledWorkout, error)
 	RecordPushedScheduledWorkout(ctx context.Context, userID string, in storage.RecordPushedWorkoutInput) (int64, error)
