@@ -36,11 +36,9 @@ func settleFirstWatchBinding(tx *gorm.DB, uid, provider string, now time.Time) e
 	}
 	remark := "首次绑表奖励"
 	ledger := PointTransaction{
-		ID: uuid.NewString(), UserID: uid, Type: PointTypeEarnWatchBind,
+		UserID: uid, Type: PointTypeEarnWatchBind,
 		Amount: firstWatchBindingRewardPoints, Ref: binding.EventID, Remark: &remark, CreatedAt: binding.BoundAt,
 	}
-	if err := tx.Create(&ledger).Error; err != nil {
-		return err
-	}
-	return addPointBalance(tx, uid, firstWatchBindingRewardPoints, now)
+	_, err = awardNewcomerReward(tx, ledger, now)
+	return err
 }
