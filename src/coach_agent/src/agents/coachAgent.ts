@@ -67,7 +67,12 @@ export async function createCoachAgent(dataProvider: DataProvider, config: Coach
       const latest = state.messages.at(-1);
       const intent = latest?.getType() === "human" ? weekRequestOf(userMessageText(latest.content).trim()) : undefined;
       const binding = activeWeekRequestOf(state.messages, asof);
-      const mode: WeekRequestMode = intent?.kind === "status" || (intent?.kind === "carry_over" && binding?.jobId !== undefined) ? "status" : "generate";
+      const mode: WeekRequestMode =
+        intent?.kind === "status" || (intent?.kind === "carry_over" && binding?.jobId !== undefined)
+          ? "status"
+          : intent?.kind === "retry" || intent?.kind === "carry_over"
+            ? intent.kind
+            : "generate";
       const reply = await options.requestWeek?.(userId, asof, target, mode, binding ?? undefined);
       if (reply?.binding === undefined) {
         return {

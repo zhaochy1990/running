@@ -47,10 +47,8 @@ var rollingPublishGuardConflicts = []struct {
 
 func rollingApplyMode(body batchApplyWeeklyPlansRequest) (string, bool) {
 	switch body.Mode {
-	case "":
-		return rollingApplyModeReplace, true
-	case rollingApplyModeReplace:
-		return rollingApplyModeReplace, true
+	case "", rollingApplyModeReplace:
+		return rollingApplyModeReplace, body.RollingWeeks == nil && body.ExpectedInputs == "" && body.Protocol == 0 && body.JobID == "" && body.ClaimAttempt == nil && body.ExpectedMasterRevision == nil && body.ExpectedDay == "" && body.Boundary == nil
 	case rollingApplyModeInsertOnly:
 		return rollingApplyModeInsertOnly, true
 	}

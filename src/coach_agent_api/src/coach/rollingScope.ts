@@ -1,23 +1,17 @@
 import { mondayOfWeek, weekIndexAt, weekRange } from "@stride/coach-agent";
 import { addDays, ROLLING_SCOPE_PROTOCOL_VERSION, type RollingScope } from "@stride/contract";
 
-const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"] as const;
-
 export interface ScopePlanFacts {
   planStartMonday: string;
   masterPlanId: string;
   revision: number;
-  unavailableDays: readonly string[] | undefined;
+  masterRowId: string;
 }
 
 export interface RollingWindowRef {
   startWeek: number;
   endWeek: number;
   mode: string;
-}
-
-export function weekdayOf(date: string): string {
-  return WEEKDAYS[new Date(`${date}T00:00:00Z`).getUTCDay()] ?? "";
 }
 
 export function compactDay(day: string): string {
@@ -28,29 +22,20 @@ export function mondayOf(planStartMonday: string, week: number): string {
   return mondayOfWeek(planStartMonday, week);
 }
 
-export function blockScopeOf(args: {
-  facts: ScopePlanFacts;
-  origin: "chat" | "scan";
-  day: string;
-  window: RollingWindowRef;
-  omittableWeeks: readonly number[];
-}): RollingScope {
+export function blockScopeOf(args: { facts: ScopePlanFacts; origin: "chat" | "scan"; day: string; window: RollingWindowRef }): RollingScope {
   const weeks = weekRange(args.window.startWeek, args.window.endWeek);
   const weekStarts = weeks.map((week) => mondayOf(args.facts.planStartMonday, week));
   const omittable: string[] = [];
   weeks.forEach((week, index) => {
     const monday = weekStarts[index];
-    if (
-      monday !== undefined &&
-      (args.omittableWeeks.includes(week) || (index === 0 && weeks.length > 1 && args.day >= monday && args.day <= addDays(monday, 6)))
-    )
-      omittable.push(monday);
+    if (monday !== undefined && index === 0 && weeks.length > 1 && args.day >= monday && args.day <= addDays(monday, 6)) omittable.push(monday);
   });
   return {
     protocol: ROLLING_SCOPE_PROTOCOL_VERSION,
     kind: "block",
     origin: args.origin,
     day: args.day,
+    master_row_id: args.facts.masterRowId,
     master_revision: args.facts.revision,
     start_week: args.window.startWeek,
     end_week: args.window.endWeek,
@@ -68,6 +53,7 @@ export function targetScopeOf(args: { facts: ScopePlanFacts; day: string; target
     kind: "target_only",
     origin: "chat",
     day: args.day,
+    master_row_id: args.facts.masterRowId,
     master_revision: args.facts.revision,
     start_week: args.targetWeek,
     end_week: args.targetWeek,
@@ -78,22 +64,16 @@ export function targetScopeOf(args: { facts: ScopePlanFacts; day: string; target
   };
 }
 
-export function residualWeekOmittable(args: { day: string; weekMonday: string; unavailableDays: readonly string[] | undefined }): boolean {
-  const weekEnd = addDays(args.weekMonday, 6);
-  const remaining: string[] = [];
-  for (let date = addDays(args.day, 1); date <= weekEnd; date = addDays(date, 1)) remaining.push(date);
-  if (remaining.length === 0) return true;
-  const unavailableDays = args.unavailableDays;
-  if (unavailableDays === undefined) return false;
-  return remaining.every((date) => unavailableDays.includes(weekdayOf(date)));
-}
-
-export function hasPublicationHole(weekStarts: readonly string[], planStartMonday: string, beforeWeek: number): boolean {
-  const published = weekStarts
-    .map((monday) => weekIndexAt(planStartMonday, monday))
-    .filter((week): week is number => week !== null && week >= 1 && week < beforeWeek)
-    .sort((left, right) => left - right);
-  return published.some((week, index) => index > 0 && week !== published[index - 1]! + 1);
+export function hasPublicationHole(
+  rows: readonly { week_start: string; omitted_previous?: boolean; materialized?: boolean }[],
+  planStartMonday: string,
+  beforeWeek: number,
+): boolean {
+  const published = rows
+    .map((row) => ({ week: weekIndexAt(planStartMonday, row.week_start) ?? 0, skip: row.omitted_previous === true && row.materialized === true }))
+    .filter((r) => r.week >= 1 && r.week < beforeWeek)
+    .sort((a, b) => a.week - b.week);
+  return published.some(({ week, skip }, i) => i > 0 && week !== published[i - 1]!.week + 1 && !(skip && week === published[i - 1]!.week + 2));
 }
 
 export function blockKeyOf(userId: string, masterPlanId: string, startWeek: number, day: string): string {

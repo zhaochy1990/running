@@ -39,6 +39,7 @@ test("the insert-only handshake binds scope and digest per request", async () =>
     kind: "target_only" as const,
     origin: "chat" as const,
     day: INPUT.expectedDay,
+    master_row_id: "row",
     master_revision: 3,
     start_week: 3,
     end_week: 3,
@@ -61,7 +62,7 @@ test("publishRollingWeeks sends the frozen guard and returns the verified receip
   assert.equal(outcome.kind, "applied");
   assert.deepEqual(captured.body, {
     master_plan_id: "master-1",
-    weeks: INPUT.weeks,
+    rolling_weeks: INPUT.weeks,
     mode: "insert_only",
     protocol: 1,
     job_id: "job-1",
@@ -122,4 +123,33 @@ test("other rejections stay classified like the replacing batch apply", async ()
       return true;
     });
   }
+});
+
+test("S9 a new handshake followed by an old POST cannot see a replacement payload", async () => {
+  const scope: import("@stride/contract").RollingScope = {
+    protocol: 1,
+    kind: "block",
+    origin: "chat",
+    day: INPUT.expectedDay,
+    master_row_id: "row",
+    master_revision: 3,
+    start_week: 3,
+    end_week: 3,
+    earliest_date: "2030-01-14",
+    week_starts: ["2030-01-14"],
+    targets: ["2030-01-14"],
+    omittable: [],
+  };
+  let revision = 7;
+  const { go } = client(async (req) => {
+    if (req.method === "GET")
+      return Response.json({ protocol: 1, insert_only_supported: true, mode: "insert_only", scope, expected_inputs: INPUT.expectedInputs });
+    const body = (await req.json()) as { weeks?: unknown[]; rolling_weeks?: unknown[] };
+    if (body.weeks?.length) revision++;
+    else if (!body.rolling_weeks?.length) revision = -1;
+    return Response.json({ error: "invalid request body" }, { status: 400 });
+  });
+  assert.equal(await go.rollingInputs("u", "m", "job", scope), INPUT.expectedInputs);
+  await assert.rejects(go.publishRollingWeeks("u", INPUT));
+  assert.equal(revision, 7);
 });

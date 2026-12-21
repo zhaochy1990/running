@@ -24,7 +24,7 @@ import {
 } from "@stride/contract";
 import type { PlanJobKeyLookup, PlanJobsService } from "../routes/planJobs.js";
 import { hasUsableRun, resolveRollingWeek, scopedRequestOf } from "./rollingAttribution.js";
-import { blockKeyOf, blockScopeOf, hasPublicationHole, residualWeekOmittable, type ScopePlanFacts, targetKeyOf, targetScopeOf } from "./rollingScope.js";
+import { blockKeyOf, blockScopeOf, hasPublicationHole, type ScopePlanFacts, targetKeyOf, targetScopeOf } from "./rollingScope.js";
 import type { CoachToolGateway } from "./toolGateway.js";
 
 const logger = getLogger("coachApi:requestWeek");
@@ -109,7 +109,13 @@ async function finishedReply(
   };
 }
 
-function planFactsOf(content: Record<string, unknown>, masterPlanId: string, revision: number, rows: WeeklyPlanWeekRow[]): PlanFacts | null {
+function planFactsOf(
+  content: Record<string, unknown>,
+  masterPlanId: string,
+  masterRowId: string,
+  revision: number,
+  rows: WeeklyPlanWeekRow[],
+): PlanFacts | null {
   try {
     const master = fromStoredContent({
       content,
@@ -119,12 +125,12 @@ function planFactsOf(content: Record<string, unknown>, masterPlanId: string, rev
         rows.map((r) => r.week_start),
       ),
     });
-    const unavailableDays = master.availability.detail?.unavailable_days;
+
     return {
       planStartMonday: master.planStartMonday,
       masterPlanId,
       revision,
-      unavailableDays,
+      masterRowId,
       master,
     };
   } catch {
@@ -137,14 +143,7 @@ function crossBlockTarget(facts: PlanFacts, window: RollingWindow, currentWeek: 
   const next = computeRollingWindow({ skeleton: facts.master.skeleton, planStartMonday: facts.planStartMonday, asOf, lastGeneratedWeek: currentWeek });
   if (next === null || next.startWeek !== currentWeek + 1) return null;
   if (weeklyRows.some((row) => row.week_start === addDays(facts.planStartMonday, currentWeek * 7))) return null;
-  if (
-    hasPublicationHole(
-      weeklyRows.map((row) => row.week_start),
-      facts.planStartMonday,
-      currentWeek,
-    )
-  )
-    return null;
+  if (hasPublicationHole(weeklyRows, facts.planStartMonday, currentWeek)) return null;
   return currentWeek + 1;
 }
 
@@ -153,20 +152,23 @@ async function dependencyMessage(
   args: { userId: string; masterId: string; day: string; facts: PlanFacts; window: RollingWindow; currentWeek: number; weeklyRows: WeeklyPlanWeekRow[] },
 ): Promise<WeekRequestReply | null> {
   const currentMonday = addDays(args.facts.planStartMonday, (args.currentWeek - 1) * 7);
-  if (args.weeklyRows.some((row) => row.week_start === currentMonday)) return null;
-  if (residualWeekOmittable({ day: args.day, weekMonday: currentMonday, unavailableDays: args.facts.unavailableDays })) return null;
-  const currentRange = rangeOf(currentMonday);
-  const batch =
-    deps.planJobs.findByKey === undefined
-      ? null
-      : await deps.planJobs.findByKey(args.userId, blockKeyOf(args.userId, args.masterId, args.window.startWeek, args.day));
-  if (batch !== null && (batch.status === "queued" || batch.status === "running")) {
-    return { message: `本周（${currentRange}）的排课进行中，完成后可再请求下周。` };
-  }
+  if (args.day === addDays(currentMonday, 6) || args.weeklyRows.some((row) => row.week_start === currentMonday)) return null;
+  const key = blockKeyOf(args.userId, args.masterId, args.window.startWeek, args.day);
+  const batch = await deps.planJobs.findByKey?.(args.userId, key);
   if (!batch) return null;
-  const state =
-    batch !== null && batch.status === "failed" ? `本周排课没有成功：${failureMessageOf(batch.errorCode)}` : `本周（${currentRange}）的课表还没有生成`;
-  return { message: `${state}。下周需要衔接本周的实际安排，请先发送「帮我生成本周的课表」，完成后再请求下周。` };
+  const job = batch.status === "failed" ? await deps.planJobs.findByKey?.(args.userId, key + ":retry") : batch;
+  if (!job || !["queued", "running"].includes(job.status)) return null;
+  const request = scopedRequestOf(job);
+  if (
+    request?.master_plan_id !== args.masterId ||
+    request.scope.master_row_id !== args.facts.masterRowId ||
+    request.scope.master_revision !== args.facts.revision ||
+    request.scope.day !== args.day ||
+    request.scope.kind !== "block" ||
+    !request.scope.targets.includes(currentMonday)
+  )
+    return null;
+  return { message: `本周（${rangeOf(currentMonday)}）的排课进行中，完成后可再请求下周。` };
 }
 
 interface WeekEvaluation {
@@ -183,13 +185,15 @@ export async function requestWeek(
   options: { mode?: WeekRequestMode; binding?: WeekRequestBinding | undefined } = {},
 ): Promise<WeekRequestReply> {
   const week = target === "本周" ? mondayOnOrBefore(day) : addDays(mondayOnOrBefore(day), 7);
-  const reply = await evaluateWeekRequest(deps, userId, day, target, now, options);
+  const bound = options.mode !== "generate" && options.binding?.target === target ? options.binding : undefined;
+  const binding: WeekRequestBinding = bound ? { ...bound } : { target, day, weekStart: week };
+  const reply = await evaluateWeekRequest(deps, userId, day, target, now, options, binding);
   if (shanghaiDay(now().toISOString()) !== day) return reply;
-  const bound = options.binding?.target === target ? options.binding : undefined;
+
   const jobId = reply.job?.job_id ?? bound?.jobId;
   return {
     ...reply,
-    binding: { target, day, weekStart: week, ...(jobId !== undefined ? { jobId } : {}), ...(bound?.ambiguous === true ? { ambiguous: true } : {}) },
+    binding: { ...binding, ...(jobId !== undefined ? { jobId } : {}), ...(bound?.ambiguous === true ? { ambiguous: true } : {}) },
   };
 }
 
@@ -200,6 +204,7 @@ async function evaluateWeekRequest(
   target: WeekTarget,
   now: () => Date,
   options: { mode?: WeekRequestMode; binding?: WeekRequestBinding | undefined },
+  binding: WeekRequestBinding,
 ): Promise<WeekEvaluation> {
   const asOf = now().toISOString();
   const monday = mondayOnOrBefore(day);
@@ -214,6 +219,8 @@ async function evaluateWeekRequest(
       if (job !== null && job.jobType === "generate_rolling_block") {
         if (!scopedRequestOf(job)?.scope.targets.includes(week)) return { message: FAILURE_HINTS.rolling_state_changed! };
         if (job.status === "queued" || job.status === "running") {
+          const resolution = await resolveRollingWeek(deps, userId, job, week, day);
+          if (resolution.kind !== "binding" || resolution.binding.state !== "pending") return { message: FAILURE_HINTS.rolling_state_changed! };
           return { message: `${target}课表（${range}）还在排课，完成后可在「训练」里查看。`, job: { job_id: job.jobId, week_start: week } };
         }
 
@@ -223,12 +230,48 @@ async function evaluateWeekRequest(
     const published = await deps.gateway.getWeeklyPlan(userId, weekFolder(week));
     const active = await deps.gateway.getMasterPlanMetadataForDate(userId, day);
     if (active?.status !== "active") return { message: `目前没有覆盖本周的激活计划。请先启用赛季训练计划，再生成${target}课表。` };
+    const masterId = rollingMasterIdOf(active.content, active.planId);
+    const stale = { message: FAILURE_HINTS.rolling_state_changed! };
+    let retry: PlanJob | null = null;
+    if (options.mode === "retry" || options.mode === "carry_over") {
+      if (
+        binding.weekStart !== week ||
+        binding.day !== day ||
+        binding.masterRowId !== active.planId ||
+        binding.masterId !== masterId ||
+        binding.revision !== active.revision
+      )
+        return stale;
+      if (options.mode === "retry") {
+        retry = binding.jobId ? await deps.planJobs.get(userId, binding.jobId) : null;
+        const prior = retry && scopedRequestOf(retry);
+        if (
+          !retry ||
+          !prior ||
+          prior.scope.day !== day ||
+          !prior.scope.targets.includes(week) ||
+          prior.master_plan_id !== masterId ||
+          prior.scope.master_row_id !== active.planId ||
+          prior.scope.master_revision !== active.revision ||
+          !retry.idempotencyKey
+        )
+          return stale;
+        if (retry.status === "running" || retry.status === "queued")
+          return { message: "原排课任务仍在进行中。", job: { job_id: retry.jobId, week_start: week } };
+        if (
+          retry.status !== "failed" ||
+          retry.idempotencyKey.endsWith(":retry") ||
+          ![...TRANSIENT_FAILURES, "rolling_dependency_pending", "rolling_evidence_missing"].includes(retry.errorCode ?? "")
+        )
+          return finishedReply(deps, userId, retry, target, week, range, existing.message, day);
+      }
+    }
+    Object.assign(binding, { masterId, masterRowId: active.planId, revision: active.revision });
     if (typeof active.content.end_date === "string" && active.content.end_date < week) {
       return { message: `当前计划在 ${active.content.end_date} 结束，未覆盖${target}。可以一起制定下一阶段的计划。` };
     }
     if (target === "本周" && day === addDays(monday, 6)) return { message: "今天是周日，本周没有可补排的日期。可以发送「帮我生成下周的课表」。" };
     if (await deps.weeklyPlans.getInjuryState(userId)) return { message: "当前处于伤病模式，已暂停常规排课。请先在「训练」中更新恢复状态。" };
-    const masterId = rollingMasterIdOf(active.content, active.planId);
     const weeklyRows = await deps.weeklyPlans.listWeeklyPlanWeeks(userId, masterId);
     const row = weeklyRows.find((w) => w.week_start === week);
     if (published || row) {
@@ -237,7 +280,7 @@ async function evaluateWeekRequest(
       return { message: "已有课表记录，但无法核实有效跑课或计划版本，请在「训练」里检查后再调整。" };
     }
     if (options.mode === "status") return { message: range + " 暂未查到有效课表。" };
-    const facts = planFactsOf(active.content, masterId, active.revision, weeklyRows);
+    const facts = planFactsOf(active.content, masterId, active.planId, active.revision, weeklyRows);
     if (facts === null) return { message: `当前计划内容无法用于${target}排课，请重新启用赛季训练计划。` };
     const currentWeek = currentWeekOf(facts.planStartMonday, asOf);
     const window = computeRollingWindow({
@@ -248,14 +291,7 @@ async function evaluateWeekRequest(
     });
     const notCovered = { message: `当前计划可续排的范围没有覆盖 ${range}，这次没有生成新课表。` };
 
-    if (
-      hasPublicationHole(
-        weeklyRows.map((r) => r.week_start),
-        facts.planStartMonday,
-        currentWeek + 1,
-      )
-    )
-      return notCovered;
+    if (hasPublicationHole(weeklyRows, facts.planStartMonday, currentWeek + 1)) return notCovered;
     const requestedWeek = target === "本周" ? currentWeek : currentWeek + 1;
     const continuesBlock = window !== null && window.startWeek <= requestedWeek && requestedWeek <= window.endWeek;
     let idempotencyKey: string;
@@ -270,6 +306,7 @@ async function evaluateWeekRequest(
         request.master_plan_id === masterId &&
         request.scope.kind === "block" &&
         request.scope.day === day &&
+        request.scope.master_row_id === active.planId &&
         request.scope.master_revision === active.revision &&
         request.scope.targets.length === 1 &&
         request.scope.targets[0] === monday;
@@ -279,12 +316,7 @@ async function evaluateWeekRequest(
       idempotencyKey = targetKeyOf(userId, masterId, active.revision, week, day);
       targetOnly = true;
     } else if (continuesBlock && window !== null) {
-      const currentMonday = addDays(facts.planStartMonday, (currentWeek - 1) * 7);
-      const residualOmittable =
-        window.startWeek <= currentWeek &&
-        currentWeek <= window.endWeek &&
-        residualWeekOmittable({ day, weekMonday: currentMonday, unavailableDays: facts.unavailableDays });
-      scope = RollingScopeSchema.parse(blockScopeOf({ facts, origin: "chat", day, window, omittableWeeks: residualOmittable ? [currentWeek] : [] }));
+      scope = RollingScopeSchema.parse(blockScopeOf({ facts, origin: "chat", day, window }));
       idempotencyKey = blockKeyOf(userId, masterId, window.startWeek, day);
     } else if (target === "下周" && window !== null) {
       const crossBlock = crossBlockTarget(facts, window, currentWeek, weeklyRows, asOf);
@@ -312,6 +344,7 @@ async function evaluateWeekRequest(
         stored.master_plan_id !== masterId ||
         stored.scope === undefined ||
         stored.scope.day !== day ||
+        stored.scope.master_row_id !== active.planId ||
         stored.scope.master_revision !== active.revision ||
         stored.scope.kind !== scope.kind ||
         !stored.scope.targets.includes(week)
@@ -321,12 +354,20 @@ async function evaluateWeekRequest(
       return job;
     };
 
-    let job = await submit(idempotencyKey);
-    if (job.status === "failed" && job.errorCode !== null && TRANSIENT_FAILURES.has(job.errorCode)) {
+    if (retry && retry.idempotencyKey !== idempotencyKey) return stale;
+    let job = retry ?? (await submit(idempotencyKey));
+    if (
+      job.status === "failed" &&
+      job.errorCode !== null &&
+      (TRANSIENT_FAILURES.has(job.errorCode) ||
+        (job.errorCode === "rolling_dependency_pending" && weeklyRows.some((r) => r.week_start === monday && r.materialized)) ||
+        (retry && job.errorCode === "rolling_evidence_missing"))
+    ) {
       const original = scopedRequestOf(job)!;
       scope = original.scope;
       job = await submit(`${idempotencyKey}:retry`);
     }
+    binding.jobId = job.jobId;
     if (job.status === "failed" || job.status === "done") return finishedReply(deps, userId, job, target, week, range, existing.message, day);
     const lead = targetOnly
       ? "系统会衔接本周的实际训练，单独排下一周。"

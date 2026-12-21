@@ -460,7 +460,10 @@ func (s *Store) applyWeeklyPlansBatch(
 	link := masterPlanID
 	results := make([]WeeklyPlanBatchResult, len(items))
 	var opts []*sql.TxOptions
-	if guard != nil && guard.JobID != "" {
+	if guard != nil {
+		if guard.JobID == "" || guard.ExpectedInputs == "" || guard.ClaimAttempt < 1 || guard.InputJSON == "" || guard.ExpectedMasterRevision == nil || guard.ExpectedDay == "" {
+			return nil, ErrWeeklyPlanBoundaryChanged
+		}
 		opts = append(opts, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
 	}
 	apply := func() error {
@@ -495,8 +498,6 @@ func (s *Store) applyWeeklyPlansBatch(
 				if err := guardRollingPublishTx(tx, uid, activeMaster, *guard, time.Now()); err != nil {
 					return err
 				}
-			}
-			if guard != nil && guard.JobID != "" {
 				if err := checkRollingInputs(tx, uid, guard, activeMaster, items); err != nil {
 					return err
 				}

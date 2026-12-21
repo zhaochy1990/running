@@ -60,7 +60,7 @@ function jobOf(key: string, status: PlanJobStatus, overrides: Partial<PlanJob> =
     attempts: status === "queued" ? 0 : 1,
     stage: "",
     progressPct: 0,
-    inputJson: "{}",
+    inputJson:key===A_KEY_SATURDAY?JSON.stringify({request_id:"a",master_plan_id:MASTER_ID,scope:{protocol:1,kind:"block",origin:"chat",day:W8_SATURDAY,master_row_id:ROW_PLAN_ID,master_revision:3,start_week:8,end_week:8,earliest_date:W8_SUNDAY,week_starts:[W8_MONDAY],targets:[W8_MONDAY],omittable:[]}}):"{}",
     resultJson: null,
     errorCode: null,
     errorMessage: null,
@@ -144,7 +144,7 @@ test("a normal continuation freezes the derived block and keeps the original key
     kind: "block",
     origin: "chat",
     day: "2026-09-30",
-    master_revision: 3,
+    master_row_id:ROW_PLAN_ID,master_revision: 3,
     start_week: 9,
     end_week: 10,
     earliest_date: "2026-10-01",
@@ -189,7 +189,7 @@ test("requesting next week from the tail of a catch-up block creates a single-we
     kind: "target_only",
     origin: "chat",
     day: W8_SUNDAY,
-    master_revision: 3,
+    master_row_id:ROW_PLAN_ID,master_revision: 3,
     start_week: 9,
     end_week: 9,
     earliest_date: W9_MONDAY,
@@ -224,9 +224,9 @@ test("without a batch the worker must independently prove the residual is omitta
 
   const failed = harness({ rows: weeksUpTo(7), batch: jobOf(A_KEY_SATURDAY, "failed", { errorCode: "rolling_evidence_missing" }) });
   const failure = await requestWeek(failed.deps, USER_ID, W8_SATURDAY, "下周", at(W8_SATURDAY));
-  assert.equal(failed.enqueued.length, 0);
-  assert.match(failure.message, /本周排课没有成功：近期训练记录还不完整/);
-  assert.match(failure.message, /帮我生成本周的课表/);
+  assert.equal(failed.enqueued.length, 1);
+  assert.equal(failure.job?.week_start,W9_MONDAY);
+  assert.deepEqual(scopeOf(failed.enqueued[0]!).targets,[W9_MONDAY]);
 });
 
 test("a current week whose remaining days are all unavailable counts as omittable", async () => {
@@ -282,7 +282,7 @@ test("the same request replays the frozen job of the day instead of creating ano
   const scoped = JSON.stringify({
     request_id: "r",
     master_plan_id: MASTER_ID,
-    scope: { protocol: 1, kind: "target_only", origin: "chat", day: W8_SUNDAY, master_revision: 3, start_week: 9, end_week: 9, earliest_date: W9_MONDAY, week_starts: [W9_MONDAY], targets: [W9_MONDAY], omittable: [] },
+    scope: { protocol: 1, kind: "target_only", origin: "chat", day: W8_SUNDAY, master_row_id:ROW_PLAN_ID,master_revision: 3, start_week: 9, end_week: 9, earliest_date: W9_MONDAY, week_starts: [W9_MONDAY], targets: [W9_MONDAY], omittable: [] },
   });
   const replay = harness({ rows: weeksUpTo(7), seeded: [jobOf(key, "running", { inputJson: scoped, stage: "published" })] });
   const reply = await requestWeek(replay.deps, USER_ID, W8_SUNDAY, "下周", at(W8_SUNDAY));
@@ -294,7 +294,7 @@ test("the same request replays the frozen job of the day instead of creating ano
     rows: weeksUpTo(7),
     seeded: [
       jobOf(key, "queued", {
-        inputJson: JSON.stringify({ request_id: "r", master_plan_id: "other-master", scope: { protocol: 1, kind: "target_only", origin: "chat", day: W8_SUNDAY, master_revision: 3, start_week: 9, end_week: 9, earliest_date: W9_MONDAY, week_starts: [W9_MONDAY], targets: [W9_MONDAY], omittable: [] } }),
+        inputJson: JSON.stringify({ request_id: "r", master_plan_id: "other-master", scope: { protocol: 1, kind: "target_only", origin: "chat", day: W8_SUNDAY, master_row_id:ROW_PLAN_ID,master_revision: 3, start_week: 9, end_week: 9, earliest_date: W9_MONDAY, week_starts: [W9_MONDAY], targets: [W9_MONDAY], omittable: [] } }),
       }),
     ],
   });
@@ -305,7 +305,7 @@ test("the same request replays the frozen job of the day instead of creating ano
 
 test("only transient failures use the single daily retry", async () => {
   const key = `rolling:target:${USER_ID}:${MASTER_ID}:3:20261005:20261004`;
-  const targetScope = { protocol: 1, kind: "target_only", origin: "chat", day: W8_SUNDAY, master_revision: 3, start_week: 9, end_week: 9, earliest_date: W9_MONDAY, week_starts: [W9_MONDAY], targets: [W9_MONDAY], omittable: [] };
+  const targetScope = { protocol: 1, kind: "target_only", origin: "chat", day: W8_SUNDAY, master_row_id:ROW_PLAN_ID,master_revision: 3, start_week: 9, end_week: 9, earliest_date: W9_MONDAY, week_starts: [W9_MONDAY], targets: [W9_MONDAY], omittable: [] };
   const input = JSON.stringify({ request_id: "r", master_plan_id: MASTER_ID, scope: targetScope });
   const transient = harness({ rows: weeksUpTo(7), seeded: [jobOf(key, "failed", { errorCode: "publish_failed", inputJson: input })] });
   const retried = await requestWeek(transient.deps, USER_ID, W8_SUNDAY, "下周", at(W8_SUNDAY));
@@ -328,7 +328,7 @@ test("only transient failures use the single daily retry", async () => {
 
 test("a finished job is reported from the stored week and its own receipt", async () => {
   const key = `rolling:target:${USER_ID}:${MASTER_ID}:3:20261005:20261004`;
-  const scope = { protocol: 1, kind: "target_only", origin: "chat", day: W8_SUNDAY, master_revision: 3, start_week: 9, end_week: 9, earliest_date: W9_MONDAY, week_starts: [W9_MONDAY], targets: [W9_MONDAY], omittable: [] };
+  const scope = { protocol: 1, kind: "target_only", origin: "chat", day: W8_SUNDAY, master_row_id:ROW_PLAN_ID,master_revision: 3, start_week: 9, end_week: 9, earliest_date: W9_MONDAY, week_starts: [W9_MONDAY], targets: [W9_MONDAY], omittable: [] };
   const inputJson = JSON.stringify({ request_id: "r", master_plan_id: MASTER_ID, scope });
   const delivered = JSON.stringify({ decision: "completed", master_plan_id: MASTER_ID, master_revision:3, weekly_weeks: [{ week_start: W9_MONDAY, plan_id: `plan-${W9_MONDAY}`, revision: 1 }], publish_verified: true });
   const own = harness({
@@ -373,19 +373,19 @@ test("the coach graph still turns the reply into a weekly-plan-job card bound to
   const h = harness({ rows: weeksUpTo(7) });
   const reply = await requestWeek(h.deps, USER_ID, W8_SUNDAY, "下周", at(W8_SUNDAY));
   assert.deepEqual(Object.keys(reply).sort(), ["binding", "job", "message"]);
-  assert.deepEqual(reply.binding, { target: "下周", day: W8_SUNDAY, weekStart: W9_MONDAY, jobId: reply.job?.job_id });
+  assert.deepEqual(reply.binding, { masterId:MASTER_ID,masterRowId:ROW_PLAN_ID,revision:3,target: "下周", day: W8_SUNDAY, weekStart: W9_MONDAY, jobId: reply.job?.job_id });
   assert.equal(reply.job?.week_start, W9_MONDAY);
   assert.equal((JSON.parse(h.enqueued[0]?.inputJson ?? "{}") as { master_plan_id: string }).master_plan_id, MASTER_ID);
 });
 
-test("a bound status follow-up reads the job and never touches the plan or the queue", async () => {
+test("a bound status follow-up verifies the active plan without queueing", async () => {
   const key = `rolling:target:${USER_ID}:${MASTER_ID}:3:20261005:20261004`;
   const scope = {
     protocol: 1,
     kind: "target_only",
     origin: "chat",
     day: W8_SUNDAY,
-    master_revision: 3,
+    master_row_id:ROW_PLAN_ID,master_revision: 3,
     start_week: 9,
     end_week: 9,
     earliest_date: W9_MONDAY,
@@ -429,7 +429,7 @@ test("a bound status follow-up reads the job and never touches the plan or the q
     { binding: { target: "下周", day: W8_SATURDAY, weekStart: W9_MONDAY } },
   );
   assert.equal(blocked.binding?.jobId, undefined, "a refused request stores its target without a job");
-  assert.deepEqual(blocked.binding, { target: "下周", day: W8_SATURDAY, weekStart: W9_MONDAY });
+  assert.deepEqual(blocked.binding, { masterId:MASTER_ID,masterRowId:ROW_PLAN_ID,revision:3,target: "下周", day: W8_SATURDAY, weekStart: W9_MONDAY });
   assert.equal((await requestWeek(refused.deps, USER_ID, "2026-10-05", "下周", at(W8_SUNDAY))).binding, undefined, "a stale day stores nothing");
 });
 
@@ -440,4 +440,73 @@ test("a same-day block-tail publish cannot expand next week's authorization",asy
   await requestWeek(h.deps,USER_ID,W8_SATURDAY,"下周",at(W8_SATURDAY));
   assert.equal(scopeOf(h.enqueued[0]!).kind,"target_only");
   assert.deepEqual(scopeOf(h.enqueued[0]!).targets,[W9_MONDAY]);
+});
+
+
+test("S2 a failed A does not suppress X and a resolved dependency permits only the original X retry",async()=>{
+ const a=harness({rows:weeksUpTo(7)});
+ const job=await requestWeek(a.deps,USER_ID,W8_SATURDAY,"本周",at(W8_SATURDAY));
+ const batch=a.jobs.get(A_KEY_SATURDAY)!;
+ assert.equal(batch.jobId,job.job?.job_id);
+ batch.status="failed";batch.errorCode="rolling_schedule_conflict";
+ const x=await requestWeek(a.deps,USER_ID,W8_SATURDAY,"下周",at(W8_SATURDAY));
+ assert.equal(x.job?.week_start,W9_MONDAY);
+ const key=a.enqueued[1]!.idempotencyKey!;
+ const prior=a.jobs.get(key)!;
+ prior.status="failed";prior.errorCode="rolling_dependency_pending";
+ batch.status="done";
+ const b=harness({rows:weeksUpTo(8),seeded:[batch,prior]});
+ const next=await requestWeek(b.deps,USER_ID,W8_SATURDAY,"下周",at(W8_SATURDAY));
+ assert.equal(next.job?.job_id,"job-"+key+":retry");
+ assert.deepEqual(scopeOf(b.enqueued.at(-1)!),scopeOf(a.enqueued[1]!));
+});
+
+test("S3 verified previous omission alone allows the following week",async()=>{
+ for(const verified of [true,false]){
+ const h=harness({rows:[...weeksUpTo(7),W9_MONDAY]});
+ const list=h.deps.weeklyPlans.listWeeklyPlanWeeks;
+ h.deps.weeklyPlans.listWeeklyPlanWeeks=async()=> (await list()).map(w=>({...w,omitted_previous:verified&&w.week_start===W9_MONDAY}));
+ await requestWeek(h.deps,USER_ID,"2026-10-07","下周",at("2026-10-07"));
+ assert.equal(h.enqueued.length,verified?1:0);
+ }
+});
+
+test("S5 implicit retry is tied to original day and active row even if lineage is unchanged",async()=>{
+ const h=harness({rows:weeksUpTo(7)});
+ const first=await requestWeek(h.deps,USER_ID,W8_SATURDAY,"下周",at(W8_SATURDAY));
+ const active=activePlan();
+ const changed=harness({active:{...active,planId:MASTER_ID},rows:weeksUpTo(7),seeded:[...h.jobs.values()]});
+ for(const day of [W8_SATURDAY,W8_SUNDAY]){
+ const other=day===W8_SATURDAY?changed:h;
+ await requestWeek(other.deps,USER_ID,day,"下周",at(day),{mode:"retry",binding:first.binding} as Parameters<typeof requestWeek>[5]);
+ }
+ assert.equal(changed.enqueued.length,0);
+ assert.equal(h.enqueued.length,1);
+ const status=await requestWeek(changed.deps,USER_ID,W8_SATURDAY,"下周",at(W8_SATURDAY),{mode:"status",binding:first.binding});
+ assert.equal(status.job,undefined);
+ assert.match(status.message,/变化/);
+});
+
+test("S5 a refusal cannot be carried into another active row, and retry cannot mint the first job",async()=>{
+ const h=harness({rows:weeksUpTo(7),batch:jobOf(A_KEY_SATURDAY,"running")});
+ const first=await requestWeek(h.deps,USER_ID,W8_SATURDAY,"下周",at(W8_SATURDAY));
+ assert.equal(first.binding?.jobId,undefined);
+ const changed=harness({rows:weeksUpTo(7),active:{...activePlan(),planId:MASTER_ID}});
+ await requestWeek(changed.deps,USER_ID,W8_SATURDAY,"下周",at(W8_SATURDAY),{mode:"carry_over",binding:first.binding});
+ await requestWeek(h.deps,USER_ID,W8_SATURDAY,"下周",at(W8_SATURDAY),{mode:"retry",binding:first.binding});
+ assert.equal(changed.enqueued.length+h.enqueued.length,0);
+});
+
+test("S5 one evidence retry preserves the exact scope",async()=>{
+ const h=harness({rows:weeksUpTo(7)});
+ const send=(binding?:NonNullable<Awaited<ReturnType<typeof requestWeek>>["binding"]>)=>requestWeek(h.deps,USER_ID,W8_SATURDAY,"下周",at(W8_SATURDAY),binding?{mode:"retry",binding}:{});
+ const first=await send();
+ const fail=()=>{const j=[...h.jobs.values()].at(-1)!;j.status="failed";j.errorCode="rolling_evidence_missing";};
+ fail();
+ const second=await send(first.binding);
+ assert.equal(second.job?.job_id,first.job?.job_id+":retry");
+ assert.deepEqual(scopeOf(h.enqueued[0]!),scopeOf(h.enqueued[1]!));
+ fail();
+ await send(second.binding);
+ assert.equal(h.jobs.size,2);
 });

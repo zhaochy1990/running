@@ -17,6 +17,7 @@ export interface WeeklyPlanWeekRow {
   master_plan_id: string | null;
   revision: number;
   plan_id?: string | null;
+  omitted_previous?: boolean;
   materialized?: boolean;
   created_at?: string;
 }
@@ -131,7 +132,15 @@ interface BatchApplyResponse {
 }
 
 interface ListWeeksResponse {
-  weeks?: Array<{ week_start?: unknown; master_plan_id?: unknown; revision?: unknown; plan_id?: unknown; materialized?: boolean; created_at?: string }>;
+  weeks?: Array<{
+    week_start?: unknown;
+    master_plan_id?: unknown;
+    revision?: unknown;
+    plan_id?: unknown;
+    omitted_previous?: boolean;
+    materialized?: boolean;
+    created_at?: string;
+  }>;
   protocol?: unknown;
   insert_only_supported?: unknown;
 }
@@ -274,7 +283,7 @@ export class GoWeeklyPlanClient implements RollingWeeklyChannel, RollingPublishC
     const weekStarts = input.weeks.flatMap((week) => weekStartOf(week));
     const response = await this.call("POST", `/api/internal/users/${encodeURIComponent(userId)}/plan/weeks/batch-apply`, {
       master_plan_id: input.masterPlanId,
-      weeks: input.weeks,
+      rolling_weeks: input.weeks,
       mode: "insert_only",
       protocol: ROLLING_PUBLISH_PROTOCOL,
       job_id: input.jobId,
@@ -335,6 +344,7 @@ export class GoWeeklyPlanClient implements RollingWeeklyChannel, RollingPublishC
       master_plan_id: typeof row.master_plan_id === "string" ? row.master_plan_id : null,
       revision: Number(row.revision ?? 0),
       ...(typeof row.created_at === "string" ? { created_at: row.created_at } : {}),
+      ...(row.omitted_previous === true ? { omitted_previous: true } : {}),
       ...(typeof row.materialized === "boolean" ? { materialized: row.materialized } : {}),
       ...(typeof row.plan_id === "string" ? { plan_id: row.plan_id } : {}),
     }));

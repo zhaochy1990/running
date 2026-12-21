@@ -78,7 +78,9 @@ function verifiedWeeksOf(job: PlanJob, result: JobResult | null): Array<Record<s
 export function resultJsonForClients(job: PlanJob, delivered = false): string | null {
   if (job.status !== "done" || job.resultJson === null) return null;
   const result = resultOf(job);
-  if (result === null || scopedRequestOf(job) === null || delivered) return job.resultJson;
+  if (job.jobType !== "generate_rolling_block" || delivered) return job.resultJson;
+  if (result === null) return null;
+  if (!("master_plan_id" in result)) return job.resultJson;
   const projected = { ...result, delivery_unverified: true };
   delete projected.master_plan_id;
   return JSON.stringify(projected);
@@ -125,7 +127,8 @@ export async function resolveRollingWeek(
   const masterPlanId = request.master_plan_id;
   const active = masterPlanId === undefined ? null : await deps.gateway.getMasterPlanMetadataForDate(userId, today);
   if (active === null || active.status !== "active") return binding("stale");
-  if (rollingMasterIdOf(active.content, active.planId) !== masterPlanId || active.revision !== scope.master_revision) return binding("stale");
+  if (active.planId !== scope.master_row_id || rollingMasterIdOf(active.content, active.planId) !== masterPlanId || active.revision !== scope.master_revision)
+    return binding("stale");
   if (job.status === "queued" || job.status === "running") return binding("pending");
   const missing = job.status === "failed" ? "failed" : "unverified";
   const rows = await deps.weeklyPlans.listWeeklyPlanWeeks(userId, masterPlanId);

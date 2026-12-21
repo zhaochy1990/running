@@ -13,7 +13,6 @@ import { http } from './request';
 import { COACH_BASE_URL } from '../constants/config';
 import type { AdjustReason } from '../types/adjustment';
 
-/** 滚动排课任务对原目标周的服务端核验结果（随 week_start 查询返回）。 */
 export type PlanJobRollingState = 'pending' | 'delivered' | 'available' | 'stale' | 'unverified' | 'failed';
 
 export interface PlanJobRollingBinding {

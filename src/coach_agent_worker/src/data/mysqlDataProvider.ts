@@ -304,6 +304,19 @@ export class MySqlDataProvider implements DataProvider {
   /**
    * 区间内活动按 date 升序，`laps` 恒为空（列表查询用，不碰 laps 表）。
    */
+  async getFixedRuns(userId: string, monday: string, day: string) {
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      `SELECT session_index,status,completed_label_id,spec_json FROM scheduled_workout WHERE user_id=? AND week_folder=? AND planned_date=? AND date=? AND workout_id IS NULL AND status IN ('pushed','completed')`,
+      [userId, monday, day, day],
+    );
+    return rows.map((r) => ({
+      index: Number(r.session_index),
+      status: String(r.status),
+      label: r.completed_label_id as string | null,
+      spec: JSON.parse(r.spec_json) as unknown,
+    }));
+  }
+
   async getActivitySummariesByDateRange(userId: string, startDay: string, endDay: string, options?: { excludeStrength?: boolean }): Promise<Activity[]> {
     assertDay(startDay);
     assertDay(endDay);
@@ -315,7 +328,7 @@ export class MySqlDataProvider implements DataProvider {
               a.distance_m, a.duration_s, a.avg_pace_s_km, a.best_km_pace,
               a.max_pace, a.avg_hr, a.max_hr, a.avg_cadence, a.max_cadence,
               a.avg_power, a.max_power, a.avg_step_len_cm, a.ascent_m,
-              a.descent_m, t.training_dose AS stride_dose, a.synced_at, t.computed_at, t.excluded_from_pmc, t.coverage_status AS load_coverage,
+              a.descent_m, t.training_dose AS stride_dose,t.algorithm_version,t.calibration_id, a.synced_at, t.computed_at, t.excluded_from_pmc, t.coverage_status AS load_coverage,
               t.session_class AS stride_session_class, a.temperature,
               a.humidity, a.feels_like, a.wind_speed, a.sport_note, a.sport,
               a.feel, a.feel_note, a.vertical_oscillation_mm, a.ground_contact_time_ms,
@@ -410,7 +423,7 @@ export class MySqlDataProvider implements DataProvider {
               a.distance_m, a.duration_s, a.avg_pace_s_km, a.best_km_pace,
               a.max_pace, a.avg_hr, a.max_hr, a.avg_cadence, a.max_cadence,
               a.avg_power, a.max_power, a.avg_step_len_cm, a.ascent_m,
-              a.descent_m, t.training_dose AS stride_dose, a.synced_at, t.computed_at, t.excluded_from_pmc, t.coverage_status AS load_coverage,
+              a.descent_m, t.training_dose AS stride_dose,t.algorithm_version,t.calibration_id, a.synced_at, t.computed_at, t.excluded_from_pmc, t.coverage_status AS load_coverage,
               t.session_class AS stride_session_class, a.temperature,
               a.humidity, a.feels_like, a.wind_speed, a.sport_note, a.sport,
               a.feel, a.feel_note, a.vertical_oscillation_mm, a.ground_contact_time_ms,
@@ -504,7 +517,7 @@ export class MySqlDataProvider implements DataProvider {
     }
     const [rows] = await this.pool.query<RowDataPacket[]>(
       `SELECT date, training_dose, acute_load, chronic_load, form, load_ratio,
-              coverage_status, computed_at
+              coverage_status, computed_at,algorithm_version,calibration_id
          FROM daily_training_load
         WHERE user_id = ? AND date BETWEEN ? AND ?
         ORDER BY date ASC`,
@@ -1228,7 +1241,13 @@ function rowToActivity(row: RowDataPacket): Activity {
     descentM: (row.descent_m ?? null) as number | null,
     ...(row.synced_at ? { syncedAt: row.synced_at as Date } : {}),
     ...(row.computed_at
-      ? { computedAt: row.computed_at as Date, excludedFromPmc: Boolean(row.excluded_from_pmc), loadCoverage: String(row.load_coverage) }
+      ? {
+          algorithmVersion: Number(row.algorithm_version),
+          calibrationId: row.calibration_id == null ? null : String(row.calibration_id),
+          computedAt: row.computed_at as Date,
+          excludedFromPmc: Boolean(row.excluded_from_pmc),
+          loadCoverage: String(row.load_coverage),
+        }
       : {}),
     strideDose: (row.stride_dose ?? null) as number | null,
     strideSessionClass: (row.stride_session_class ?? null) as string | null,
@@ -1292,7 +1311,13 @@ function hasDistanceSplits(laps: ActivityLap[]): boolean {
 function rowToDailyTrainingLoad(row: RowDataPacket): DailyTrainingLoad {
   return {
     date: row.date as string,
-    ...(row.computed_at ? { computedAt: row.computed_at as Date } : {}),
+    ...(row.computed_at
+      ? {
+          algorithmVersion: Number(row.algorithm_version),
+          calibrationId: row.calibration_id == null ? null : String(row.calibration_id),
+          computedAt: row.computed_at as Date,
+        }
+      : {}),
     trainingDose: row.training_dose as number,
     acuteLoad: (row.acute_load ?? null) as number | null,
     chronicLoad: (row.chronic_load ?? null) as number | null,

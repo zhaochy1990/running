@@ -35,6 +35,7 @@ function scopeOf(overrides: Record<string, unknown> = {}) {
     kind: "block",
     origin: "chat",
     day: DAY,
+    master_row_id: ROW_PLAN_ID,
     master_revision: 1,
     start_week: 3,
     end_week: 4,
@@ -600,6 +601,38 @@ test("a lost write response only reads back and cannot claim delivery", async ()
   h.publish.outcome = async () => {
     h.publish.rows.push(...["2026-08-24", "2026-08-31"].map((d) => ({ ...row(d, "stored-" + d), materialized: true })));
     throw new Error("connection lost");
+  };
+  const result = parse(await createRollingJobHandler(h.deps, NOW)(h.job, heartbeat));
+  assert.equal(result.decision, "no_op");
+  assert.equal(h.publish.publishes.length, 1);
+});
+
+test("S4 a prefix created between final read and POST triggers one suffix-only pass", async () => {
+  const h = harness({ projection: () => completed([3, 4]) });
+  const apply = h.publish.outcome;
+  h.publish.outcome = async (input) => {
+    if (h.publish.publishes.length === 1) {
+      h.publish.rows.push({ ...row("2026-08-24", "other"), materialized: true });
+      return { kind: "exists", weekStart: "2026-08-24", planId: "other", revision: 1 };
+    }
+    return apply(input);
+  };
+  const result = parse(await createRollingJobHandler(h.deps, NOW)(h.job, heartbeat));
+  assert.deepEqual(
+    h.publish.publishes.map((b) => b.weeks.map((w) => (w as WeeklyPlan).week_index)),
+    [[3, 4], [4]],
+  );
+  assert.deepEqual(
+    result.weekly_weeks.map((w: { week_start: string }) => w.week_start),
+    ["2026-08-31"],
+  );
+});
+
+test("S4 a rival suffix does not grant permission to backfill a hole", async () => {
+  const h = harness({ projection: () => completed([3, 4]) });
+  h.publish.outcome = async () => {
+    h.publish.rows.push({ ...row("2026-08-31", "other"), materialized: true });
+    return { kind: "exists", weekStart: "2026-08-31", planId: "other", revision: 1 };
   };
   const result = parse(await createRollingJobHandler(h.deps, NOW)(h.job, heartbeat));
   assert.equal(result.decision, "no_op");

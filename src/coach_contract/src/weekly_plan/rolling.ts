@@ -45,6 +45,7 @@ export const RollingScopeSchema = z
     kind: z.enum(["block", "target_only"]),
     origin: z.enum(["chat", "scan"]),
     day: scopeDay,
+    master_row_id: z.string().min(1),
     master_revision: z.number().int().nonnegative(),
     start_week: z.number().int().positive(),
     end_week: z.number().int().positive(),

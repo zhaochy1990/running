@@ -60,12 +60,12 @@ func newRollingBatchHarness(t *testing.T, jobs map[string]*job.Job) *weeklyPlanH
 }
 
 func rollingTargetScope(day, target string, revision int64) string {
-	return fmt.Sprintf(`{"protocol":1,"kind":"target_only","origin":"chat","day":%q,"master_revision":%d,"start_week":9,"end_week":9,"earliest_date":%q,"week_starts":[%q],"targets":[%q],"omittable":[]}`,
+	return fmt.Sprintf(`{"protocol":1,"kind":"target_only","origin":"chat","day":%q,"master_row_id":"row","master_revision":%d,"start_week":9,"end_week":9,"earliest_date":%q,"week_starts":[%q],"targets":[%q],"omittable":[]}`,
 		day, revision, target, target, target)
 }
 
 func rollingBlockScope() string {
-	return `{"protocol":1,"kind":"block","origin":"scan","day":"2030-01-12","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-07","2030-01-14"],"omittable":["2030-01-07"]}`
+	return `{"protocol":1,"kind":"block","origin":"scan","day":"2030-01-12","master_row_id":"row","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-07","2030-01-14"],"omittable":["2030-01-07"]}`
 }
 
 func rollingJob(scope string, mutate func(*job.Job)) *job.Job {
@@ -100,7 +100,11 @@ func rollingBatchBody(guard, master string, weekNames ...string) string {
 		raw, _ := json.Marshal(rollingWeeklyPlanDoc(weekName))
 		weeks = append(weeks, string(raw))
 	}
-	return fmt.Sprintf(`{%s"master_plan_id":%q,"weeks":[%s]}`, guard, master, strings.Join(weeks, ","))
+	field := "weeks"
+	if strings.Contains(guard, `"mode":"insert_only"`) {
+		field = "rolling_weeks"
+	}
+	return fmt.Sprintf(`{%s"master_plan_id":%q,%q:[%s]}`, guard, master, field, strings.Join(weeks, ","))
 }
 
 func rollingPost(h *weeklyPlanHarness, body string) *httptest.ResponseRecorder {
@@ -177,31 +181,31 @@ func TestInternalBatchApplyInsertOnlyRejectsUntrustedJob(t *testing.T) {
 func TestInternalBatchApplyInsertOnlyRejectsScopesTheContractRejects(t *testing.T) {
 	target := rollingTargetScope("2030-02-23", "2030-02-25", 3)
 	rejected := []string{
-		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-12","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-08","2030-01-14"],"targets":["2030-01-07","2030-01-14"],"omittable":[]}`,
-		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-12","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-14","2030-01-14"],"targets":["2030-01-14"],"omittable":[]}`,
-		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-12","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-14","2030-01-07"],"targets":["2030-01-14"],"omittable":[]}`,
-		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-19","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-20","week_starts":["2030-01-07","2030-01-21"],"targets":["2030-01-07"],"omittable":[]}`,
-		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-12","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-07"],"targets":["2030-01-07"],"omittable":[]}`,
-		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-12","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":[],"targets":[],"omittable":[]}`,
-		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-12","master_revision":3,"start_week":0,"end_week":2,"earliest_date":"2030-01-13","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-07"],"omittable":[]}`,
-		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-12","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-21"],"omittable":[]}`,
-		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-12","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-07","2030-01-07"],"omittable":[]}`,
-		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-12","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-07"],"omittable":["2030-01-14"]}`,
-		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-12","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-11","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-07"],"omittable":[]}`,
-		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-12","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-25","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-07"],"omittable":[]}`,
-		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-12-30","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-07"],"omittable":[]}`,
-		`{"protocol":1,"kind":"block","origin":"cron","day":"2030-01-12","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-07"],"omittable":[]}`,
-		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-02-30","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-07"],"omittable":[]}`,
+		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-12","master_row_id":"row","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-08","2030-01-14"],"targets":["2030-01-07","2030-01-14"],"omittable":[]}`,
+		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-12","master_row_id":"row","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-14","2030-01-14"],"targets":["2030-01-14"],"omittable":[]}`,
+		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-12","master_row_id":"row","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-14","2030-01-07"],"targets":["2030-01-14"],"omittable":[]}`,
+		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-19","master_row_id":"row","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-20","week_starts":["2030-01-07","2030-01-21"],"targets":["2030-01-07"],"omittable":[]}`,
+		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-12","master_row_id":"row","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-07"],"targets":["2030-01-07"],"omittable":[]}`,
+		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-12","master_row_id":"row","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":[],"targets":[],"omittable":[]}`,
+		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-12","master_row_id":"row","master_revision":3,"start_week":0,"end_week":2,"earliest_date":"2030-01-13","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-07"],"omittable":[]}`,
+		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-12","master_row_id":"row","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-21"],"omittable":[]}`,
+		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-12","master_row_id":"row","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-07","2030-01-07"],"omittable":[]}`,
+		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-12","master_row_id":"row","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-07"],"omittable":["2030-01-14"]}`,
+		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-12","master_row_id":"row","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-11","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-07"],"omittable":[]}`,
+		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-12","master_row_id":"row","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-25","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-07"],"omittable":[]}`,
+		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-12-30","master_row_id":"row","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-07"],"omittable":[]}`,
+		`{"protocol":1,"kind":"block","origin":"cron","day":"2030-01-12","master_row_id":"row","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-07"],"omittable":[]}`,
+		`{"protocol":1,"kind":"block","origin":"chat","day":"2030-02-30","master_row_id":"row","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-07"],"omittable":[]}`,
 		strings.Replace(target, `"week_starts":["2030-02-25"],"targets":["2030-02-25"]`, `"week_starts":["2030-02-25","2030-03-04"],"targets":["2030-02-25"],"end_week":10`, 1),
 		strings.Replace(target, `"targets":["2030-02-25"]`, `"targets":[]`, 1),
 		strings.Replace(target, `"omittable":[]`, `"omittable":["2030-02-25"]`, 1),
 		strings.Replace(target, `"earliest_date":"2030-02-25"`, `"earliest_date":"2030-02-26"`, 1),
 		strings.Replace(target, `"origin":"chat"`, `"origin":"scan"`, 1),
 		strings.Replace(target, `"protocol":1`, `"protocol":2`, 1),
-		strings.Replace(target, `"master_revision":3`, `"master_revision":-1`, 1),
-		strings.Replace(target, `"master_revision":3`, `"master_revision":null`, 1),
-		strings.Replace(target, `"master_revision":3`, `"master_revision":1.5`, 1),
-		strings.Replace(target, `"kind":"target_only","origin":"chat","day":"2030-02-23","master_revision":3,"start_week":9,"end_week":9,"earliest_date":"2030-02-25","week_starts":["2030-02-25"],"targets":["2030-02-25"],"omittable":[]`, `"kind":"block","origin":"chat","day":"2030-02-16","master_revision":3,"start_week":9,"end_week":9,"earliest_date":"2030-02-25","week_starts":["2030-02-25"],"targets":["2030-02-25"],"omittable":[]`, 1),
+		strings.Replace(target, `"master_row_id":"row","master_revision":3`, `"master_row_id":"row","master_revision":-1`, 1),
+		strings.Replace(target, `"master_row_id":"row","master_revision":3`, `"master_row_id":"row","master_revision":null`, 1),
+		strings.Replace(target, `"master_row_id":"row","master_revision":3`, `"master_row_id":"row","master_revision":1.5`, 1),
+		strings.Replace(target, `"kind":"target_only","origin":"chat","day":"2030-02-23","master_row_id":"row","master_revision":3,"start_week":9,"end_week":9,"earliest_date":"2030-02-25","week_starts":["2030-02-25"],"targets":["2030-02-25"],"omittable":[]`, `"kind":"block","origin":"chat","day":"2030-02-16","master_row_id":"row","master_revision":3,"start_week":9,"end_week":9,"earliest_date":"2030-02-25","week_starts":["2030-02-25"],"targets":["2030-02-25"],"omittable":[]`, 1),
 		strings.Replace(target, `"day":"2030-02-23"`, `"day":"2030-02-25"`, 1),
 		strings.Replace(target, `"day":"2030-02-23"`, `"day":"2030-02-16"`, 1),
 		strings.Replace(target, `"week_starts":["2030-02-25"]`, `"week_starts":["2030-02-25",1]`, 1),
@@ -400,5 +404,16 @@ func TestInternalBatchApplyInsertOnlyRejectsInvalidWeekBeforeWriting(t *testing.
 	assertRollingRejected(t, "duplicated block week", rollingPost(block, rollingBatchBody(strings.Replace(rollingFullGuard, "2030-02-23", "2030-01-12", 1), rollingTestMaster, "2030-01-14_01-20", "2030-01-14_01-20")), http.StatusUnprocessableEntity, "duplicate_week")
 	if len(h.store.plans) != 0 || len(block.store.plans) != 0 {
 		t.Fatalf("weeks leaked: %+v %+v", h.store.plans, block.store.plans)
+	}
+}
+
+func TestRollingGuardCannotFallBackToReplace(t *testing.T) {
+	for _, mode := range []string{"", `"mode":"replace",`} {
+		h := rollingHarnessFor(t, rollingJob(rollingTargetScope("2030-02-23", "2030-02-25", 3), nil))
+		body := rollingBatchBody(strings.Replace(rollingFullGuard, `"mode":"insert_only",`, mode, 1), rollingTestMaster, "2030-02-25_03-03")
+		resp := rollingPost(h, body)
+		if resp.Code < 400 || len(h.store.plans) != 0 {
+			t.Fatalf("mode %q can replace: %d", mode, resp.Code)
+		}
 	}
 }

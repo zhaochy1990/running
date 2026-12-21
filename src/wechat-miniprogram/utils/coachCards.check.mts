@@ -479,3 +479,4 @@ eq(weeklyJobView(weeklyCard, { ...done, result_json: JSON.stringify({ decision: 
 
 eq(weeklyJobView(weeklyCard,{...rolling('delivered'),status:'done'},{...week,revision:3}).badge,'暂无课表','版本已变化');
 eq(weeklyJobView(weeklyCard,{...rolling('available'),status:'failed'},week).badge,'已有课表','失败后独立核实已有课表');
+eq(weeklyJobView(weeklyCard, rolling('stale')).badge, '计划已更新', '运行中换季');

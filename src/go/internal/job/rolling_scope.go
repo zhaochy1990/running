@@ -25,6 +25,7 @@ type RollingScope struct {
 	Kind           string   `json:"kind"`
 	Origin         string   `json:"origin"`
 	Day            string   `json:"day"`
+	MasterRowID    string   `json:"master_row_id"`
 	MasterRevision *int64   `json:"master_revision"`
 	StartWeek      int      `json:"start_week"`
 	EndWeek        int      `json:"end_week"`
@@ -59,7 +60,7 @@ func rollingUniqueSubset(part []string, whole []string) bool {
 }
 
 func (scope *RollingScope) Valid() bool {
-	if scope.Protocol != RollingScopeProtocol || scope.MasterRevision == nil || *scope.MasterRevision < 0 || scope.StartWeek < 1 {
+	if scope.MasterRowID == "" || scope.Protocol != RollingScopeProtocol || scope.MasterRevision == nil || *scope.MasterRevision < 0 || scope.StartWeek < 1 {
 		return false
 	}
 	if scope.EndWeek < scope.StartWeek || len(scope.WeekStarts) != scope.EndWeek-scope.StartWeek+1 {

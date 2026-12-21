@@ -125,7 +125,7 @@ test("a request that carries a frozen scope is refused before it reaches the que
     kind: "target_only",
     origin: "chat",
     day: "2030-02-23",
-    master_revision: 3,
+    master_row_id:"row",master_revision: 3,
     start_week: 9,
     end_week: 9,
     earliest_date: "2030-02-25",

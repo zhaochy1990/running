@@ -2,7 +2,7 @@ package job
 
 import "testing"
 
-const closableRollingInput = `{"request_id":"req-01","master_plan_id":"937f592a-9354-4ee4-8a5c-5b2593511001","as_of":"2030-02-23T12:00:00Z","scope":{"protocol":1,"kind":"target_only","origin":"chat","day":"2030-02-23","master_revision":3,"start_week":9,"end_week":9,"earliest_date":"2030-02-25","week_starts":["2030-02-25"],"targets":["2030-02-25"],"omittable":[]}}`
+const closableRollingInput = `{"request_id":"req-01","master_plan_id":"937f592a-9354-4ee4-8a5c-5b2593511001","as_of":"2030-02-23T12:00:00Z","scope":{"protocol":1,"kind":"target_only","origin":"chat","day":"2030-02-23","master_row_id":"row","master_revision":3,"start_week":9,"end_week":9,"earliest_date":"2030-02-25","week_starts":["2030-02-25"],"targets":["2030-02-25"],"omittable":[]}}`
 
 func TestIsClosableRollingRequest(t *testing.T) {
 	cases := []struct {
@@ -37,12 +37,12 @@ func TestDecodeRollingRequestSeparatesScopeFromMasterPlan(t *testing.T) {
 	if scope.Covers([]string{"2030-02-25", "2030-03-04"}) || scope.Covers([]string{"2030-03-04"}) || scope.Covers(nil) {
 		t.Fatalf("target_only covers exactly its target week")
 	}
-	masterPlanID, scope, ok = DecodeRollingRequest(`{"request_id":"r","scope":{"protocol":1,"kind":"block","origin":"scan","day":"2030-01-12","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-07","2030-01-14"],"omittable":["2030-01-07"],"spoof":true}}`)
+	masterPlanID, scope, ok = DecodeRollingRequest(`{"request_id":"r","scope":{"protocol":1,"kind":"block","origin":"scan","day":"2030-01-12","master_row_id":"row","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-07","2030-01-14"],"omittable":["2030-01-07"],"spoof":true}}`)
 	if ok || scope != nil || masterPlanID != "" {
 		t.Fatalf("unknown scope fields must be rejected: ok=%v scope=%+v", ok, scope)
 	}
 
-	block := `{"request_id":"r","master_plan_id":"m-1","scope":{"protocol":1,"kind":"block","origin":"scan","day":"2030-01-12","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-07","2030-01-14"],"omittable":["2030-01-07"]}}`
+	block := `{"request_id":"r","master_plan_id":"m-1","scope":{"protocol":1,"kind":"block","origin":"scan","day":"2030-01-12","master_row_id":"row","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-07","2030-01-14"],"omittable":["2030-01-07"]}}`
 	masterPlanID, scope, ok = DecodeRollingRequest(block)
 	if !ok || masterPlanID != "m-1" || scope == nil || scope.Kind != RollingScopeKindBlock || !scope.Covers([]string{"2030-01-14"}) || !scope.Covers([]string{"2030-01-07", "2030-01-14"}) {
 		t.Fatalf("block scope decoded master=%q scope=%+v ok=%v", masterPlanID, scope, ok)

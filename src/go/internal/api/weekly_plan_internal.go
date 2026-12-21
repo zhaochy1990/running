@@ -23,7 +23,8 @@ import (
 
 type batchApplyWeeklyPlansRequest struct {
 	MasterPlanID           string                      `json:"master_plan_id" binding:"required"`
-	Weeks                  []map[string]any            `json:"weeks" binding:"required"`
+	Weeks                  []map[string]any            `json:"weeks"`
+	RollingWeeks           []map[string]any            `json:"rolling_weeks"`
 	Mode                   string                      `json:"mode"`
 	Protocol               int                         `json:"protocol"`
 	JobID                  string                      `json:"job_id"`
@@ -49,12 +50,13 @@ type batchApplyWeeklyPlansResponse struct {
 }
 
 type internalWeekRowResponse struct {
-	Materialized bool      `json:"materialized"`
-	CreatedAt    time.Time `json:"created_at"`
-	WeekStart    string    `json:"week_start"`
-	MasterPlanID *string   `json:"master_plan_id"`
-	PlanID       string    `json:"plan_id"`
-	Revision     int64     `json:"revision"`
+	OmittedPrevious bool      `json:"omitted_previous,omitempty"`
+	Materialized    bool      `json:"materialized"`
+	CreatedAt       time.Time `json:"created_at"`
+	WeekStart       string    `json:"week_start"`
+	MasterPlanID    *string   `json:"master_plan_id"`
+	PlanID          string    `json:"plan_id"`
+	Revision        int64     `json:"revision"`
 }
 
 type listInternalWeeksResponse struct {
@@ -125,6 +127,13 @@ func (w *weeklyPlanRoutes) batchApply(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusBadRequest, errorResponse{Error: "invalid_master_plan"})
 		return
+	}
+	if body.Mode == rollingApplyModeInsertOnly {
+		if body.Weeks != nil {
+			c.JSON(http.StatusBadRequest, errorResponse{Error: "invalid request body"})
+			return
+		}
+		body.Weeks = body.RollingWeeks
 	}
 	if len(body.Weeks) == 0 {
 		c.JSON(http.StatusBadRequest, errorResponse{Error: "empty_weeks"})
@@ -310,6 +319,25 @@ func (w *weeklyPlanRoutes) listInternalWeeks(c *gin.Context) {
 		})
 	}
 	sort.Slice(weeks, func(i, j int) bool { return weeks[i].WeekStart < weeks[j].WeekStart })
+	for i := 1; i < len(weeks); i++ {
+		prev, _ := job.ParseRollingDay(weeks[i-1].WeekStart)
+		if prev.AddDate(0, 0, 14).Format(time.DateOnly) != weeks[i].WeekStart {
+			continue
+		}
+		if reader, ok := w.store.(interface {
+			VerifiedOmissions(context.Context, string, []storage.WeeklyPlan) (map[string]bool, error)
+		}); ok {
+			proof, err := reader.VerifiedOmissions(c.Request.Context(), userID, plans)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, errorResponse{Error: "internal error"})
+				return
+			}
+			for k := range weeks {
+				weeks[k].OmittedPrevious = weeks[k].Materialized && proof[weeks[k].PlanID]
+			}
+		}
+		break
+	}
 	result := listInternalWeeksResponse{Weeks: weeks, Protocol: job.RollingScopeProtocol, InsertOnlySupported: w.jobs != nil}
 	if id := c.Query("rolling_job_id"); id != "" && w.jobs != nil {
 		reader, ok := w.store.(interface {

@@ -53,7 +53,7 @@ test("a boundary scan freezes the next block with scan origin and tomorrow as th
     kind: "block",
     origin: "scan",
     day: "2026-09-14",
-    master_revision: 4,
+    master_row_id:ROW_PLAN_ID,master_revision: 4,
     start_week: 7,
     end_week: 10,
     earliest_date: "2026-09-15",

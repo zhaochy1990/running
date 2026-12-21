@@ -2,7 +2,12 @@ package storage
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"github.com/go-sql-driver/mysql"
+	"github.com/zhaochy1990/stride/internal/job"
+	"gorm.io/gorm"
 	"testing"
 	"time"
 
@@ -32,6 +37,46 @@ func rollingGuardFor(revision int64, day string) RollingPublishGuard {
 	return RollingPublishGuard{ExpectedMasterRevision: &revision, ExpectedDay: day}
 }
 
+func rollingDate(offset int) string {
+	return timefmt.ShanghaiWeekStart(time.Now()).AddDate(0, 0, offset).Format(time.DateOnly)
+}
+
+func claimedGuard(t *testing.T, st *Store, uid, master string, guard RollingPublishGuard) RollingPublishGuard {
+	t.Helper()
+	ctx := context.Background()
+	for _, migrate := range []func(context.Context) error{st.AutoMigrateWatch, st.AutoMigrateOnboardingSync, st.AutoMigrateScheduledWorkout} {
+		if err := migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	active, err := st.GetCurrentMasterPlan(ctx, uid)
+	if err != nil || active == nil {
+		t.Fatal(err)
+	}
+	content := fmt.Sprintf(`{"master_plan_id":%q,"start_date":%q,"end_date":%q}`, master, rollingDate(0), rollingDate(20))
+	if err := st.db.Model(&MasterPlan{}).Where("plan_id=?", active.PlanID).Update("content", content).Error; err != nil {
+		t.Fatal(err)
+	}
+	targets := []string{rollingDate(7), rollingDate(14)}
+	scope := job.RollingScope{Protocol: 1, Kind: "block", Origin: "chat", Day: timefmt.ShanghaiDayStr(time.Now()), MasterRowID: active.PlanID, MasterRevision: active.Revision, StartWeek: 2, EndWeek: 3, EarliestDate: targets[0], WeekStarts: targets, Targets: targets, Omittable: []string{}}
+	if !scope.Valid() {
+		t.Fatal("invalid fixture scope")
+	}
+	raw, err := json.Marshal(map[string]any{"master_plan_id": master, "scope": scope})
+	if err != nil {
+		t.Fatal(err)
+	}
+	guard.JobID, guard.ClaimAttempt, guard.InputJSON = uuid.NewString(), 1, string(raw)
+	if err := st.db.Create(&jobModel{ID: guard.JobID, UserID: &uid, Type: job.RollingJobType, Status: "running", Attempts: 1, InputJSON: string(raw), CreatedAt: time.Now(), UpdatedAt: time.Now()}).Error; err != nil {
+		t.Fatal(err)
+	}
+	guard.ExpectedInputs, err = st.RollingInputs(ctx, uid, &scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return guard
+}
+
 func rollingWeek(weekStart string) WeeklyPlanBatchItem {
 	return WeeklyPlanBatchItem{WeekStart: weekStart, Content: batchWeeklyContent(weekStart, weekStart, "滚动周")}
 }
@@ -42,14 +87,14 @@ func TestApplyRollingWeeklyPlansInsertsOnlyMissingWeeks(t *testing.T) {
 	uid, master, revision := rollingGuardFixture(t, st)
 	guard := rollingGuardFor(revision, timefmt.ShanghaiDayStr(time.Now()))
 
-	applied, err := st.ApplyRollingWeeklyPlans(ctx, uid, []WeeklyPlanBatchItem{rollingWeek("2026-04-06"), rollingWeek("2026-04-13")}, master, guard)
+	applied, err := st.ApplyRollingWeeklyPlans(ctx, uid, []WeeklyPlanBatchItem{rollingWeek(rollingDate(7)), rollingWeek(rollingDate(14))}, master, claimedGuard(t, st, uid, master, guard))
 	if err != nil {
 		t.Fatalf("apply: %v", err)
 	}
 	if len(applied) != 2 || applied[0].Revision != 1 || applied[1].Revision != 1 || applied[0].Replaced || applied[1].Replaced {
 		t.Fatalf("applied=%+v", applied)
 	}
-	plan, err := st.GetActiveWeeklyPlan(ctx, uid, "2026-04-13")
+	plan, err := st.GetActiveWeeklyPlan(ctx, uid, rollingDate(14))
 	if err != nil || plan == nil || plan.PlanID != applied[1].PlanID || plan.MasterPlanID == nil || *plan.MasterPlanID != master {
 		t.Fatalf("stored week=%+v err=%v", plan, err)
 	}
@@ -59,21 +104,21 @@ func TestApplyRollingWeeklyPlansRejectsExistingWeekEvenWithReplacement(t *testin
 	st := openTestStore(t)
 	ctx := context.Background()
 	uid, master, revision := rollingGuardFixture(t, st)
-	existing := seedBatchWeek(t, st, uid, master, "2026-04-06", "2026-04-06", "已发布周")
+	existing := seedBatchWeek(t, st, uid, master, rollingDate(7), rollingDate(7), "已发布周")
 	guard := rollingGuardFor(revision, timefmt.ShanghaiDayStr(time.Now()))
 	items := []WeeklyPlanBatchItem{
-		{WeekStart: "2026-04-06", Content: batchWeeklyContent("2026-04-06", "2026-04-07", "试图替换"), Replacement: &WeeklyPlanReplacement{PlanID: existing.PlanID, Revision: existing.Revision}},
-		rollingWeek("2026-04-13"),
+		{WeekStart: rollingDate(7), Content: batchWeeklyContent(rollingDate(7), rollingDate(8), "试图替换"), Replacement: &WeeklyPlanReplacement{PlanID: existing.PlanID, Revision: existing.Revision}},
+		rollingWeek(rollingDate(14)),
 	}
 
-	if _, err := st.ApplyRollingWeeklyPlans(ctx, uid, items, master, guard); !errors.Is(err, ErrWeeklyPlanExists) {
+	if _, err := st.ApplyRollingWeeklyPlans(ctx, uid, items, master, claimedGuard(t, st, uid, master, guard)); !errors.Is(err, ErrWeeklyPlanExists) {
 		t.Fatalf("err=%v want ErrWeeklyPlanExists", err)
 	}
-	after, err := st.GetActiveWeeklyPlan(ctx, uid, "2026-04-06")
+	after, err := st.GetActiveWeeklyPlan(ctx, uid, rollingDate(7))
 	if err != nil || after == nil || after.PlanID != existing.PlanID || after.Revision != existing.Revision || after.Content != existing.Content {
 		t.Fatalf("existing week changed: %+v err=%v", after, err)
 	}
-	leaked, err := st.GetActiveWeeklyPlan(ctx, uid, "2026-04-13")
+	leaked, err := st.GetActiveWeeklyPlan(ctx, uid, rollingDate(14))
 	if err != nil || leaked != nil {
 		t.Fatalf("later week leaked after rollback: %+v err=%v", leaked, err)
 	}
@@ -91,18 +136,18 @@ func TestApplyRollingWeeklyPlansRejectsStaleGuardInputs(t *testing.T) {
 		{"revision advanced", func(revision int64) RollingPublishGuard { return rollingGuardFor(revision+1, today) }, ErrMasterPlanRevisionChanged},
 		{"day changed", func(revision int64) RollingPublishGuard { return rollingGuardFor(revision, "2000-01-01") }, ErrWeeklyPlanDayChanged},
 		{"boundary absent but present", func(revision int64) RollingPublishGuard {
-			return RollingPublishGuard{ExpectedMasterRevision: &revision, ExpectedDay: today, Boundary: []WeeklyPlanBoundaryExpectation{{WeekStart: "2026-03-30"}}}
+			return RollingPublishGuard{ExpectedMasterRevision: &revision, ExpectedDay: today, Boundary: []WeeklyPlanBoundaryExpectation{{WeekStart: rollingDate(0)}}}
 		}, ErrWeeklyPlanBoundaryChanged},
 	}
 	for index, testCase := range cases {
 		uid, master, revision := rollingGuardFixture(t, st)
 		if index == 2 {
-			seedBatchWeek(t, st, uid, master, "2026-03-30", "2026-03-30", "并发写入的边界周")
+			seedBatchWeek(t, st, uid, master, rollingDate(0), rollingDate(0), "并发写入的边界周")
 		}
-		if _, err := st.ApplyRollingWeeklyPlans(ctx, uid, []WeeklyPlanBatchItem{rollingWeek("2026-04-06")}, master, testCase.guard(revision)); !errors.Is(err, testCase.want) {
+		if _, err := st.ApplyRollingWeeklyPlans(ctx, uid, []WeeklyPlanBatchItem{rollingWeek(rollingDate(7))}, master, claimedGuard(t, st, uid, master, testCase.guard(revision))); !errors.Is(err, testCase.want) {
 			t.Fatalf("%s: err=%v want %v", testCase.name, err, testCase.want)
 		}
-		if plan, err := st.GetActiveWeeklyPlan(ctx, uid, "2026-04-06"); err != nil || plan != nil {
+		if plan, err := st.GetActiveWeeklyPlan(ctx, uid, rollingDate(7)); err != nil || plan != nil {
 			t.Fatalf("%s: week leaked: %+v err=%v", testCase.name, plan, err)
 		}
 	}
@@ -113,18 +158,18 @@ func TestApplyRollingWeeklyPlansVerifiesBoundaryIdentity(t *testing.T) {
 	ctx := context.Background()
 	today := timefmt.ShanghaiDayStr(time.Now())
 	uid, master, revision := rollingGuardFixture(t, st)
-	boundary := seedBatchWeek(t, st, uid, master, "2026-03-30", "2026-03-30", "边界周")
-	items := []WeeklyPlanBatchItem{rollingWeek("2026-04-06")}
+	boundary := seedBatchWeek(t, st, uid, master, rollingDate(0), rollingDate(0), "边界周")
+	items := []WeeklyPlanBatchItem{rollingWeek(rollingDate(7))}
 
-	matching := RollingPublishGuard{ExpectedMasterRevision: &revision, ExpectedDay: today, Boundary: []WeeklyPlanBoundaryExpectation{{WeekStart: "2026-03-30", PlanID: boundary.PlanID, Revision: boundary.Revision}}}
-	if _, err := st.ApplyRollingWeeklyPlans(ctx, uid, items, master, matching); err != nil {
+	matching := RollingPublishGuard{ExpectedMasterRevision: &revision, ExpectedDay: today, Boundary: []WeeklyPlanBoundaryExpectation{{WeekStart: rollingDate(0), PlanID: boundary.PlanID, Revision: boundary.Revision}}}
+	if _, err := st.ApplyRollingWeeklyPlans(ctx, uid, items, master, claimedGuard(t, st, uid, master, matching)); err != nil {
 		t.Fatalf("matching boundary rejected: %v", err)
 	}
 
 	uid, master, revision = rollingGuardFixture(t, st)
-	replaced := seedBatchWeek(t, st, uid, master, "2026-03-30", "2026-03-30", "第一版")
-	stale := RollingPublishGuard{ExpectedMasterRevision: &revision, ExpectedDay: today, Boundary: []WeeklyPlanBoundaryExpectation{{WeekStart: "2026-03-30", PlanID: replaced.PlanID, Revision: replaced.Revision + 1}}}
-	if _, err := st.ApplyRollingWeeklyPlans(ctx, uid, items, master, stale); !errors.Is(err, ErrWeeklyPlanBoundaryChanged) {
+	replaced := seedBatchWeek(t, st, uid, master, rollingDate(0), rollingDate(0), "第一版")
+	stale := RollingPublishGuard{ExpectedMasterRevision: &revision, ExpectedDay: today, Boundary: []WeeklyPlanBoundaryExpectation{{WeekStart: rollingDate(0), PlanID: replaced.PlanID, Revision: replaced.Revision + 1}}}
+	if _, err := st.ApplyRollingWeeklyPlans(ctx, uid, items, master, claimedGuard(t, st, uid, master, stale)); !errors.Is(err, ErrWeeklyPlanBoundaryChanged) {
 		t.Fatalf("stale boundary err=%v want ErrWeeklyPlanBoundaryChanged", err)
 	}
 }
@@ -137,10 +182,51 @@ func TestApplyRollingWeeklyPlansRejectsActiveInjuryState(t *testing.T) {
 		t.Fatalf("enter injury: %v", err)
 	}
 	guard := rollingGuardFor(revision, timefmt.ShanghaiDayStr(time.Now()))
-	if _, err := st.ApplyRollingWeeklyPlans(ctx, uid, []WeeklyPlanBatchItem{rollingWeek("2026-04-06")}, master, guard); !errors.Is(err, ErrRollingInjuryStateActive) {
+	if _, err := st.ApplyRollingWeeklyPlans(ctx, uid, []WeeklyPlanBatchItem{rollingWeek(rollingDate(7))}, master, claimedGuard(t, st, uid, master, guard)); !errors.Is(err, ErrRollingInjuryStateActive) {
 		t.Fatalf("err=%v want ErrRollingInjuryStateActive", err)
 	}
-	if plan, err := st.GetActiveWeeklyPlan(ctx, uid, "2026-04-06"); err != nil || plan != nil {
+	if plan, err := st.GetActiveWeeklyPlan(ctx, uid, rollingDate(7)); err != nil || plan != nil {
 		t.Fatalf("week leaked behind injury state: %+v err=%v", plan, err)
+	}
+}
+
+func TestRollingRequiresFullGuard(t *testing.T) {
+	st := openTestStore(t)
+	uid, master, revision := rollingGuardFixture(t, st)
+	guard := rollingGuardFor(revision, timefmt.ShanghaiDayStr(time.Now()))
+	if _, err := st.ApplyRollingWeeklyPlans(context.Background(), uid, []WeeklyPlanBatchItem{rollingWeek(rollingDate(7))}, master, guard); !errors.Is(err, ErrWeeklyPlanBoundaryChanged) {
+		t.Fatalf("empty job guard: %v", err)
+	}
+}
+
+func TestApplyRollingWeeklyPlansClaimAndRetry(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	uid, master, revision := rollingGuardFixture(t, st)
+	guard := claimedGuard(t, st, uid, master, rollingGuardFor(revision, timefmt.ShanghaiDayStr(time.Now())))
+	items := []WeeklyPlanBatchItem{rollingWeek(rollingDate(7)), rollingWeek(rollingDate(14))}
+	for _, mutate := range []func(*RollingPublishGuard){func(g *RollingPublishGuard) { g.ClaimAttempt++ }, func(g *RollingPublishGuard) { g.ExpectedInputs += "stale" }} {
+		bad := guard
+		mutate(&bad)
+		if _, err := st.ApplyRollingWeeklyPlans(ctx, uid, items, master, bad); !errors.Is(err, ErrWeeklyPlanBoundaryChanged) {
+			t.Fatalf("stale: %v", err)
+		}
+	}
+	count := 0
+	cb := st.db.Callback().Create()
+	if err := cb.Before("gorm:create").Register("test:rolling", func(tx *gorm.DB) {
+		if tx.Statement.Table == "weekly_plan" {
+			count++
+			if count == 2 {
+				tx.AddError(&mysql.MySQLError{Number: 1213})
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer cb.Remove("test:rolling")
+	result, err := st.ApplyRollingWeeklyPlans(ctx, uid, items, master, guard)
+	if err != nil || count != 4 || len(result) != 2 || result[0].Revision != 1 || result[1].Revision != 1 {
+		t.Fatalf("count=%d result=%v err=%v", count, result, err)
 	}
 }

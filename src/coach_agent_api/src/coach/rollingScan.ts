@@ -31,7 +31,7 @@ import {
 import { type InjuryStateRow, rollingMasterIdOf, type WeeklyPlanWeekRow, weeklyMaxWeek } from "@stride/coach-agent-worker";
 import { getLogger } from "@stride/common";
 import { addDays, mondayOnOrBefore, type RollingScope, RollingScopeSchema, shanghaiDay, type WeeklyPlan } from "@stride/contract";
-import { blockKeyOf, blockScopeOf, hasPublicationHole, residualWeekOmittable, type ScopePlanFacts } from "./rollingScope.js";
+import { blockKeyOf, blockScopeOf, hasPublicationHole, type ScopePlanFacts } from "./rollingScope.js";
 
 const logger = getLogger("coachApi:rollingScan");
 
@@ -183,11 +183,7 @@ export function judgeUserScan(args: { plan: ScanPlanRef; context: ScanUserContex
   });
   let rollingWindow: RollingWindow | null = null;
   let rollingNote = "";
-  const hole = hasPublicationHole(
-    context.weeklyRows.map((w) => w.week_start),
-    master.planStartMonday,
-    currentWeek + 1,
-  );
+  const hole = hasPublicationHole(context.weeklyRows, master.planStartMonday, currentWeek + 1);
   const openWindow =
     !hole && windowDecision.kind === "window" && addDays(asOfDay, 1) <= addDays(addDays(master.planStartMonday, (windowDecision.window.endWeek - 1) * 7), 6)
       ? windowDecision.window
@@ -278,18 +274,14 @@ export function scanScopeOf(
   asOf: string,
 ): RollingScope {
   const asOfDay = shanghaiDay(asOf);
-  const unavailable = master.availability.detail?.unavailable_days;
+
   const facts: ScopePlanFacts = {
     planStartMonday: master.planStartMonday,
     masterPlanId: masterId,
     revision: plan.revision,
-    unavailableDays: unavailable,
+    masterRowId: plan.planId,
   };
-  const residualOmittable =
-    rollingWindow.startWeek <= currentWeek &&
-    currentWeek <= rollingWindow.endWeek &&
-    residualWeekOmittable({ day: asOfDay, weekMonday: addDays(master.planStartMonday, (currentWeek - 1) * 7), unavailableDays: facts.unavailableDays });
-  const scope = blockScopeOf({ facts, origin: "scan", day: asOfDay, window: rollingWindow, omittableWeeks: residualOmittable ? [currentWeek] : [] });
+  const scope = blockScopeOf({ facts, origin: "scan", day: asOfDay, window: rollingWindow });
   if (rollingWindow.startWeek === currentWeek && mondaySlotOpen(master.availability.detail, asOf)) scope.earliest_date = asOfDay;
   return RollingScopeSchema.parse(scope);
 }

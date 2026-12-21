@@ -1206,7 +1206,7 @@ test("本周和下周排课经 Gateway 读取已激活半马计划，和夜检�
   assert.deepEqual(status.card, card);
   assert.deepEqual((await send("carry", "嗯，目标没变，你给我生成")).card, card);
   assert.equal(jobs.length, 1, "carry-over reads the bound job and never adds another");
-  assert.equal(stack.gateway.calls.length, readsBeforeStatus, "a bound follow-up reads the job, not the plan");
+  assert.equal(stack.gateway.calls.length, readsBeforeStatus + 2, "each follow-up verifies the active plan");
   assert.equal(stack.llmRequests.length, llmBeforeStatus, "a bound follow-up never reaches the intent model");
   assert.deepEqual((await send("week3", "请帮我安排下周训练计划")).card, card);
   assert.equal(jobs.length, 1);
@@ -1221,7 +1221,7 @@ test("本周和下周排课经 Gateway 读取已激活半马计划，和夜检�
   );
   assert.equal(stack.llmRequests.length, llmBeforeUnbound, "an unbound carry-over is answered without the intent model");
   assert.equal(jobs.length, 1);
-  assert.equal(stack.gateway.calls.length, readsBeforeStatus + 2);
+  assert.equal(stack.gateway.calls.length, readsBeforeStatus + 4);
   stack.gateway.weeklyPlan = { sessions: [] };
   assert.match(String((await send("exists")).message), /已有课表/);
   stack.gateway.weeklyPlan = null;

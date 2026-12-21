@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -13,7 +14,7 @@ func TestRollingInputRangeSerializesDailyWriter(t *testing.T) {
 	st := openTestStore(t)
 	ctx := context.Background()
 	uid, _, _ := rollingGuardFixture(t, st)
-	for _, migrate := range []func(context.Context) error{st.AutoMigrateWatch, st.AutoMigrateOnboardingSync} {
+	for _, migrate := range []func(context.Context) error{st.AutoMigrateWatch, st.AutoMigrateOnboardingSync, st.AutoMigrateScheduledWorkout} {
 		if err := migrate(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -89,4 +90,28 @@ func TestRollingInputRangeSerializesDailyWriter(t *testing.T) {
 	})
 	assertBlocked("move workout", func() error { return st.UpdateCustomWorkoutDate(ctx, uid, workout.WorkoutID, "2030-01-16") })
 	assertBlocked("archive workout", func() error { _, err := st.ArchiveCustomWorkout(ctx, uid, workout.WorkoutID); return err })
+}
+
+func TestRollingOmissionRequiresMatchingReceipt(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	uid, master, rev := rollingGuardFixture(t, st)
+	scope := job.RollingScope{Protocol: 1, Kind: "target_only", Origin: "chat", Day: "2030-02-23", MasterRowID: master, MasterRevision: &rev, StartWeek: 9, EndWeek: 9, EarliestDate: "2030-02-25", WeekStarts: []string{"2030-02-25"}, Targets: []string{"2030-02-25"}, Omittable: []string{}}
+	raw, err := json.Marshal(map[string]any{"master_plan_id": master, "scope": scope})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := json.Marshal(map[string]any{"decision": "completed", "publish_verified": true, "master_plan_id": master, "master_revision": rev, "omitted_weeks": []string{"2030-02-18"}, "weekly_weeks": []map[string]any{{"plan_id": "next", "revision": 1, "week_start": "2030-02-25"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.db.Create(&jobModel{ID: uid, UserID: &uid, Type: job.RollingJobType, Status: "done", Attempts: 1, InputJSON: string(raw), ResultJSON: string(result), CreatedAt: time.Now(), UpdatedAt: time.Now()}).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, revision := range []int64{1, 2} {
+		proof, err := st.VerifiedOmissions(ctx, uid, []WeeklyPlan{{PlanID: "next", MasterPlanID: &master, WeekStart: "2030-02-25", Revision: revision}})
+		if err != nil || proof["next"] != (revision == 1) {
+			t.Fatalf("revision %d proof %v err %v", revision, proof, err)
+		}
+	}
 }

@@ -18,7 +18,7 @@ const SCOPE = {
   kind: "target_only",
   origin: "chat",
   day: DAY,
-  master_revision: 3,
+  master_row_id:ROW_PLAN_ID,master_revision: 3,
   start_week: 3,
   end_week: 3,
   earliest_date: WEEK,
@@ -205,7 +205,7 @@ test("an unverified scoped result withholds the master plan id for clients that 
 
   const legacy = rollingJob("done", { resultJson: noOp, inputJson: JSON.stringify({ request_id: "r", master_plan_id: MASTER_ID }) });
   const old = await poll(harness({ job: legacy }), "");
-  assert.equal(old.body.result_json, noOp, "a job without a scope keeps its stored result");
+  assert.deepEqual(JSON.parse(old.body.result_json),projected);
   assert.equal(old.body.rolling, undefined);
 });
 
@@ -249,4 +249,12 @@ test("parallel polls isolate the owner and recover an available week after lost 
   assert.equal(failed.body.rolling.state,"available");
   assert.equal(wrong.body.rolling.state,"available");
   assert.equal(JSON.parse(wrong.body.result_json).master_plan_id,undefined);
+});
+
+test("S11 unbound rolling completions cannot expose legacy delivery identity",async()=>{
+ for(const decision of ["completed","no_op"]){
+ const job=rollingJob("done",{inputJson:"{}",resultJson:JSON.stringify({master_plan_id:MASTER_ID,decision})});
+ const {body}=await poll(harness({job}),"");
+ assert.equal(JSON.parse(body.result_json).master_plan_id,undefined);
+ }
 });

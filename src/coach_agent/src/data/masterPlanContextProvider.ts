@@ -22,7 +22,7 @@ import { explainSyncCoverage } from "./syncCoverage.js";
 
 const logger = getLogger("coachAgent:masterPlanContext");
 
-type ContextStore = Partial<Pick<DataProvider, "getActivitySummariesByDateRange">> &
+type ContextStore = Partial<Pick<DataProvider, "getActivitySummariesByDateRange" | "getFixedRuns">> &
   Pick<
     DataProvider,
     | "getUserProfile"
@@ -55,12 +55,15 @@ export class DataProviderMasterPlanContextProvider implements MasterPlanContextP
   }
 
   async loadRollingFacts(userId: string, startDay: string, endDay: string) {
-    const [activities, loads, coverage] = await Promise.all([
+    const [activities, loads, coverage, fixed, current] = await Promise.all([
       this.store.getActivitySummariesByDateRange?.(userId, startDay, endDay) ?? this.store.getActivitiesByDateRange(userId, startDay, endDay),
       this.store.getDailyTrainingLoadByDateRange(userId, addDays(monday(endDay), -28), endDay),
       this.store.getSyncCoverage(userId),
+      this.store.getFixedRuns?.(userId, monday(endDay), endDay) ?? [],
+      this.store.getActivitiesByDateRange(userId, monday(endDay), endDay),
     ]);
-    return { activities, loads, coverage };
+    const detailed = new Map(current.map((a) => [a.labelId, a.laps]));
+    return { activities: activities.map((a) => ({ ...a, laps: detailed.get(a.labelId) ?? [] })), loads, coverage, fixed };
   }
 
   async loadSnapshot(userId: string, asOf = new Date().toISOString()): Promise<ContextSnapshot> {

@@ -9,7 +9,7 @@ import (
 	"github.com/zhaochy1990/stride/internal/job"
 )
 
-const unclaimedScopedInput = `{"request_id":"req-01","master_plan_id":"937f592a-9354-4ee4-8a5c-5b2593511001","scope":{"protocol":1,"kind":"target_only","origin":"chat","day":"2030-02-23","master_revision":3,"start_week":9,"end_week":9,"earliest_date":"2030-02-25","week_starts":["2030-02-25"],"targets":["2030-02-25"],"omittable":[]}}`
+const unclaimedScopedInput = `{"request_id":"req-01","master_plan_id":"937f592a-9354-4ee4-8a5c-5b2593511001","scope":{"protocol":1,"kind":"target_only","origin":"chat","day":"2030-02-23","master_row_id":"row","master_revision":3,"start_week":9,"end_week":9,"earliest_date":"2030-02-25","week_starts":["2030-02-25"],"targets":["2030-02-25"],"omittable":[]}}`
 
 func seedUnclaimed(t *testing.T, h *harness, rows ...*job.Job) {
 	t.Helper()

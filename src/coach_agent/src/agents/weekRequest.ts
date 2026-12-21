@@ -3,12 +3,15 @@ import { mondayOnOrBefore } from "@stride/contract";
 
 export type WeekTarget = "本周" | "下周";
 
-export type WeekRequestMode = "generate" | "status";
+export type WeekRequestMode = "generate" | "status" | "retry" | "carry_over";
 
 export interface WeekRequestBinding {
   target: WeekTarget;
   day: string;
   weekStart: string;
+  masterRowId?: string;
+  masterId?: string;
+  revision?: number;
   jobId?: string;
   ambiguous?: boolean;
 }
@@ -72,9 +75,16 @@ export function weekRequestOfMessage(message: BaseMessage): WeekRequestBinding |
   const kwargs = (message as { additional_kwargs?: Record<string, unknown> }).additional_kwargs;
   const binding = kwargs?.[WEEK_REQUEST_KEY];
   if (typeof binding !== "object" || binding === null) return null;
-  const { target, day, weekStart, jobId, ambiguous } = binding as Partial<WeekRequestBinding>;
+  const { target, day, weekStart, jobId, ambiguous, masterRowId, masterId, revision } = binding as Partial<WeekRequestBinding>;
   if ((target !== "本周" && target !== "下周") || typeof day !== "string" || typeof weekStart !== "string") return null;
-  return { target, day, weekStart, ...(typeof jobId === "string" ? { jobId } : {}), ...(ambiguous === true ? { ambiguous: true } : {}) };
+  return {
+    target,
+    day,
+    weekStart,
+    ...(typeof masterRowId === "string" && typeof masterId === "string" && typeof revision === "number" ? { masterRowId, masterId, revision } : {}),
+    ...(typeof jobId === "string" ? { jobId } : {}),
+    ...(ambiguous === true ? { ambiguous: true } : {}),
+  };
 }
 
 export function weekRequestKwargs(binding: WeekRequestBinding, card?: WeekJobCard): Record<string, unknown> {

@@ -8,7 +8,7 @@ import (
 	"github.com/zhaochy1990/stride/internal/job"
 )
 
-const unclaimedRollingInput = `{"request_id":"req-01","master_plan_id":"937f592a-9354-4ee4-8a5c-5b2593511001","as_of":"2030-01-12T12:00:00Z","scope":{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-12","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-07","2030-01-14"],"omittable":["2030-01-07"]}}`
+const unclaimedRollingInput = `{"request_id":"req-01","master_plan_id":"937f592a-9354-4ee4-8a5c-5b2593511001","as_of":"2030-01-12T12:00:00Z","scope":{"protocol":1,"kind":"block","origin":"chat","day":"2030-01-12","master_row_id":"row","master_revision":3,"start_week":2,"end_week":3,"earliest_date":"2030-01-13","week_starts":["2030-01-07","2030-01-14"],"targets":["2030-01-07","2030-01-14"],"omittable":["2030-01-07"]}}`
 
 type unclaimedRow struct {
 	id        string

@@ -995,15 +995,15 @@ export function weeklyJobView(card: CoachCardView, job: PlanJobPollResponse, wee
   if (rolling !== undefined && rolling.week_start !== request.week_start) {
     return { ...card, badge: '暂无课表', statusTone: 'warning', notes: ['返回的周与请求不一致，请在「训练」里核实。'], buttonText: '' };
   }
+  if (rolling?.state === 'stale') {
+    return { ...card, badge: '计划已更新', statusTone: 'warning', notes: ['排课时的计划已经变化，请在「训练」里查看当前计划。'], buttonText: '查看训练计划', url: '/pages/training-plan/training-plan' };
+  }
   if (job.status === 'queued' || job.status === 'running' || rolling?.state === 'pending') {
     return { ...card, badge: job.status === 'queued' ? '排队中' : `生成中 ${job.progress_pct}%`, buttonText: '刷新进度' };
   }
-  if ((job.status === 'failed' && rolling?.state !== 'available' && rolling?.state !== 'stale') || rolling?.state === 'failed') {
+  if ((job.status === 'failed' && rolling?.state !== 'available') || rolling?.state === 'failed') {
     const code = job.error_code ?? '';
     return { ...card, badge: '未完成', statusTone: 'warning', notes: [(rolling?.missing_day ? rolling.missing_day + ' ' : '') + (WEEKLY_FAILURE_NOTES[code] ?? '本次排课失败，请重新发送排课请求。')], buttonText: '' };
-  }
-  if (rolling?.state === 'stale') {
-    return { ...card, badge: '计划已更新', statusTone: 'warning', notes: ['排课时的计划已经变化，请在「训练」里查看当前计划。'], buttonText: '查看训练计划', url: '/pages/training-plan/training-plan' };
   }
   if (rolling?.state === 'unverified') {
     return { ...card, badge: '待核实', statusTone: 'warning', notes: ['还没查到这一周的有效课表，请在「训练」里核实。'], buttonText: '' };

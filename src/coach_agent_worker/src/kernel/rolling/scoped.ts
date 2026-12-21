@@ -93,7 +93,7 @@ async function readActiveMaster(deps: RollingHandlerDeps, userId: string, day: s
     );
   }
   const rollingMasterId = rollingMasterIdOf(active.content, active.planId);
-  if (expectedMasterPlanId !== rollingMasterId && expectedMasterPlanId !== active.planId) {
+  if (expectedMasterPlanId !== rollingMasterId) {
     throw newPermanentError(
       "kernel_rolling_master_plan_mismatch",
       new Error(`request expects master plan ${expectedMasterPlanId} but the active plan is ${active.planId}`),
@@ -221,7 +221,7 @@ export async function runScopedRollingJob(
   const stages = new StageHeartbeats(hb);
   await stages.report(STAGE_READING);
   const { active, rollingMasterId } = await readActiveMaster(deps, job.userId, scope.day, request.master_plan_id);
-  if (active.revision !== scope.master_revision) {
+  if (active.planId !== scope.master_row_id || active.revision !== scope.master_revision) {
     stateChanged(`master plan revision is ${active.revision}, the request was frozen at ${scope.master_revision}`);
   }
 
@@ -324,6 +324,15 @@ export async function runScopedRollingJob(
   const rowsFinal = await readRows().catch(() => stateChanged("rolling publish result cannot be read back"));
   const mandatory = openMondays.filter((monday) => !scope.omittable.includes(monday));
   const missing = mandatory.filter((monday) => !rowsFinal.some((row) => row.week_start === monday));
+  if (published.kind === "exists" && missing.length) {
+    const confirmed = openMondays.filter((day) =>
+      rowsFinal.some((r) => r.week_start === day && r.plan_id && r.master_plan_id === rollingMasterId && r.materialized === true),
+    );
+    if (confirmed.length && !sameMondays(confirmed, openMondays.slice(0, confirmed.length)))
+      return resultOf(noOpBody(rollingMasterId, scope, "并发任务已排后续周，不回填断档", readBackWeeks(rowsFinal, confirmed)));
+    if (confirmed.length && retryOnConflict && serviceDay() === scope.day && (await ownsJob(deps, job)))
+      return runScopedRollingJob(deps, request, job, hb, now, false);
+  }
   if (missing.length > 0) stateChanged(`mandatory weeks are still unpublished after the write: ${missing.join(",")}`);
   const finalWeeks = readBackWeeks(rowsFinal, openMondays);
   if (published.kind === "exists") return resultOf(noOpBody(rollingMasterId, scope, "目标周已由并发任务发布", finalWeeks));
