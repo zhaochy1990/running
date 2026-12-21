@@ -69,6 +69,30 @@ export class GoJobClient implements PlanJobStore {
     return toDomain((await response.json()) as JobRowDto);
   }
 
+  async latestCompute(userId: string, asOf: string): Promise<"running" | "zero" | null> {
+    try {
+      const response = await this.call("GET", `/api/users/${encodeURIComponent(userId)}/pipelines`);
+      if (!response.ok) return null;
+      const { pipelines } = (await response.json()) as { pipelines: { user_id: string; steps: { job_type: string; job_id?: string }[] }[] };
+      const step = pipelines
+        .filter((p) => p.user_id === userId)
+        .flatMap((p) => p.steps)
+        .find((s) => s.job_type === "compute");
+      const id = step?.job_id;
+      if (!id || !/^[0-9a-f-]{36}$/i.test(id)) return null;
+      const jobResponse = await this.call("GET", `/api/internal/jobs/${id}`);
+      if (!jobResponse.ok) return null;
+      const job = (await jobResponse.json()) as JobRowDto;
+      if (job.user_id !== userId || job.job_id !== id || job.job_type !== "compute" || !(Date.parse(job.updated_at) <= Date.parse(asOf))) return null;
+      if (job.status === "queued" || job.status === "running") return "running";
+      if (job.status !== "done" || !job.result_json) return null;
+      const result = JSON.parse(job.result_json);
+      return result?.user === userId && result.derived_rows_written === 0 ? "zero" : null;
+    } catch {
+      return null;
+    }
+  }
+
   async getByIdempotencyKey(userId: string, idempotencyKey: string): Promise<PlanJob | null> {
     const query = new URLSearchParams({ user_id: userId, idempotency_key: idempotencyKey });
     const response = await this.call("GET", `/api/internal/jobs/by-key?${query.toString()}`);
@@ -161,6 +185,8 @@ function toWire(change: JobTransition): Record<string, unknown> {
   const wire: Record<string, unknown> = { to: change.to };
   if (change.from !== undefined) wire.from = change.from;
   if (change.attemptsDelta !== undefined) wire.attempts_delta = change.attemptsDelta;
+  if (change.expectedStage !== undefined) wire.expected_stage = change.expectedStage;
+  if (change.expectedUpdatedAt) wire.expected_updated_at = change.expectedUpdatedAt.toISOString();
   if (change.attemptsLt !== undefined) wire.attempts_lt = change.attemptsLt;
   if (change.stage !== undefined) wire.stage = change.stage;
   if (change.progressPct !== undefined) wire.progress_pct = change.progressPct;

@@ -472,6 +472,12 @@ func (s *jobStore) transition(ctx context.Context, jobID string, tr job.JobTrans
 	if tr.ClaimAttempt != nil {
 		query = query.Where("attempts = ?", *tr.ClaimAttempt)
 	}
+	if tr.ExpectedStage != nil {
+		query = query.Where("stage = ?", *tr.ExpectedStage)
+	}
+	if tr.ExpectedUpdatedAt != nil {
+		query = query.Where("updated_at = ?", tr.ExpectedUpdatedAt.UTC())
+	}
 	if tr.AttemptsLT != nil {
 		query = query.Where("attempts < ?", *tr.AttemptsLT)
 	}

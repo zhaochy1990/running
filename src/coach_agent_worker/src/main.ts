@@ -80,9 +80,17 @@ async function main(): Promise<void> {
   process.once("SIGTERM", () => void shutdown("SIGTERM"));
 
   try {
-    await RabbitConsumer.create(queue).run(workerConfig.queues, workerConfig.consumer.prefetch, (message, redelivered) =>
-      dispatcher.dispatch(message, redelivered),
-    );
+    while (!closing) {
+      try {
+        await RabbitConsumer.create(queue).run(workerConfig.queues, workerConfig.consumer.prefetch, (message, redelivered) =>
+          dispatcher.dispatch(message, redelivered),
+        );
+      } catch {
+        if (closing) break;
+        logger.warn("plan-job consumer disconnected, reopening");
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+    }
   } finally {
     await shutdown("consumer-exit");
   }

@@ -88,15 +88,17 @@ type JobTransition struct {
 	AttemptsDelta *int
 	// AttemptsLT guards the write on the *current* attempts being below this
 	// value (the redelivery budget); a violation fails with ErrStateChanged.
-	AttemptsLT   *int
-	ClaimAttempt *int
-	AvailableAt  *time.Time
-	ResetPublish bool
-	FailureRetry bool
-	Stage        *string
-	ProgressPct  *int
-	ErrorCode    *string
-	ErrorMessage *string
+	ExpectedStage     *string
+	ExpectedUpdatedAt *time.Time
+	AttemptsLT        *int
+	ClaimAttempt      *int
+	AvailableAt       *time.Time
+	ResetPublish      bool
+	FailureRetry      bool
+	Stage             *string
+	ProgressPct       *int
+	ErrorCode         *string
+	ErrorMessage      *string
 	// ClearError nulls error_code and error_message. Takes precedence over
 	// ErrorCode/ErrorMessage, which are ignored when it is set.
 	ClearError  bool

@@ -65,7 +65,7 @@ export class PlanJobEnqueuer {
         prior.status !== "queued" ||
         prior.attempts !== 0 ||
         prior.stage !== "publishing" ||
-        now.getTime() - prior.updatedAt.getTime() < 900000
+        now.getTime() - Math.max(prior.updatedAt.getTime(), prior.heartbeatAt?.getTime() ?? 0) < 900000
       )
         return receipt;
       const original = RollingJobRequest.parse(JSON.parse(prior.inputJson));
@@ -74,9 +74,25 @@ export class PlanJobEnqueuer {
         !original.scope ||
         original.scope.day !== shanghaiDay(now.toISOString()) ||
         original.master_plan_id !== next.master_plan_id ||
-        JSON.stringify(original.scope) !== JSON.stringify(next.scope)
+        !next.scope ||
+        (next.scope.origin !== original.scope.origin && !(original.scope.origin === "scan" && next.scope.origin === "chat")) ||
+        JSON.stringify({ ...original.scope, origin: next.scope.origin, earliest_date: next.scope.earliest_date }) !== JSON.stringify(next.scope)
       )
         return receipt;
+      try {
+        await this.store.transition(prior.jobId, {
+          from: "queued",
+          to: "queued",
+          attemptsLt: 1,
+          expectedStage: "publishing",
+          expectedUpdatedAt: prior.updatedAt,
+          heartbeatAt: now,
+          stage: "publishing",
+        });
+      } catch (error) {
+        if (error instanceof JobStateChangedError) return receipt;
+        throw error;
+      }
     } else if (spec.jobType === "generate_rolling_block") {
       await this.store.transition(created.jobId, { from: "queued", to: "queued", attemptsLt: 1, stage: "publishing" });
     }

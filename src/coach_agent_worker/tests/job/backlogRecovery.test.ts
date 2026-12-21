@@ -404,3 +404,25 @@ test("redelivered rolling duplicate cannot steal the active claim", async () => 
   assert.deepEqual(calls, []);
   assert.equal(rowOf(store, holder.jobId).attempts, 1);
 });
+
+test("scan interrupted before send recovers once across concurrent chat requests and never on a later day", async () => {
+  for (const elapsed of [WINDOW_MS + 1, 86400000]) {
+    const store = new FakePlanJobStore(),
+      publisher = new FakePublisher();
+    const original = queuedRolling({ jobId: "interrupted", userId: "user-a", stage: "publishing" });
+    await store.create(original);
+    const e = new PlanJobEnqueuer(
+      store,
+      publisher,
+      () => new Date(NIGHT.getTime() + elapsed),
+      async () => {},
+    );
+    const input = JSON.parse(original.inputJson);
+    input.scope.origin = "chat";
+    const request = { userId: original.userId, idempotencyKey: original.idempotencyKey!, inputJson: JSON.stringify(input), jobType: original.jobType };
+    const receipts = await Promise.all([e.enqueue(request, 300), e.enqueue(request, 300)]);
+    assert.ok(receipts.every((r) => r.jobId === original.jobId));
+    assert.equal(publisher.work.length, elapsed > WINDOW_MS * 2 ? 0 : 1);
+    assert.equal(rowOf(store, original.jobId).inputJson, original.inputJson);
+  }
+});

@@ -59,6 +59,11 @@ export class FakePlanJobStore implements PlanJobStore {
     const row = this.rows.get(jobId);
     if (!row) throw new JobStateChangedError(jobId);
     if (change.from !== undefined && row.status !== change.from) throw new JobStateChangedError(jobId);
+    if (
+      (change.expectedStage !== undefined && row.stage !== change.expectedStage) ||
+      (change.expectedUpdatedAt && change.expectedUpdatedAt.getTime() !== row.updatedAt.getTime())
+    )
+      throw new JobStateChangedError(jobId);
     if (change.attemptsLt !== undefined && row.attempts >= change.attemptsLt) throw new JobStateChangedError(jobId);
 
     row.status = change.to;

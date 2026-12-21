@@ -42,3 +42,30 @@ test("closeUnclaimed posts the window and returns the closed count", async () =>
   assert.equal(await client(200, {}).go.closeUnclaimed(new Date()), 0);
   await assert.rejects(client(503, "unavailable").go.closeUnclaimed(new Date()), /503/);
 });
+
+test("load diagnostics require the same athlete, compute step and explicit zero result", async () => {
+  const id = "a1111111-1111-4111-8111-111111111111";
+  for (const [owner, status, rows, want] of [
+    ["u", "done", 0, "zero"],
+    ["u", "running", 0, "running"],
+    ["u", "done", 1, null],
+    ["other", "done", 0, null],
+    ["u", "done", undefined, null],
+  ] as const) {
+    const go = new GoJobClient("https://invalid", "", async (url) =>
+      Response.json(
+        String(url).endsWith("/pipelines")
+          ? { pipelines: [{ user_id: "u", steps: [{ job_type: "compute", job_id: id }] }] }
+          : {
+              user_id: owner,
+              job_id: id,
+              job_type: "compute",
+              status,
+              updated_at: "2026-10-03T01:55:00Z",
+              result_json: JSON.stringify({ user: owner, derived_rows_written: rows }),
+            },
+      ),
+    );
+    assert.equal(await go.latestCompute("u", "2026-10-03T02:00:00Z"), want);
+  }
+});
