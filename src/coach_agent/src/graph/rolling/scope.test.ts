@@ -826,6 +826,7 @@ test("S10 a verified Wednesday quality segment leaves one M and one LR and no pa
     const outcome = await runScoped(master, h.deps, scopeOf({ day, earliestDate: addDays(day, 1), targets: [monday], weekStarts: [monday] }));
     if (!verified) {
       assert.equal(outcome.decision, "infeasible");
+      if (outcome.decision === "infeasible") assert.match(outcome.reason, /2026-11-04 .*分段/);
       assert.equal(h.modelCalls.length, 0);
       continue;
     }
@@ -938,11 +939,16 @@ test("Friday and Saturday after a verified Tuesday LR use only ordinary residual
     };
     assert.deepEqual(longRunResidual(input), { distance: 14, impossible: true });
     assert.equal(longRunResidual({ ...input, km: 42 })?.impossible, false);
+    for (const distance of [16, 20, 22, 24, 26, 28]) {
+      const r = longRunResidual({ ...input, lr: 21, km: 42, runs: [{ ...base, distanceM: distance * 1000, durationS: distance * 350 }] });
+      assert.deepEqual(r, { distance, impossible: false });
+    }
     for (const change of [
       { strideSessionClass: "long_quality" },
       { labelId: "" },
       { durationS: null },
       { shanghaiDay: "2032-02-24" },
+      { laps: [{ lapIndex: 1, lapType: "work", distanceM: 1000, durationS: 200 }] },
       { loadCoverage: "partial" },
     ])
       assert.equal(longRunResidual({ ...input, runs: [{ ...base, ...change }] }), null);
@@ -960,13 +966,16 @@ test("HM Friday and Saturday after one LR publish only a safe next week for an o
           run = deterministicDeps();
         const { master } = storedPlan([], "1:25:00");
         master.race.distance = "HM";
+        let distance = 14,
+          completedDay = 1;
         const read = run.deps.contextProvider.loadRollingFacts;
         run.deps.contextProvider.loadRollingFacts = async (...args) => {
           const f = await read(...args);
-          const a = f.activities.find((a) => a.shanghaiDay === addDays(m, 1))!;
+          const a = f.activities.find((a) => a.shanghaiDay === addDays(m, completedDay))!;
           a.strideSessionClass = "long_easy";
-          a.distanceM = 14000;
-          a.durationS = 4200;
+          a.distanceM = distance * 1000;
+          if (completedDay === 5) a.strideDose = distance * 5;
+          a.durationS = distance * 300;
           f.activities = f.activities.filter((r) => r.shanghaiDay < m || r === a);
           f.loads.reverse();
           let p: ReturnType<typeof advancePmc> | undefined;
@@ -975,7 +984,7 @@ test("HM Friday and Saturday after one LR publish only a safe next week for an o
               p = { acute: l.acuteLoad!, chronic: l.chronicLoad! };
               continue;
             }
-            const d = l.date === a.shanghaiDay ? 66 : 0;
+            const d = l.date === a.shanghaiDay ? a.strideDose! : 0;
             p = advancePmc(p!, d);
             l.acuteLoad = p.acute;
             l.chronicLoad = p.chronic;
@@ -1009,6 +1018,21 @@ test("HM Friday and Saturday after one LR publish only a safe next week for an o
         );
         assert.deepEqual(r.omittedWeeks, [m]);
         assert.equal(r.audit.summary.fail, 0);
+        if (kind === "target_only" && n === 5 && m === "2026-09-28") {
+          completedDay = 5;
+          for (distance of [16, 20, 22, 24, 26, 28]) {
+            const check = await runScoped(master, run.deps, s);
+            assert.equal(check.decision, "completed");
+            if (check.decision === "completed") {
+              assert.deepEqual(
+                check.weeklyDocs.map((w) => w.week_name.slice(0, 10)),
+                [next],
+              );
+              assert.deepEqual(check.omittedWeeks, [m]);
+              assert.equal(check.audit.summary.fail, 0);
+            }
+          }
+        }
       }
 });
 
@@ -1175,13 +1199,13 @@ test("W0 missing watch calendar, unreadable plan and historical gaps never decay
 });
 
 test("W0 standalone course enters the seed exactly once and an unverified watch dose blocks publication", async () => {
-  for (const mode of ["distance", "time", "low", "mismatch", "missing", "future"]) {
-    const day = "2026-08-07",
-      date = "2026-08-09";
+  for (const mode of ["distance", "time", "low", "mismatch", "missing", "weak", "future", "today", "ambiguous", "target", "strength"]) {
+    const day = mode === "today" ? "2026-08-09" : "2026-08-07",
+      date = mode === "target" ? START_DATE : mode === "ambiguous" ? day : "2026-08-09";
     const spec = {
       schema: "run-workout/v1",
       name: "E",
-      type: "E",
+      ...(mode === "missing" ? {} : { type: "E" }),
       date,
       note: null,
       blocks: [
@@ -1203,21 +1227,32 @@ test("W0 standalone course enters the seed exactly once and an unverified watch 
       {
         id: "prior-course",
         date,
-        kind: "run",
+        kind: mode === "strength" ? "strength" : "run",
         spec,
         meters: mode === "mismatch" ? 5000 : 8000,
-        dose: mode === "missing" ? null : mode === "low" ? 1 : mode === "mismatch" ? 45 : 36,
+        dose: mode === "missing" || mode === "weak" ? null : mode === "low" ? 1 : mode === "mismatch" ? 45 : 36,
       },
     ]);
     const snapshot = createAssessmentSnapshot();
+    if (mode === "weak") snapshot.running_calibration.threshold_speed_confidence = "none";
     snapshot.running_calibration.as_of_date = mode === "future" ? "2026-08-10" : "2026-08-06";
     const frozen = new FrozenMasterPlanContextProvider(snapshot);
     run.deps.contextProvider.loadSnapshot = frozen.loadSnapshot.bind(frozen);
     const read = run.deps.contextProvider.loadRollingFacts;
+    if (mode === "today")
+      run.deps.contextProvider.loadRollingFacts = async (...args) => {
+        const f = await read(...args);
+        f.activities = f.activities.filter((a) => a.shanghaiDay !== day);
+        const prev = f.loads[1]!;
+        const p = advancePmc({ acute: prev.acuteLoad!, chronic: prev.chronicLoad! }, 0);
+        Object.assign(f.loads[0]!, { acuteLoad: p.acute, chronicLoad: p.chronic, trainingDose: 0, coverageStatus: "rest_confirmed" });
+        return f;
+      };
     const { master } = storedPlan();
     master.lastGeneratedWeek = 0;
     const r = await runScoped(master, run.deps, scopeOf({ day, earliestDate: addDays(day, 1), targets: [START_DATE], weekStarts: [START_DATE] }));
-    if (!["distance", "time"].includes(mode)) {
+    if (!["distance", "time", "today", "missing"].includes(mode)) {
+      if (mode === "target" || mode === "strength") assert.match(r.decision === "infeasible" ? r.reason : "", /rolling_fixed_session_conflict：2026-08-/);
       assert.equal(r.decision, "infeasible", mode);
       assert.equal(run.modelCalls.length, 0);
       continue;
@@ -1225,8 +1260,11 @@ test("W0 standalone course enters the seed exactly once and an unverified watch 
     assert.equal(r.decision, "completed");
     if (r.decision !== "completed") continue;
     const first = r.scheduled.loadSeries[0]!;
-    const initial = (await read("athlete-test", "2026-02-01", day, START_DATE)).loads[0]!;
-    const p = advancePmc(advancePmc(advancePmc({ acute: initial.acuteLoad!, chronic: initial.chronicLoad! }, 0), 36), first.loadPt);
+    const initial = (await read("athlete-test", "2026-02-01", day, START_DATE)).loads[mode === "today" ? 1 : 0]!;
+    const p =
+      mode === "today"
+        ? advancePmc(advancePmc({ acute: initial.acuteLoad!, chronic: initial.chronicLoad! }, 36), first.loadPt)
+        : advancePmc(advancePmc(advancePmc({ acute: initial.acuteLoad!, chronic: initial.chronicLoad! }, 0), 36), first.loadPt);
     assert.equal(first.atl, Math.round(p.acute * 10) / 10);
     assert.equal(first.ctl, Math.round(p.chronic * 10) / 10);
   }

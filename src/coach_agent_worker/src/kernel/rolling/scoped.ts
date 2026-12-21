@@ -71,13 +71,15 @@ function rejectInfeasible(outcome: RollingOutcome): void {
   const detail = `${outcome.reason}；failedChecks=${JSON.stringify(outcome.failedChecks)}`;
   if (first === "context_unavailable") throw new Error(`rolling evidence is temporarily unavailable: ${detail}`);
   const code =
-    first === "rolling_dependency_pending"
-      ? ERROR_CODES.ROLLING_DEPENDENCY_PENDING
-      : ["rolling_evidence_missing", "no_current_capability_vdot", "phase_evidence_invalid"].includes(first)
-        ? ERROR_CODES.ROLLING_EVIDENCE_MISSING
-        : ["rolling_day_changed", "rolling_scope_violation"].includes(first)
-          ? ERROR_CODES.ROLLING_STATE_CHANGED
-          : ERROR_CODES.ROLLING_SCHEDULE_CONFLICT;
+    first === "rolling_fixed_session_conflict"
+      ? ERROR_CODES.ROLLING_FIXED_SESSION_CONFLICT
+      : first === "rolling_dependency_pending"
+        ? ERROR_CODES.ROLLING_DEPENDENCY_PENDING
+        : ["rolling_evidence_missing", "no_current_capability_vdot", "phase_evidence_invalid"].includes(first)
+          ? ERROR_CODES.ROLLING_EVIDENCE_MISSING
+          : ["rolling_day_changed", "rolling_scope_violation"].includes(first)
+            ? ERROR_CODES.ROLLING_STATE_CHANGED
+            : ERROR_CODES.ROLLING_SCHEDULE_CONFLICT;
   throw newPermanentError(code, new Error(detail));
 }
 

@@ -130,3 +130,12 @@ test("a snapshot alone cannot advance the cursor, and the scan can only reserve 
  assert.equal(rollingAction(early).input.scope.earliest_date,"2026-09-14");
  assert.equal(rollingAction(decisionOf(plan,"2026-09-14T06:00:00+08:00")).input.scope.earliest_date,"2026-09-15");
 });
+
+test("scan after verified W8 omission resumes at W10 without filling W7",()=>{
+ const plan=scanPlan({blocks:[[1,4],[5,8],[9,10]]});
+ const rows=[{week_start:"2026-09-14",master_plan_id:MASTER_ID,revision:1,materialized:true},{week_start:"2026-10-05",master_plan_id:MASTER_ID,revision:1,materialized:true,omitted_previous:true,catch_up_start:true}];
+ const day="2026-10-05T10:00:00+08:00";
+ assert.deepEqual(rollingAction(decisionOf(plan,day,rows)).input.scope.targets,["2026-10-12"]);
+ rows[1]!.catch_up_start=false;
+ assert.equal(decisionOf(plan,day,rows).rollingWindow,null);
+});

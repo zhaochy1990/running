@@ -466,6 +466,7 @@ const rolling = (state: string, weekStart = '2026-12-14') => ({ ...poll, rolling
 eq(weeklyJobView(weeklyCard, rolling('pending')).badge, '生成中 75%', '待处理按进度刷新');
 eq(weeklyJobView(weeklyCard, { ...rolling('pending'), status: 'queued', progress_pct: 0 }).badge, '排队中', '排队中');
 eq(weeklyJobView(weeklyCard, { ...rolling('failed'), status: 'failed', error_code: 'rolling_evidence_missing' }).notes, ['训练负荷尚未核实，请查看同步覆盖和分析进度。'], '失败原因按稳定错误码提示');
+eq(weeklyJobView(weeklyCard, { ...rolling('failed'), status: 'failed', error_code: 'rolling_fixed_session_conflict' }).notes, ['请在「训练」核对已有课程，调整冲突日期后再试。'], '固定课程冲突提示保留原课');
 eq(weeklyJobView(weeklyCard, { ...rolling('failed'), status: 'failed', error_code: 'poison' }).notes, ['本次排课失败，请重新发送排课请求。'], '未知失败用通用提示');
 eq(weeklyJobView(weeklyCard, { ...rolling('stale'), status: 'done' }).badge, '计划已更新', '计划变化不采用新季周');
 eq(weeklyJobView(weeklyCard, { ...rolling('unverified'), status: 'done' }).badge, '待核实', '无法核实不报成功');

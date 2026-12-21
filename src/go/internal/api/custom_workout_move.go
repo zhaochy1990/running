@@ -75,13 +75,13 @@ func (w *workoutRoutes) moveCustomWorkout(c *gin.Context) {
 
 	// Prior watch execution state drives the best-effort re-publish (nil on
 	// partial services without watch stores — nothing on the watch to move).
-	prior := w.latestPushedForWorkout(ctx, uid, workoutID)
+	prior, known := w.latestPushedForWorkout(ctx, uid, workoutID)
 
 	// Same-day move is a no-op: nothing to update; report the current sync
 	// state (a prior push stranded on another date by an earlier failed move
 	// stays reported as out of sync).
 	if row.Date == req.Date {
-		w.respondMoved(c, *row, prior == nil || prior.Date == req.Date, prior != nil)
+		w.respondMoved(c, *row, known && (prior == nil || prior.Date == req.Date), prior != nil)
 		return
 	}
 
@@ -110,16 +110,19 @@ func (w *workoutRoutes) moveCustomWorkout(c *gin.Context) {
 	// so the push cycle runs with no target_date and the ±7-day window is
 	// trivially satisfied. Any failure — including a provider without delete
 	// capability — only downgrades watch_synced; it never fails the move.
-	watchSynced := true
+	watchSynced := known
+	pushed := prior != nil
 	if prior != nil {
 		if _, serr := w.syncCustomWorkoutToWatch(ctx, uid, moved, ""); serr != nil {
 			w.log.Warn("best-effort watch re-publish after move failed; watch_synced=false",
 				zap.String("user", uid), zap.String("workout", workoutID),
 				zap.Int("status", serr.status), zap.String("detail", serr.detail))
 			watchSynced = false
+			latest, _ := w.latestPushedForWorkout(ctx, uid, workoutID)
+			pushed = latest != nil
 		}
 	}
-	w.respondMoved(c, *moved, watchSynced, prior != nil)
+	w.respondMoved(c, *moved, watchSynced, pushed)
 }
 
 // respondMoved writes the move response: the row's DTO plus the watch-sync
@@ -131,22 +134,17 @@ func (w *workoutRoutes) respondMoved(c *gin.Context, row storage.Workout, watchS
 	c.JSON(http.StatusOK, moveCustomWorkoutResponse{planSessionDTO: dto, WatchSynced: watchSynced})
 }
 
-// latestPushedForWorkout returns the latest pushed scheduled_workout row for
-// the custom workout, or nil when none exists, its status is not pushed, or
-// the watch stores are absent (partial services degrade to "nothing on the
-// watch"). A lookup failure is warned and treated the same way — the date
-// move must not fail on watch-side reads.
-func (w *workoutRoutes) latestPushedForWorkout(ctx context.Context, uid, workoutID string) *storage.ScheduledWorkout {
+func (w *workoutRoutes) latestPushedForWorkout(ctx context.Context, uid, workoutID string) (*storage.ScheduledWorkout, bool) {
 	if w.swstore == nil {
-		return nil
+		return nil, false
 	}
 	sw, err := w.swstore.GetLatestScheduledWorkoutForWorkout(ctx, uid, workoutID)
 	if err != nil {
 		w.log.Warn("get latest scheduled workout failed", zapErr(err), zap.String("user", uid))
-		return nil
+		return nil, false
 	}
 	if sw == nil || sw.Status != storage.ScheduledWorkoutStatusPushed {
-		return nil
+		return nil, sw == nil || sw.Status == storage.ScheduledWorkoutStatusCompleted
 	}
-	return sw
+	return sw, true
 }

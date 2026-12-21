@@ -161,21 +161,29 @@ export function verifyRollingFacts(facts: RollingFacts | undefined, asOf: string
   };
 }
 
-export function verifiedReservedRun(r: ReservedWorkout, calibration: ContextSnapshot["running_calibration"], asOf: string, firstOpen: string) {
+export function verifiedReservedRun(
+  r: ReservedWorkout,
+  calibration: ContextSnapshot["running_calibration"],
+  asOf: string,
+  firstOpen: string,
+  dayClear: boolean,
+) {
   const parsed = RunWorkoutSchema.safeParse(r.spec);
   const day = shanghaiDay(asOf),
     cutoff = Date.parse(asOf);
   if (
     !r.id ||
-    r.date <= day ||
+    r.date < day ||
+    (r.date === day && !dayClear) ||
     r.date >= firstOpen ||
     r.watch ||
     r.kind !== "run" ||
     !parsed.success ||
     parsed.data.date !== r.date ||
-    !parsed.data.type ||
+    (!parsed.data.type && !parsed.data.blocks.every((b) => b.steps.every((s) => s.target.kind === "pace_s_km"))) ||
     (r.updatedAt && !(r.updatedAt.getTime() <= cutoff)) ||
     !calibration?.threshold_speed_mps ||
+    (r.dose === null && !["high", "medium"].includes(calibration.threshold_speed_confidence)) ||
     calibration.as_of_date > day ||
     (calibration.computed_at && !(Date.parse(calibration.computed_at) <= cutoff))
   )
@@ -185,7 +193,7 @@ export function verifiedReservedRun(r: ReservedWorkout, calibration: ContextSnap
   const km = distance === null ? sessionKm(spec) : distance / 1000;
   if (!km || !Number.isFinite(km) || !r.meters || !(Math.abs(km * 1000 - r.meters) <= 1)) return null;
   const load = estimatePlannedRunLoad(spec, calibration.threshold_speed_mps, calibration.threshold_hr, calibration.rhr_baseline);
-  if (!load || load.unestimatedSteps || !r.dose || r.dose !== Math.round(load.expectedDose)) return null;
+  if (!load || load.unestimatedSteps || !(Math.round(load.expectedDose) > 0) || (r.dose !== null && r.dose !== Math.round(load.expectedDose))) return null;
   return { spec, meters: km * 1000, dose: Math.round(load.expectedDose) };
 }
 
@@ -377,7 +385,9 @@ export function longRunResidual(input: {
     return null;
   if (
     a.laps?.some(
-      (l) => l.lapType === "type2" && l.exerciseType === 2 && (!l.durationS || !l.distanceM || (l.durationS * 1000) / l.distanceM < input.easy - 0.5),
+      (l) =>
+        ((l.lapType === "type2" && l.exerciseType === 2) || l.lapType === "work") &&
+        (!l.durationS || !l.distanceM || (l.durationS * 1000) / l.distanceM < input.easy - 0.5),
     )
   )
     return null;
@@ -393,6 +403,5 @@ export function longRunResidual(input: {
     input.daysMax <= 0 ||
     (!input.double &&
       (lacking > input.remaining.filter((d) => d < 5).length || (lacking === 0 && input.km + capacity < input.target - Math.max(3, input.target * 0.03))));
-  if (!impossible && Math.abs(distance - input.lr) > 1.5) return null;
   return { distance, impossible };
 }

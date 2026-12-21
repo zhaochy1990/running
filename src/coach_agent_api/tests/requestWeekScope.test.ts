@@ -692,7 +692,7 @@ test("explicit state recovery uses the original scope once and requires the same
 });
 
 test("repaired reserved identity can stay on the calendar beside another course", async () => {
-  for (const mode of ["fix", "remove", "legacy"]) {
+  for (const mode of ["fix", "remove", "legacy", "watch-removed"]) {
     const h = harness({ rows: weeksUpTo(8) });
     const raw = saturdayFacts(true, "easy"),
       date = W8_SUNDAY;
@@ -735,7 +735,7 @@ test("repaired reserved identity can stay on the calendar beside another course"
     const retry = () => requestWeek(h.deps, USER_ID, W8_SATURDAY, "下周", at(W8_SATURDAY), { mode: "retry", binding: first.binding });
     await retry();
     assert.equal(h.jobs.size, 1);
-    row.updatedAt = raw.loads[0]!.computedAt;
+    if(mode!=="watch-removed")row.updatedAt = raw.loads[0]!.computedAt;
     await retry();
     assert.equal(h.jobs.size, 1);
     if (mode !== "remove") row.dose = 36;
@@ -845,4 +845,47 @@ test("loss of a protected catch-up predecessor blocks even if the successor is n
   const rows = [{ week_start: "2026-08-31", broken_predecessor: true, materialized: true, omitted_previous: true }];
   assert.equal(hasPublicationHole(rows, "2026-08-10", 5), true);
   assert.equal(hasPublicationHole(rows, "2026-08-10", 4), false);
+});
+
+test("a verified ledger repair without fresh timestamps reuses only the frozen job once",async()=>{
+ const h=harness({rows:weeksUpTo(8)});
+ const raw=saturdayFacts(false);
+ const duplicate={...raw.activities[0]!,strideDose:90};raw.activities.push(duplicate);
+ Object.assign(h.deps,{loadFacts:async()=>raw});
+ const first=await requestWeek(h.deps,USER_ID,W8_SATURDAY,"下周",at(W8_SATURDAY));
+ Object.assign([...h.jobs.values()][0]!,{status:"failed",errorCode:"rolling_evidence_missing",updatedAt:new Date(W8_SATURDAY+"T09:30:00+08:00"),errorMessage:"rolling_evidence_missing：2026-10-03 训练负荷或同步覆盖待核实，请核对分析状态。"});
+ const retry=()=>requestWeek(h.deps,USER_ID,W8_SATURDAY,"下周",at(W8_SATURDAY),{mode:"retry",binding:first.binding});
+ await retry();assert.equal(h.jobs.size,1);
+ raw.activities.pop();await retry();await retry();assert.equal(h.jobs.size,2);
+ assert.deepEqual(scopeOf(h.enqueued[0]!),scopeOf(h.enqueued[1]!));
+});
+
+test("W6 to omitted W8 to W9 allows only W10 next with verified predecessor",async()=>{
+ const h=harness({rows:weeksUpTo(6)});
+ await requestWeek(h.deps,USER_ID,W8_SUNDAY,"下周",at(W8_SUNDAY));
+ assert.deepEqual(scopeOf(h.enqueued[0]!).targets,[W9_MONDAY]);
+ for(const verified of [true,false]){
+ const next=harness({rows:[...weeksUpTo(6),W9_MONDAY]});
+ const list=next.deps.weeklyPlans.listWeeklyPlanWeeks;
+ next.deps.weeklyPlans.listWeeklyPlanWeeks=async()=> (await list()).map(r=>r.week_start===W9_MONDAY?{...r,omitted_previous:true,catch_up_start:verified}:r);
+ await requestWeek(next.deps,USER_ID,W9_MONDAY,"下周",at(W9_MONDAY));
+ assert.equal(next.enqueued.length,verified?1:0);
+ if(verified)assert.deepEqual(scopeOf(next.enqueued[0]!).targets,[addDays(W9_MONDAY,7)]);
+ }
+});
+
+test("work segment repair requires the original activity and explicit intervals",async()=>{
+ const h=harness({rows:weeksUpTo(8)});
+ const raw=saturdayFacts(false);
+ const a=raw.activities[0]!;
+ Object.assign(h.deps,{loadFacts:async()=>raw});
+ const first=await requestWeek(h.deps,USER_ID,W8_SATURDAY,"下周",at(W8_SATURDAY));
+ Object.assign([...h.jobs.values()][0]!,{status:"failed",errorCode:"rolling_evidence_missing",updatedAt:new Date(W8_SATURDAY+"T09:30:00+08:00"),errorMessage:"rolling_evidence_missing：2026-10-03 训练分段待核实 [work:2026-10-03:330]"});
+ const retry=()=>requestWeek(h.deps,USER_ID,W8_SATURDAY,"下周",at(W8_SATURDAY),{mode:"retry",binding:first.binding});
+ assert.match((await retry()).message,/训练分段/);
+ const lap={lapIndex:1,lapType:"autoKm",distanceM:6000,durationS:1800};
+ Object.assign(a,{laps:[lap]});await retry();assert.equal(h.jobs.size,1);
+ lap.lapType="work";a.labelId="other";await retry();assert.equal(h.jobs.size,1);
+ a.labelId=W8_SATURDAY;await retry();await retry();assert.equal(h.jobs.size,2);
+ assert.deepEqual(scopeOf(h.enqueued[0]!),scopeOf(h.enqueued[1]!));
 });

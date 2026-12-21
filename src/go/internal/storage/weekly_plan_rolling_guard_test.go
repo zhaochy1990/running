@@ -356,15 +356,15 @@ func TestRollingArchivedCustomStillPushed(t *testing.T) {
 		user, workout string
 		id            int64
 	}{{uuid.NewString(), row.WorkoutID, second}, {uid, uuid.NewString(), second}, {uid, row.WorkoutID, first}} {
-		if err := st.ConfirmCustomWorkoutRemoval(ctx, bad.user, bad.workout, bad.id); err != nil {
+		if changed, err := st.ConfirmCustomWorkoutRemoval(ctx, bad.user, bad.workout, bad.id); err != nil || changed {
 			t.Fatal(err)
 		}
 	}
 	if got, err := st.GetLatestScheduledWorkoutForWorkout(ctx, uid, row.WorkoutID); err != nil || got.Status != "pushed" {
 		t.Fatal("wrong push removed")
 	}
-	if e = st.ConfirmCustomWorkoutRemoval(ctx, uid, row.WorkoutID, second); e != nil {
-		t.Fatal(e)
+	if changed, err := st.ConfirmCustomWorkoutRemoval(ctx, uid, row.WorkoutID, second); err != nil || !changed {
+		t.Fatal(err)
 	}
 	if e = apply(); !errors.Is(e, ErrWeeklyPlanBoundaryChanged) {
 		t.Fatalf("stale snapshot permitted: %v", e)
@@ -440,6 +440,131 @@ func TestRollingCatchupProofWithLostResponse(t *testing.T) {
 			if e != nil || resumed[id] == removed || skipped[id] != omit {
 				t.Errorf("omit=%v removed=%v resumed=%v skipped=%v err=%v", omit, removed, resumed[id], skipped[id], e)
 			}
+		}
+	}
+}
+
+func TestRollingTargetOnlyCatchUpAfterOmission(t *testing.T) {
+	for _, week := range []int{8, 12} {
+		st := openTestStore(t)
+		ctx := context.Background()
+		uid, master, rev := rollingGuardFixture(t, st)
+		g := claimedGuard(t, st, uid, master, rollingGuardFor(rev, timefmt.ShanghaiDayStr(time.Now())))
+		_, sc, _ := job.DecodeRollingRequest(g.InputJSON)
+		content := fmt.Sprintf(`{"master_plan_id":%q,"start_date":%q,"end_date":%q}`, master, rollingDate(-7*(week-1)), rollingDate(35))
+		if err := st.db.Model(&MasterPlan{}).Where("plan_id=?", master).Update("content", content).Error; err != nil {
+			t.Fatal(err)
+		}
+		prior := seedBatchWeek(t, st, uid, master, rollingDate(-14), rollingDate(-14), "prior")
+		sc.Kind = "target_only"
+		sc.StartWeek = week + 1
+		sc.EndWeek = week + 1
+		sc.WeekStarts = sc.WeekStarts[:1]
+		sc.Targets = sc.WeekStarts
+		raw, _ := json.Marshal(map[string]any{"master_plan_id": master, "scope": sc})
+		g.InputJSON = string(raw)
+		if !sc.Valid() {
+			t.Fatal("invalid scope")
+		}
+		if err := st.db.Model(&jobModel{}).Where("id=?", g.JobID).Update("input_json", g.InputJSON).Error; err != nil {
+			t.Fatal(err)
+		}
+		g.ExpectedInputs, _ = st.RollingInputs(ctx, uid, sc)
+		g.OmittedWeek = rollingDate(0)
+		results, err := st.ApplyRollingWeeklyPlans(ctx, uid, []WeeklyPlanBatchItem{rollingWeek(rollingDate(7))}, master, g)
+		if err != nil || len(results) != 1 {
+			t.Fatal(err)
+		}
+		if err = st.db.Model(&jobModel{}).Where("id=?", g.JobID).Updates(map[string]any{"status": "done", "result_json": `{"decision":"no_op"}`}).Error; err != nil {
+			t.Fatal(err)
+		}
+		plans, err := st.ListActiveWeeklyPlans(ctx, uid)
+		if err != nil || len(plans) != 2 {
+			t.Fatalf("unexpected writes: %v", err)
+		}
+		for _, mode := range []string{"verified", "replaced", "removed"} {
+			var live []WeeklyPlan
+			for _, p := range plans {
+				if p.PlanID == prior.PlanID {
+					if mode == "removed" {
+						continue
+					}
+					if mode == "replaced" {
+						p.Revision++
+					}
+				}
+				live = append(live, p)
+			}
+			omitted, resumed, e := st.VerifiedRollingGaps(ctx, uid, live)
+			id := results[0].PlanID
+			if e != nil || !omitted[id] || resumed[id] != (mode == "verified") {
+				t.Errorf("week=%d %s omission=%v resumed=%v err=%v", week, mode, omitted[id], resumed[id], e)
+			}
+		}
+	}
+}
+
+func TestRollingCustomPushNeedsOneExactMirror(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	uid, master, rev := rollingGuardFixture(t, st)
+	day := timefmt.ShanghaiDayStr(time.Now())
+	d, _ := job.ParseRollingDay(day)
+	date := d.AddDate(0, 0, 1).Format(time.DateOnly)
+	if date >= rollingDate(7) {
+		t.Skip("no future date before next week")
+	}
+	spec, meters := `{"date":"`+date+`"}`, 8000.0
+	r, e := st.UpsertCustomWorkout(ctx, uid, UpsertCustomWorkoutInput{Date: date, Kind: "run", Name: "custom", SpecJSON: &spec, TotalDistanceM: &meters, SaveToken: uuid.NewString()})
+	if e != nil {
+		t.Fatal(e)
+	}
+	g := claimedGuard(t, st, uid, master, rollingGuardFor(rev, day))
+	_, sc, _ := job.DecodeRollingRequest(g.InputJSON)
+	g.FixedWorkoutIDs = []string{r.WorkoutID}
+	apply := func() error {
+		_, err := st.ApplyRollingWeeklyPlans(ctx, uid, []WeeklyPlanBatchItem{rollingWeek(rollingDate(7)), rollingWeek(rollingDate(14))}, master, g)
+		return err
+	}
+	push := RecordPushedWorkoutInput{WorkoutID: r.WorkoutID, PushDate: date, Name: "custom", Kind: "run", SpecJSON: spec, Provider: "coros", ProviderWorkoutID: "local"}
+	id, e := st.RecordPushedScheduledWorkout(ctx, uid, push)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = apply(); !errors.Is(e, ErrWeeklyPlanBoundaryChanged) {
+		t.Fatalf("stale %v", e)
+	}
+	if _, e = st.PublishRunningCalibration(ctx, &RunningCalibrationSnapshot{UserID: uid, AsOfDate: day, AlgorithmVersion: 3, ThresholdSpeedMps: fptr(4.25), ThresholdSpeedConfidence: "high"}, nil, nil); e != nil {
+		t.Fatal(e)
+	}
+	g.ExpectedInputs, e = st.RollingInputs(ctx, uid, sc)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = st.db.Model(&RunningCalibrationSnapshot{}).Where("user_id=?", uid).Update("threshold_speed_confidence", "none").Error; e != nil {
+		t.Fatal(e)
+	}
+	if e = apply(); !errors.Is(e, ErrWeeklyPlanBoundaryChanged) {
+		t.Fatalf("stale calibration accepted: %v", e)
+	}
+	if e = st.db.Model(&RunningCalibrationSnapshot{}).Where("user_id=?", uid).Update("threshold_speed_confidence", "high").Error; e != nil {
+		t.Fatal(e)
+	}
+	for _, change := range []map[string]any{{"date": rollingDate(8)}, {"date": date, "spec_json": "{}"}, {"spec_json": spec, "provider_workout_id": ""}, {"provider_workout_id": "local"}} {
+		if e = st.db.Model(&ScheduledWorkout{}).Where("id=?", id).Updates(change).Error; e != nil {
+			t.Fatal(e)
+		}
+		g.ExpectedInputs, e = st.RollingInputs(ctx, uid, sc)
+		if e != nil {
+			t.Fatal(e)
+		}
+		e = apply()
+		if change["provider_workout_id"] == "local" {
+			if e != nil {
+				t.Fatal(e)
+			}
+		} else if !errors.Is(e, ErrWeeklyPlanBoundaryChanged) {
+			t.Fatalf("unsafe %v %v", change, e)
 		}
 	}
 }

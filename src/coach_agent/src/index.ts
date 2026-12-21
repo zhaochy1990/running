@@ -78,6 +78,7 @@ export { assessWeek, assessWeeks, matchWeekSessions, plannedFamilyOf, qualityBan
 export type { RollingFacts } from "./graph/rolling/facts.js";
 export {
   cannotCompleteWeek,
+  completedWork,
   effectiveFixedWeek,
   knownRollingClass,
   longRunResidual,

@@ -193,12 +193,17 @@ func (w *workoutRoutes) syncCustomWorkoutToWatch(ctx context.Context, uid string
 				name = prior.Name
 			}
 			deleted, err := w.pusher.DeleteScheduledWorkout(ctx, uid, sweepDate, name)
-			if priorWasPushed && priorPushedDate == sweepDate && (!deleted || err != nil) {
+			if err != nil || (priorWasPushed && priorPushedDate == sweepDate && !deleted) {
 				return nil, &customWatchSyncError{status: http.StatusConflict, detail: "Prior watch workout removal is unconfirmed"}
 			}
-			if err != nil {
-				w.log.Warn("best-effort delete prior STRIDE workouts failed; continuing push",
-					zapErr(err), zap.String("user", uid), zap.String("date", sweepDate))
+			if priorWasPushed && priorPushedDate == sweepDate {
+				removed, err := w.swstore.ConfirmCustomWorkoutRemoval(ctx, uid, row.WorkoutID, prior.ID)
+				if err != nil {
+					return nil, &customWatchSyncError{status: http.StatusInternalServerError, detail: "Could not record watch removal"}
+				}
+				if !removed {
+					return nil, &customWatchSyncError{status: http.StatusConflict, detail: "Prior watch workout changed"}
+				}
 			}
 		}
 	} else if priorWasPushed {

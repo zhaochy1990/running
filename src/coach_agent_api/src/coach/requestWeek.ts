@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   cannotCompleteWeek,
+  completedWork,
   computeRollingWindow,
   currentWeekOf,
   effectiveFixedWeek,
@@ -67,6 +68,7 @@ interface JobResult {
 const TRANSIENT_FAILURES = new Set(["publish_failed", "heartbeat_timeout", "rolling_queue_unclaimed"]);
 
 const FAILURE_HINTS: Record<string, string> = {
+  rolling_fixed_session_conflict: "请在「训练」核对冲突日期和已有课程，调整安排后再试。",
   rolling_evidence_missing: "目前无法确认所缺日期的负荷，请核对记录覆盖与分析结果后再试。",
   rolling_schedule_conflict: "按当前的可用训练日和训练约束，这次排不出安全的课表。请检查可用训练日或调整计划后再试。",
   rolling_state_changed: "计划状态在排课期间发生了变化，请刷新训练计划后重新发送排课请求。",
@@ -130,7 +132,7 @@ const residualSchema = z.object({
 });
 
 function evidenceGap(job: PlanJob) {
-  const m = job.errorMessage?.match(/rolling_evidence_missing：(\d{4}-\d{2}-\d{2}) ([^；]+)/);
+  const m = job.errorMessage?.match(/rolling_(?:evidence_missing|fixed_session_conflict)：(\d{4}-\d{2}-\d{2}) ([^；]+)/);
   const day = m?.[1],
     detail = m?.[2] ?? "";
   const kind = detail.startsWith("分类")
@@ -150,11 +152,20 @@ function evidenceGap(job: PlanJob) {
     day,
     kind,
     identity,
+    ledger: detail.startsWith("训练负荷或同步覆盖待核实"),
+    work: detail.match(/\[work:([^:\]]+):([0-9.]+)\]/),
     course,
     long,
     legacyCourse: !course && detail.startsWith("保留的自建或手表课"),
     calendar: detail.includes("[calendar]"),
-    hint: day ? day + " 的" + subject + "待核实。" : "",
+    hint:
+      job.errorCode === "rolling_fixed_session_conflict"
+        ? `${day} ${FAILURE_HINTS.rolling_fixed_session_conflict}`
+        : detail.startsWith("训练分段")
+          ? `${day} 的训练分段无法核实，请核对工作段和恢复段记录后再试。`
+          : day
+            ? day + " 的" + subject + "待核实。"
+            : "",
   };
 }
 
@@ -174,17 +185,23 @@ async function repairedEvidence(deps: WeekDeps, user: string, job: PlanJob, asOf
     const first = gap.course?.[2] ?? scope.targets[0];
     if (!first || !scope.targets.includes(first)) return gap.hint;
     const rows = facts.reserved.filter((r) => (gap.course ? encodeURIComponent(r.id) === gap.course[1] : r.date === missing));
-    if (!gap.calendar && (rows.length > 1 || (rows.length === 1 && !newer(rows[0]!.updatedAt)))) return gap.hint;
+    if (!gap.calendar && (rows.length > 1 || (gap.legacyCourse && rows.length === 1 && !newer(rows[0]!.updatedAt)))) return gap.hint;
     if (!facts.reserved.length) return null;
     if (!deps.loadSnapshot) return gap.hint;
     const snapshot = await deps.loadSnapshot(user, asOf);
-    return facts.reserved.every((row) => verifiedReservedRun(row, snapshot.running_calibration, asOf, first)) ? null : gap.hint;
+    return facts.reserved.every((row) => verifiedReservedRun(row, snapshot.running_calibration, asOf, first, !!facts.dayStart)) ? null : gap.hint;
   }
   const activities = facts.runs.filter((a) => a.shanghaiDay === missing);
+  if (gap.ledger && missing >= addDays(monday, -28) && missing <= scope.day) return null;
+  if (gap.work) {
+    const run = activities.find((a) => encodeURIComponent(a.labelId) === gap.work![1]);
+    const easy = Number(gap.work[2]);
+    return run && easy > 0 && completedWork([run], easy) ? null : gap.hint;
+  }
   const updated = activities.some((a) => newer(a.computedAt) || newer(a.syncedAt));
   if (gap.long) {
     const run = activities.find((a) => encodeURIComponent(a.labelId) === gap.long?.[1]);
-    if (!run || !(newer(run.computedAt) || newer(run.syncedAt)) || !facts.runs.every(knownRollingClass)) return gap.hint;
+    if (!run || !facts.runs.every(knownRollingClass)) return gap.hint;
     if (!facts.runs.some((a) => a.strideSessionClass?.startsWith("long_"))) return null;
     if (!run.strideSessionClass?.startsWith("long_")) return gap.hint;
     try {
@@ -247,13 +264,13 @@ async function finishedReply(
   if (resolution.kind !== "binding" || resolution.binding.state === "stale") return { message: FAILURE_HINTS.rolling_state_changed! };
   if (resolution.binding.state === "delivered") return { message: `${target}课表已生成（${range}）。可以在「训练」里查看。` };
   if (resolution.binding.state === "available") return { message: existingMessage };
-  if (job.status === "failed" && job.errorCode === "rolling_evidence_missing") {
+  if (job.status === "failed" && (job.errorCode === "rolling_evidence_missing" || job.errorCode === "rolling_fixed_session_conflict")) {
     const gap = evidenceGap(job);
     if (gap.day && gap.kind !== "负荷") return { message: target + "课表没有生成。" + gap.hint };
   }
   if (job.status === "failed")
     return {
-      message: `${target}课表没有生成。${resolution.binding.missing_day ? resolution.binding.missing_day + " 的负荷待核实。" : ""}${job.errorCode === "rolling_evidence_missing" ? await evidenceHint(deps, userId, resolution.binding.missing_day, asOf) : failureMessageOf(job.errorCode)}`,
+      message: `${target}课表没有生成。${resolution.binding.missing_day ? resolution.binding.missing_day + " 的负荷待核实。" : ""}${job.errorCode === "rolling_evidence_missing" || job.errorCode === "rolling_fixed_session_conflict" ? await evidenceHint(deps, userId, resolution.binding.missing_day, asOf) : failureMessageOf(job.errorCode)}`,
     };
   const result = parseResult(job.resultJson);
   const omitted = Array.isArray(result?.omitted_weeks) ? result.omitted_weeks : [];
@@ -454,7 +471,7 @@ async function evaluateWeekRequest(
           if (restored.jobId !== retry.jobId) return stale;
           return { message: "已核对原任务，请稍后查询排课进度。", job: { job_id: retry.jobId, week_start: week } };
         }
-        if (retry.status === "failed" && retry.errorCode === "rolling_evidence_missing") {
+        if (retry.status === "failed" && (retry.errorCode === "rolling_evidence_missing" || retry.errorCode === "rolling_fixed_session_conflict")) {
           const message = await repairedEvidence(deps, userId, retry, asOf, prior.scope, masterId);
           if (message) return { message };
         }
@@ -463,7 +480,13 @@ async function evaluateWeekRequest(
         if (
           retry.status !== "failed" ||
           retry.idempotencyKey.endsWith(":retry") ||
-          ![...TRANSIENT_FAILURES, "rolling_dependency_pending", "rolling_evidence_missing", "rolling_state_changed"].includes(retry.errorCode ?? "")
+          ![
+            ...TRANSIENT_FAILURES,
+            "rolling_dependency_pending",
+            "rolling_evidence_missing",
+            "rolling_fixed_session_conflict",
+            "rolling_state_changed",
+          ].includes(retry.errorCode ?? "")
         )
           return finishedReply(deps, userId, retry, target, week, range, existing.message, day, asOf);
       }
@@ -564,7 +587,8 @@ async function evaluateWeekRequest(
       job.errorCode !== null &&
       (TRANSIENT_FAILURES.has(job.errorCode) ||
         (job.errorCode === "rolling_dependency_pending" && weeklyRows.some((r) => r.week_start === monday && r.materialized)) ||
-        (retry && (job.errorCode === "rolling_evidence_missing" || job.errorCode === "rolling_state_changed")))
+        (retry &&
+          (job.errorCode === "rolling_evidence_missing" || job.errorCode === "rolling_fixed_session_conflict" || job.errorCode === "rolling_state_changed")))
     ) {
       const original = scopedRequestOf(job)!;
       scope = original.scope;

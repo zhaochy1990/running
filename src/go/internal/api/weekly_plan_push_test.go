@@ -24,6 +24,8 @@ import (
 // ─────────────────────────────────────────────────────────────────────────────
 
 type fakePusher struct {
+	absent      bool
+	onDelete    func()
 	info        provider.ProviderInfo
 	pushRunID   string
 	runCalls    int
@@ -59,20 +61,28 @@ func (f *fakePusher) PushStrengthWorkout(_ context.Context, _ string, w provider
 
 func (f *fakePusher) DeleteScheduledWorkout(_ context.Context, _, date, name string) (bool, error) {
 	f.deleteCalls = append(f.deleteCalls, date+"\x00"+name)
+	if f.onDelete != nil {
+		f.onDelete()
+	}
+	if f.absent {
+		return false, nil
+	}
 	if f.deleteErr != nil {
 		return false, f.deleteErr
 	}
 	return true, nil
 }
 
-func (f *fakeScheduledWorkoutStore) ConfirmCustomWorkoutRemoval(_ context.Context, _, workout string, id int64) error {
+func (f *fakeScheduledWorkoutStore) ConfirmCustomWorkoutRemoval(_ context.Context, _, workout string, id int64) (bool, error) {
 	if f.prior != nil && f.prior.ID == id && f.priorWorkoutID == workout && f.prior.Status == storage.ScheduledWorkoutStatusPushed {
 		f.prior.Status = storage.ScheduledWorkoutStatusSkipped
+		return true, nil
 	}
-	return nil
+	return false, nil
 }
 
 type fakeScheduledWorkoutStore struct {
+	lookupErr      error
 	prior          *storage.ScheduledWorkout
 	priorWorkoutID string
 	nextID         int64
@@ -88,6 +98,9 @@ func (f *fakeScheduledWorkoutStore) GetLatestScheduledWorkoutForPlanSession(
 func (f *fakeScheduledWorkoutStore) GetLatestScheduledWorkoutForWorkout(
 	_ context.Context, _ string, workoutID string,
 ) (*storage.ScheduledWorkout, error) {
+	if f.lookupErr != nil {
+		return nil, f.lookupErr
+	}
 	if f.priorWorkoutID == workoutID {
 		return f.prior, nil
 	}

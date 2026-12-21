@@ -44,6 +44,7 @@ func rollingInputs(tx *gorm.DB, uid string, scope *job.RollingScope, lock bool) 
 			{"SELECT plan_id FROM weekly_plan WHERE user_id=? AND week_start BETWEEN ? AND ? ORDER BY week_start FOR UPDATE", []any{uid, first.Format(time.DateOnly), end}},
 			{"SELECT workout_id FROM workout FORCE INDEX(idx_workout_user_date) WHERE user_id=? AND date BETWEEN ? AND ? ORDER BY date FOR UPDATE", []any{uid, first.Format(time.DateOnly), end}},
 			{"SELECT id FROM scheduled_workout WHERE user_id=? AND (planned_date BETWEEN ? AND ? OR date BETWEEN ? AND ?) ORDER BY id FOR UPDATE", watchArgs},
+			{"SELECT id FROM running_calibration_snapshot WHERE user_id=? AND as_of_date<=? ORDER BY id FOR UPDATE", []any{uid, scope.Day}},
 			{"SELECT label_id FROM activities FORCE INDEX(idx_rolling_activity_day) WHERE user_id=? AND date>=? AND date<? ORDER BY date FOR UPDATE", []any{uid, first.UTC(), day.AddDate(0, 0, 1).UTC()}},
 		} {
 			ids = nil
@@ -75,14 +76,14 @@ func rollingInputs(tx *gorm.DB, uid string, scope *job.RollingScope, lock bool) 
 	}{
 		{"SELECT plan_id,status,revision,created_at,content FROM master_plan WHERE user_id=? ORDER BY plan_id", []any{uid}},
 		{"SELECT plan_id,revision,status,master_plan_id,week_start,created_at,omission_job_id,catch_up_proof,content FROM weekly_plan WHERE user_id=? ORDER BY week_start", []any{uid}},
-		{"SELECT workout_id,date,source,kind,status,updated_at,plan_id,session_index,spec_json,total_distance_m,total_duration_s,estimated_dose FROM workout WHERE user_id=? AND date BETWEEN ? AND ? ORDER BY workout_id", []any{uid, first.Format(time.DateOnly), end}},
-		{"SELECT id,week_folder,planned_date,date,kind,pushed_at,updated_at,session_index,workout_id,status,completed_label_id,spec_json FROM scheduled_workout WHERE user_id=? AND (planned_date BETWEEN ? AND ? OR date BETWEEN ? AND ?) ORDER BY id", watchArgs},
+		{"SELECT workout_id,date,source,kind,status,updated_at,plan_id,session_index,provider,provider_entity_id,spec_json,total_distance_m,total_duration_s,estimated_dose FROM workout WHERE user_id=? AND date BETWEEN ? AND ? ORDER BY workout_id", []any{uid, first.Format(time.DateOnly), end}},
+		{"SELECT id,week_folder,planned_date,date,kind,provider,provider_workout_id,pushed_at,updated_at,session_index,workout_id,status,completed_label_id,spec_json FROM scheduled_workout WHERE user_id=? AND (planned_date BETWEEN ? AND ? OR date BETWEEN ? AND ?) ORDER BY id", watchArgs},
 		{"SELECT l.label_id,l.lap_index,l.lap_type,l.exercise_type,l.distance_m,l.duration_s FROM laps l JOIN activities a ON l.user_id=a.user_id AND l.label_id=a.label_id WHERE a.user_id=? AND a.date>=? AND a.date<? ORDER BY l.label_id,l.lap_index,l.lap_type", []any{uid, first.UTC(), day.AddDate(0, 0, 1).UTC()}},
 		{"SELECT a.label_id,a.date,a.sport,a.sport_name,a.name,a.distance_m,a.duration_s,a.synced_at,t.session_class,t.training_dose,t.excluded_from_pmc,t.coverage_status,t.computed_at,t.algorithm_version,t.calibration_id FROM activities a LEFT JOIN activity_training_load t ON a.user_id=t.user_id AND a.label_id=t.label_id WHERE a.user_id=? AND a.date>=? AND a.date<? ORDER BY a.label_id", []any{uid, day.AddDate(0, 0, -730).UTC(), day.AddDate(0, 0, 1).UTC()}},
 		{"SELECT date,training_dose,acute_load,chronic_load,coverage_status,computed_at,algorithm_version,calibration_id,calibration_provenance_json FROM daily_training_load WHERE user_id=? AND date BETWEEN ? AND ? ORDER BY date", []any{uid, first.Format(time.DateOnly), scope.Day}},
 		{"SELECT * FROM running_calibration_policy ORDER BY policy_key", nil},
 		{"SELECT * FROM running_calibration_user_override WHERE user_id=?", []any{uid}},
-		{"SELECT id,algorithm_version,algorithm_revision,computed_at,as_of_date,threshold_hr,threshold_speed_mps,rhr_baseline,source_json FROM running_calibration_snapshot WHERE user_id=? AND as_of_date<=? ORDER BY id", []any{uid, scope.Day}},
+		{"SELECT id,algorithm_version,algorithm_revision,computed_at,as_of_date,threshold_hr,threshold_speed_mps,threshold_speed_confidence,rhr_baseline,source_json FROM running_calibration_snapshot WHERE user_id=? AND as_of_date<=? ORDER BY id", []any{uid, scope.Day}},
 		{"SELECT * FROM races WHERE user_id=? ORDER BY label_id", []any{uid}},
 		{"SELECT * FROM personal_bests WHERE user_id=? ORDER BY distance", []any{uid}},
 		{"SELECT * FROM onboarding_recent_analysis WHERE user_id=? ORDER BY id", []any{uid}},
@@ -154,14 +155,14 @@ func checkRollingInputs(tx *gorm.DB, uid string, guard *RollingPublishGuard, mas
 	if actual != guard.ExpectedInputs {
 		return ErrWeeklyPlanBoundaryChanged
 	}
-	if scope.Kind == job.RollingScopeKindBlock && scope.WeekStarts[0] == serviceMonday.Format(time.DateOnly) {
+	if startsCatchUp(scope, serviceMonday, guard.proofWeek != "") {
 		first := scope.WeekStarts[0]
 		if guard.proofWeek != "" {
 			first = guard.proofWeek
 		}
 		if slices.ContainsFunc(items, func(item WeeklyPlanBatchItem) bool { return item.WeekStart == first }) {
 			var prior WeeklyPlan
-			result := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("user_id=? AND master_plan_id=? AND status='active' AND week_start<?", uid, lineage, scope.WeekStarts[0]).Order("week_start DESC").Limit(1).Find(&prior)
+			result := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("user_id=? AND master_plan_id=? AND status='active' AND week_start<?", uid, lineage, serviceMonday.Format(time.DateOnly)).Order("week_start DESC").Limit(1).Find(&prior)
 			if result.Error != nil {
 				return result.Error
 			}
@@ -174,12 +175,9 @@ func checkRollingInputs(tx *gorm.DB, uid string, guard *RollingPublishGuard, mas
 	var other []Workout
 	last, _ := job.ParseRollingDay(scope.WeekStarts[len(scope.WeekStarts)-1])
 	end := last.AddDate(0, 0, 6).Format(time.DateOnly)
-	var pending int64
-	if err := tx.Model(&ScheduledWorkout{}).Where("user_id=? AND workout_id IS NOT NULL AND status IN ? AND (date BETWEEN ? AND ? OR workout_id IN (SELECT workout_id FROM workout WHERE user_id=? AND status=? AND date BETWEEN ? AND ?))", uid, []string{ScheduledWorkoutStatusPushed, ScheduledWorkoutStatusCompleted}, scope.Day, end, uid, WorkoutStatusActive, scope.Day, end).Count(&pending).Error; err != nil {
+	var pending []ScheduledWorkout
+	if err := tx.Model(&ScheduledWorkout{}).Where("user_id=? AND workout_id IS NOT NULL AND status IN ? AND (date BETWEEN ? AND ? OR workout_id IN (SELECT workout_id FROM workout WHERE user_id=? AND status=? AND date BETWEEN ? AND ?))", uid, []string{ScheduledWorkoutStatusPushed, ScheduledWorkoutStatusCompleted}, scope.Day, end, uid, WorkoutStatusActive, scope.Day, end).Find(&pending).Error; err != nil {
 		return err
-	}
-	if pending != 0 {
-		return ErrWeeklyPlanBoundaryChanged
 	}
 	if err := tx.Model(&Workout{}).Where("user_id=? AND status=? AND source<>? AND date BETWEEN ? AND ?", uid, WorkoutStatusActive, WorkoutSourceWeekly, scope.Day, end).Order("workout_id").Find(&other).Error; err != nil {
 		return err
@@ -187,8 +185,26 @@ func checkRollingInputs(tx *gorm.DB, uid string, guard *RollingPublishGuard, mas
 	if len(other) != len(guard.FixedWorkoutIDs) {
 		return ErrWeeklyPlanBoundaryChanged
 	}
+	seen := make(map[string]bool)
+	for _, push := range pending {
+		if push.WorkoutID == nil || seen[*push.WorkoutID] || push.Status != ScheduledWorkoutStatusPushed || push.CompletedLabelID != nil || push.Provider == nil || *push.Provider == "" || push.ProviderWorkoutID == nil || *push.ProviderWorkoutID == "" || push.PushedAt == nil || push.PushedAt.After(time.Now()) || !slices.ContainsFunc(other, func(w Workout) bool {
+			return w.WorkoutID == *push.WorkoutID && w.Source == WorkoutSourceCustom && w.Date == push.Date && w.Kind == push.Kind && w.SpecJSON != nil && *w.SpecJSON == push.SpecJSON
+		}) {
+			return ErrWeeklyPlanBoundaryChanged
+		}
+		seen[*push.WorkoutID] = true
+	}
 	for i, r := range other {
-		if r.WorkoutID != guard.FixedWorkoutIDs[i] || r.Kind != "run" || r.Date <= scope.Day || r.SpecJSON == nil || r.TotalDistanceM == nil || *r.TotalDistanceM <= 0 || r.EstimatedDose == nil || *r.EstimatedDose <= 0 || slices.ContainsFunc(items, func(item WeeklyPlanBatchItem) bool { return r.Date >= item.WeekStart }) {
+		if r.Date == scope.Day {
+			var rest int64
+			if err := tx.Model(&DailyTrainingLoad{}).Where("user_id=? AND date=? AND coverage_status='rest_confirmed' AND training_dose=0 AND NOT EXISTS (SELECT 1 FROM activities WHERE user_id=? AND date>=? AND date<?)", uid, scope.Day, uid, day.UTC(), day.AddDate(0, 0, 1).UTC()).Count(&rest).Error; err != nil {
+				return err
+			}
+			if rest != 1 {
+				return ErrWeeklyPlanBoundaryChanged
+			}
+		}
+		if r.WorkoutID != guard.FixedWorkoutIDs[i] || r.Kind != "run" || r.Date < scope.Day || r.SpecJSON == nil || r.TotalDistanceM == nil || *r.TotalDistanceM <= 0 || (r.EstimatedDose != nil && *r.EstimatedDose <= 0) || slices.ContainsFunc(items, func(item WeeklyPlanBatchItem) bool { return r.Date >= item.WeekStart }) {
 			return ErrWeeklyPlanBoundaryChanged
 		}
 	}
@@ -298,6 +314,13 @@ func (s *Store) MaterializedRuns(ctx context.Context, uid string, plans []Weekly
 	return valid, nil
 }
 
+func startsCatchUp(scope *job.RollingScope, monday time.Time, omitted bool) bool {
+	if scope.Kind == job.RollingScopeKindTargetOnly {
+		return omitted && scope.WeekStarts[0] == monday.AddDate(0, 0, 7).Format(time.DateOnly)
+	}
+	return scope.Kind == job.RollingScopeKindBlock && scope.WeekStarts[0] == monday.Format(time.DateOnly)
+}
+
 func catchUpProof(jobID string, prior WeeklyPlan) string {
 	return fmt.Sprintf("%s|%s|%.10s|%d", jobID, prior.PlanID, prior.WeekStart, prior.Revision)
 }
@@ -330,7 +353,7 @@ func (s *Store) VerifiedRollingGaps(ctx context.Context, uid string, plans []Wee
 			if omitted {
 				verified[p.PlanID] = true
 			}
-			if p.CatchUpProof == nil || scope.Kind != job.RollingScopeKindBlock || scope.WeekStarts[0] != monday.Format(time.DateOnly) || (!omitted && date != scope.WeekStarts[0]) {
+			if p.CatchUpProof == nil || !startsCatchUp(scope, monday, omitted) || (!omitted && date != scope.WeekStarts[0]) {
 				continue
 			}
 			var prior WeeklyPlan

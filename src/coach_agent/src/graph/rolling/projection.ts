@@ -408,10 +408,12 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
     const firstOpen = open.find((d) => d !== omitted);
     const reserved: WeeklyPlan["sessions"] = [];
     for (const r of facts.reserved) {
-      const checked = firstOpen && verifiedReservedRun(r, snapshot.running_calibration, input.asOf, firstOpen);
+      const checked = firstOpen && verifiedReservedRun(r, snapshot.running_calibration, input.asOf, firstOpen, !!facts.dayStart);
       if (!checked)
         return scopedInfeasible(
-          "rolling_evidence_missing",
+          (!r.watch && r.kind === "run" && firstOpen && r.date >= firstOpen) || r.kind === "strength"
+            ? "rolling_fixed_session_conflict"
+            : "rolling_evidence_missing",
           `${r.date} 保留的自建或手表课与待排范围重叠，或缺少可核实的剂量和身份。 [reserved:${encodeURIComponent(r.id)}:${firstOpen}]`,
         );
       reserved.push({
@@ -476,18 +478,22 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
           if (orphan) return scopedInfeasible("rolling_evidence_missing", orphan.date + " 手表课缺少有效周");
         }
         let km = current ? facts.km : 0;
+        const extra = reserved.filter((s) => s.date >= monday && s.date <= addDays(monday, 6));
         if (current) {
           const remaining = pendingRuns(doc?.sessions.filter((s) => s.kind === "run" && s.date === asOfDay) ?? [], facts.fixed, facts.runs);
           if (!remaining || !facts.initial) return scopedInfeasible("rolling_evidence_missing", asOfDay + " 手表或当日活动与课程的完成关联待核实");
-          pending = remaining;
+          pending = [...remaining, ...extra.filter((s) => s.date === asOfDay)];
           if (pending.length) {
             pmc = facts.initial;
             replayedThrough = addDays(asOfDay, -1);
           }
         }
-        const extra = reserved.filter((s) => s.date >= monday && s.date <= addDays(monday, 6));
         if (extra.length) fixedDocs.set(monday, { sessions: [...(doc?.sessions ?? []), ...extra] });
-        const future = [...extra, ...(current ? pending : []), ...(doc?.sessions.filter((s) => s.kind === "run" && s.date > asOfDay) ?? [])];
+        const future = [
+          ...extra.filter((s) => s.date > asOfDay),
+          ...(current ? pending : []),
+          ...(doc?.sessions.filter((s) => s.kind === "run" && s.date > asOfDay) ?? []),
+        ];
         const zones = projectedZones(Math.max(1, week))?.zones;
         const longRuns = future.filter((s) => s.spec && "blocks" in s.spec && s.spec.type === "LR");
         if (longRuns.length) {
@@ -540,11 +546,14 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
       skeletonNew = buildLoadPlan(loadInput);
     } else {
       completedLongKm = long?.distance;
-      const completed = completedWork(
-        long ? facts.runs.filter((a) => a.strideSessionClass !== "long_easy") : facts.runs,
-        projectedZones(currentWeek)?.zones.easy?.[0] ?? 0,
-      );
-      if (!completed || completed.quality > current.q || current.km <= facts.km)
+      const runs = long ? facts.runs.filter((a) => a.strideSessionClass !== "long_easy") : facts.runs;
+      const easy = projectedZones(currentWeek)?.zones.easy?.[0] ?? 0;
+      const completed = completedWork(runs, easy);
+      if (!completed) {
+        const missing = runs.find((a) => !completedWork([a], easy))!;
+        return scopedInfeasible("rolling_evidence_missing", `${missing.shanghaiDay} 训练分段待核实 [work:${encodeURIComponent(missing.labelId)}:${easy}]`);
+      }
+      if (completed.quality > current.q || current.km <= facts.km)
         return scopedInfeasible("rolling_schedule_conflict", "本周实绩无法核实完整课包，不能重复补课。");
       work = completed;
     }

@@ -181,3 +181,56 @@ func TestRePushAfterUnconfirmedRemovalDoesNotSupersede(t *testing.T) {
 		t.Fatalf("failed prior removal was treated as superseded: %d", response.Code)
 	}
 }
+
+func TestRePushRecoversAfterConfirmedRemoval(t *testing.T) {
+	for _, move := range []bool{false, true} {
+		h, _, device, rows := newCustomPushHarness(t)
+		pushedPriorFor(rows, "2026-08-12")
+		device.pushErr = errors.New("push failed")
+		if move {
+			r := h.postCustomMove(t, "u1", "w-custom", `{"date":"2026-08-15"}`)
+			got := decodeMoveBody(t, r)
+			if got.WatchSynced || got.Pushed {
+				t.Errorf("move claims obsolete push after failure")
+			}
+		} else if r := h.postCustomPush(t, "u1", "w-custom", ""); r.Code != http.StatusBadGateway {
+			t.Fatal(r.Code)
+		}
+		if rows.prior.Status != "skipped" {
+			t.Errorf("confirmed removal left %s", rows.prior.Status)
+		}
+		if move {
+			got := decodeMoveBody(t, h.postCustomMove(t, "u1", "w-custom", `{"date":"2026-08-15"}`))
+			if got.WatchSynced || got.Pushed || device.runCalls != 1 {
+				t.Error("repeated move misreported sync or duplicated a push")
+			}
+		}
+		device.absent = true
+		device.pushErr = nil
+		r := h.postCustomPush(t, "u1", "w-custom", "")
+		if r.Code != http.StatusOK || device.runCalls != 2 || len(rows.recorded) != 1 || rows.recorded[0].PriorID != nil {
+			t.Fatalf("retry %d calls %d records %d", r.Code, device.runCalls, len(rows.recorded))
+		}
+	}
+}
+
+func TestRePushLosingThePriorRowCannotSend(t *testing.T) {
+	h, _, device, rows := newCustomPushHarness(t)
+	pushedPriorFor(rows, "2026-08-12")
+	device.onDelete = func() { rows.prior = &storage.ScheduledWorkout{ID: 12, Date: "2026-08-12", Status: "pushed"} }
+	r := h.postCustomPush(t, "u1", "w-custom", "")
+	if r.Code != http.StatusConflict || device.runCalls != 0 || rows.prior.Status != "pushed" {
+		t.Fatal("stale removal published another pointer")
+	}
+}
+
+func TestCustomMoveUnknownPushStateIsNotSynced(t *testing.T) {
+	h, _, device, rows := newCustomPushHarness(t)
+	rows.lookupErr = errors.New("unavailable")
+	for _, date := range []string{"2026-08-12", "2026-08-15"} {
+		got := decodeMoveBody(t, h.postCustomMove(t, "u1", "w-custom", `{"date":"`+date+`"}`))
+		if got.WatchSynced || device.runCalls != 0 || got.Date != date {
+			t.Errorf("unknown watch state on %s", date)
+		}
+	}
+}

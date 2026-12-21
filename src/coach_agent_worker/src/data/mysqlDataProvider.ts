@@ -312,7 +312,14 @@ export class MySqlDataProvider implements DataProvider {
        AND NOT EXISTS(SELECT 1 FROM scheduled_workout s WHERE s.user_id=w.user_id AND s.status IN ('pushed','completed') AND s.date BETWEEN ? AND ?
          AND (s.workout_id=w.workout_id OR (s.workout_id IS NOT NULL AND w.source='watch' AND w.provider=s.provider AND w.provider_entity_id=s.provider_workout_id AND w.date=s.date)))
        UNION ALL
-       SELECT s.workout_id,s.date,s.kind,NULL,NULL,NULL,s.updated_at,1 FROM scheduled_workout s
+       SELECT s.workout_id,s.date,s.kind,w.spec_json,w.total_distance_m,w.estimated_dose,
+          GREATEST(s.updated_at,COALESCE(w.updated_at,s.updated_at),COALESCE(s.pushed_at,s.updated_at)),w.workout_id IS NULL
+       FROM scheduled_workout s LEFT JOIN workout w ON w.user_id=s.user_id AND w.workout_id=s.workout_id
+         AND w.status='active' AND w.source='custom' AND w.kind='run' AND w.kind=s.kind AND s.status='pushed'
+         AND s.completed_label_id IS NULL AND s.date=w.date AND BINARY s.spec_json=BINARY w.spec_json
+         AND s.provider<>'' AND s.provider_workout_id<>'' AND s.pushed_at IS NOT NULL
+         AND NOT EXISTS(SELECT 1 FROM scheduled_workout t WHERE t.user_id=s.user_id AND t.workout_id=s.workout_id
+           AND t.id<>s.id AND t.status IN ('pushed','completed'))
        WHERE s.user_id=? AND s.workout_id IS NOT NULL AND s.status IN ('pushed','completed') AND s.date BETWEEN ? AND ?
        ORDER BY workout_id,date`,
       [userId, day, end, day, end, userId, day, end],

@@ -111,7 +111,10 @@ export async function resolveRollingWeek(
   if (request === null) return { kind: "unscoped" };
   const { scope } = request;
   if (!scope.targets.includes(weekStart)) return { kind: "outside_scope" };
-  const missingDay = job.errorCode === "rolling_evidence_missing" ? job.errorMessage?.match(/^rolling_evidence_missing：(\d{4}-\d{2}-\d{2}) /)?.[1] : undefined;
+  const missingDay =
+    job.errorCode === "rolling_evidence_missing" || job.errorCode === "rolling_fixed_session_conflict"
+      ? job.errorMessage?.match(/^rolling_(?:evidence_missing|fixed_session_conflict)：(\d{4}-\d{2}-\d{2}) /)?.[1]
+      : undefined;
   const binding = (state: RollingWeekState, identity?: { plan_id: string; revision: number }): RollingWeekResolution => ({
     kind: "binding",
     binding: {

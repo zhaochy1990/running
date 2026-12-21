@@ -62,6 +62,7 @@ export const ERROR_CODES = {
   ROLLING_QUEUE_UNCLAIMED: "rolling_queue_unclaimed",
   ROLLING_STATE_CHANGED: "rolling_state_changed",
   ROLLING_SCHEDULE_CONFLICT: "rolling_schedule_conflict",
+  ROLLING_FIXED_SESSION_CONFLICT: "rolling_fixed_session_conflict",
   ROLLING_EVIDENCE_MISSING: "rolling_evidence_missing",
   ROLLING_DEPENDENCY_PENDING: "rolling_dependency_pending",
   ROLLING_PUBLISH_UNSUPPORTED: "rolling_publish_unsupported",

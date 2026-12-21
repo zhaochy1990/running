@@ -118,15 +118,14 @@ func TestMoveCustomWorkoutPushedRepublishFailureIsBestEffort(t *testing.T) {
 		t.Fatalf("move must not fail on watch errors: %d %s", resp.Code, resp.Body.String())
 	}
 	got := decodeMoveBody(t, resp)
-	// Date committed to the DB, watch out of sync, prior scheduled_workout untouched.
 	if got.Date != "2026-08-15" {
 		t.Fatalf("got.Date = %q, want 2026-08-15 (DB change survives)", got.Date)
 	}
 	if got.WatchSynced {
 		t.Fatalf("watch_synced = true after failed re-publish")
 	}
-	if !got.Pushed {
-		t.Fatalf("pushed = false; the prior pushed row still exists")
+	if got.Pushed || swstore.prior.Status != "skipped" {
+		t.Fatalf("confirmed removal still reported as pushed")
 	}
 	if store.customs["w-custom"].Date != "2026-08-15" {
 		t.Fatalf("stored date = %q, want 2026-08-15", store.customs["w-custom"].Date)
