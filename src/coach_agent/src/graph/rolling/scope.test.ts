@@ -5,9 +5,9 @@ import { masterPlanToContent } from "../../agents/training/content.js";
 import { FrozenMasterPlanContextProvider } from "../master_plan/context.js";
 import { projectZones } from "../master_plan/phasing/content/project.js";
 import { createAssessmentSnapshot, createTestCompletedOutcomeV3, createTestWeeklyPlanDoc } from "../master_plan/testFixtures.js";
-import { type RollingFacts, verifyRollingFacts } from "./facts.js";
+import { type RollingFacts, seasonPeak, verifyRollingFacts } from "./facts.js";
 import { prePlanSeedKm, runRollingProjection } from "./projection.js";
-import { mondayOfWeek, type RollingProjectionScope, scopedPublishableDocs, scopedRollingWindow, weekIndexAt } from "./scope.js";
+import { mondayOfWeek, mondaySlotOpen, type RollingProjectionScope, scopedPublishableDocs, scopedRollingWindow, weekIndexAt } from "./scope.js";
 import { fromStoredContent } from "./storedContent.js";
 
 function must<T>(value: T | null | undefined, label: string): T {
@@ -591,4 +591,22 @@ test("D19 late second run replays the entire day once and duplicates do not coun
   assert.ok(result.pmc);
   assert.equal(Math.round((result.pmc.acute / result.pmc.chronic) * 100), 136);
   assert.equal(result.runs.length, 4);
+});
+
+test("night scan requires an explicit future Monday window in Shanghai", () => {
+  const detail = { available_training_windows: [{ day: "monday" as const, start_time: "05:45", end_time: "07:00" }] };
+  assert.equal(mondaySlotOpen(detail, "2026-11-01T16:00:00Z"), true);
+  assert.equal(mondaySlotOpen(detail, "2026-11-02T05:45:00+08:00"), false);
+  assert.equal(mondaySlotOpen(undefined, "2026-11-02T00:00:00+08:00"), false);
+  assert.equal(mondaySlotOpen(detail, "2026-11-03T00:00:00+08:00"), false);
+});
+
+test("FM peak requires a single classified run after the linked week's activation", async () => {
+  const { skeleton } = storedPlan();
+  const { activities } = await deterministicDeps().deps.contextProvider.loadRollingFacts("u", START_DATE, START_DATE);
+  const a = { ...activities[0]!, distanceM: 23500, loadCoverage: "complete", strideSessionClass: "long_easy" };
+  const linked = [{ monday: START_DATE, since: a.date.getTime() - 1 }];
+  assert.equal(seasonPeak([a, a], skeleton.weeks, linked, START_DATE, 1), 23.5);
+  assert.equal(seasonPeak([{ ...a, strideSessionClass: null }], skeleton.weeks, linked, START_DATE, 1), 0);
+  assert.equal(seasonPeak([a], skeleton.weeks, [{ monday: START_DATE, since: a.date.getTime() + 1 }], START_DATE, 1), 0);
 });

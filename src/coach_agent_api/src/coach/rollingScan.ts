@@ -30,6 +30,7 @@ import {
   evaluateRollingWindow,
   fromStoredContent,
   isMaintenanceWeeklyDoc,
+  mondaySlotOpen,
   type RollingWindow,
   storedWeeklyDocOf,
   toScanActivityRefs,
@@ -192,14 +193,13 @@ export function judgeUserScan(args: { plan: ScanPlanRef; context: ScanUserContex
   });
   let rollingWindow: RollingWindow | null = null;
   let rollingNote = "";
+  const hole = hasPublicationHole(
+    context.weeklyRows.map((w) => w.week_start),
+    master.planStartMonday,
+    currentWeek + 1,
+  );
   const openWindow =
-    !hasPublicationHole(
-      context.weeklyRows.map((w) => w.week_start),
-      master.planStartMonday,
-      currentWeek + 1,
-    ) &&
-    windowDecision.kind === "window" &&
-    addDays(asOfDay, 1) <= addDays(addDays(master.planStartMonday, (windowDecision.window.endWeek - 1) * 7), 6)
+    !hole && windowDecision.kind === "window" && addDays(asOfDay, 1) <= addDays(addDays(master.planStartMonday, (windowDecision.window.endWeek - 1) * 7), 6)
       ? windowDecision.window
       : null;
   if (openWindow !== null) {
@@ -212,13 +212,14 @@ export function judgeUserScan(args: { plan: ScanPlanRef; context: ScanUserContex
         request_id: randomUUID(),
         master_plan_id: masterId,
         as_of: asOf,
-        scope: scanScopeOf(plan, masterId, master, openWindow, currentWeek, asOfDay),
+        scope: scanScopeOf(plan, masterId, master, openWindow, currentWeek, asOf),
       },
     });
   } else {
     rollingWindow = null;
-    rollingNote =
-      windowDecision.kind === "window"
+    rollingNote = hole
+      ? "周课表中间存在缺口，请确认调整计划。"
+      : windowDecision.kind === "window"
         ? `批窗第 ${windowDecision.window.startWeek}-${windowDecision.window.endWeek} 周的可排日期已全部过去，没有需要发布的课程`
         : windowDecision.reason;
   }
@@ -284,8 +285,9 @@ export function scanScopeOf(
   master: ReturnType<typeof fromStoredContent>,
   rollingWindow: RollingWindow,
   currentWeek: number,
-  asOfDay: string,
+  asOf: string,
 ): RollingScope {
+  const asOfDay = shanghaiDay(asOf);
   const unavailable = master.availability.detail?.unavailable_days;
   const facts: ScopePlanFacts = {
     planStartMonday: master.planStartMonday,
@@ -297,9 +299,9 @@ export function scanScopeOf(
     rollingWindow.startWeek <= currentWeek &&
     currentWeek <= rollingWindow.endWeek &&
     residualWeekOmittable({ day: asOfDay, weekMonday: addDays(master.planStartMonday, (currentWeek - 1) * 7), unavailableDays: facts.unavailableDays });
-  return RollingScopeSchema.parse(
-    blockScopeOf({ facts, origin: "scan", day: asOfDay, window: rollingWindow, omittableWeeks: residualOmittable ? [currentWeek] : [] }),
-  );
+  const scope = blockScopeOf({ facts, origin: "scan", day: asOfDay, window: rollingWindow, omittableWeeks: residualOmittable ? [currentWeek] : [] });
+  if (rollingWindow.startWeek === currentWeek && mondaySlotOpen(master.availability.detail, asOf)) scope.earliest_date = asOfDay;
+  return RollingScopeSchema.parse(scope);
 }
 
 export interface RollingScanSummaryUser {

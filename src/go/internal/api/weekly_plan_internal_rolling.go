@@ -129,7 +129,7 @@ func (w *weeklyPlanRoutes) rollingPublishGuard(
 		for _, raw := range sessions {
 			session, _ := raw.(map[string]any)
 			day, _ := session["date"].(string)
-			if day < scope.EarliestDate || day <= scope.Day {
+			if day < scope.EarliestDate || (day == scope.Day && (scope.Origin != "scan" || scope.WeekStarts[0] != day)) {
 				return nil, &rollingPublishRejection{http.StatusConflict, "rolling_scope_violation"}
 			}
 		}

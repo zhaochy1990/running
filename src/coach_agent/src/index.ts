@@ -110,6 +110,7 @@ export {
   MAINTENANCE_COACH_NOTE_PREFIX,
   mergeAdjustedWeekDocs,
   mondayOfWeek,
+  mondaySlotOpen,
   recipeFor,
   runAdjustProjection,
   runRollingProjection,

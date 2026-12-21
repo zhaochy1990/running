@@ -1,4 +1,4 @@
-import { addDays, mondayOnOrBefore, shanghaiDay } from "@stride/contract";
+import { addDays, type LoadWeek, mondayOnOrBefore, shanghaiDay } from "@stride/contract";
 import { isRunLikeActivity, normalizeSessionClass, QUALITY_SESSION_CLASSES } from "../../data/activityClassification.js";
 import type { DailyTrainingLoad, SyncCoverage } from "../../data/dataProvider.js";
 import { advancePmc, type PmcState } from "../master_plan/phasing/content/schedule/scheduler.js";
@@ -41,8 +41,10 @@ export function verifyRollingFacts(facts: RollingFacts | undefined, asOf: string
   const activities = all.filter(isRunLikeActivity);
   const loads = new Map(facts.loads.map((l) => [l.date, l]));
   let pmc: PmcState | undefined;
+  let dayStart: PmcState | undefined;
   for (let date = addDays(monday, -28); date <= day; date = addDays(date, 1)) {
     const load = loads.get(date);
+    if (date === day && !all.some((a) => a.shanghaiDay === day) && load?.coverageStatus === "rest_confirmed") dayStart = pmc;
     const actual = all.filter((a) => a.shanghaiDay === date);
     if (actual.some((a) => isRunLikeActivity(a) && !(a.distanceM != null && Number.isFinite(a.distanceM) && a.distanceM > 0))) return { missing: date };
     if (load?.computedAt && !(load.computedAt.getTime() <= cutoff)) return { missing: date };
@@ -84,7 +86,7 @@ export function verifyRollingFacts(facts: RollingFacts | undefined, asOf: string
   }
   if (!pmc || pmc.chronic <= 0) return { missing: day };
   const runs = activities.filter((a) => a.shanghaiDay >= monday && a.shanghaiDay <= day);
-  return { pmc, activities, runs, monday, km: runs.reduce((n, a) => n + a.distanceM! / 1000, 0) };
+  return { pmc, dayStart, activities, runs, monday, km: runs.reduce((n, a) => n + a.distanceM! / 1000, 0) };
 }
 
 export function cannotCompleteWeek(runs: PhasingActivityInput[], remaining: number[], maxDays: number, quality: number, double: boolean, day: string) {
@@ -98,4 +100,29 @@ export function cannotCompleteWeek(runs: PhasingActivityInput[], remaining: numb
   }
   const completed = classes.filter((c) => QUALITY_SESSION_CLASSES.has(c!)).length;
   return !double && quality > completed + remaining.filter((d) => d < 5).length + 1;
+}
+
+export function seasonPeak(runs: RollingFacts["activities"], weeks: LoadWeek[], history: { monday: string; since: number }[], start: string, through: number) {
+  let peak = 0;
+  for (const { monday, since } of history) {
+    const index = (Date.parse(monday) - Date.parse(start)) / 604800000;
+    const week = weeks[index];
+    if (!week || week.week > through || week.role === "race" || week.role === "taper") continue;
+    for (const run of runs) {
+      const kind = normalizeSessionClass(run.strideSessionClass);
+      if (
+        (kind === "long_easy" || kind === "long_quality") &&
+        run.date.getTime() >= since &&
+        mondayOnOrBefore(run.shanghaiDay) === monday &&
+        run.durationS != null &&
+        run.durationS > 0 &&
+        run.loadCoverage === "complete" &&
+        !run.excludedFromPmc &&
+        run.distanceM != null &&
+        Number.isFinite(run.distanceM)
+      )
+        peak = Math.max(peak, run.distanceM / 1000);
+    }
+  }
+  return peak;
 }

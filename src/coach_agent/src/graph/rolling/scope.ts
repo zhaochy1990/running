@@ -1,9 +1,11 @@
-import { addDays } from "@stride/contract";
+import { type AvailabilityDetail, addDays, mondayOnOrBefore, shanghaiIso } from "@stride/contract";
 
 export interface RollingProjectionScope {
   kind: "block" | "target_only";
   day: string;
   earliestDate: string;
+  scan?: boolean;
+  historicalWeeks?: { monday: string; since: number }[];
   weekStarts: string[];
   targets: string[];
   omittable: string[];
@@ -144,4 +146,15 @@ export function scopedPublishableDocs<Doc extends { week_index?: number | undefi
     else missingWeeks.push({ week, monday });
   }
   return missingWeeks.length > 0 ? { kind: "conflict", missingWeeks } : { kind: "publish", docs: publish, omittedWeeks };
+}
+
+export function mondaySlotOpen(detail: AvailabilityDetail | undefined, asOf: string) {
+  const local = shanghaiIso(asOf);
+  const day = local.slice(0, 10);
+  if (day !== mondayOnOrBefore(day) || detail?.unavailable_days?.includes("monday")) return false;
+  const start = detail?.available_training_windows
+    ?.filter((w) => w.day === "monday")
+    .map((w) => w.start_time)
+    .sort()[0];
+  return start != null && local.slice(11, 16) < start;
 }

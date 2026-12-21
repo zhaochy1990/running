@@ -70,11 +70,14 @@ function rejectInfeasible(outcome: RollingOutcome): void {
   const first = outcome.failedChecks[0]?.id ?? "";
   const detail = `${outcome.reason}；failedChecks=${JSON.stringify(outcome.failedChecks)}`;
   if (first === "context_unavailable") throw new Error(`rolling evidence is temporarily unavailable: ${detail}`);
-  const code = ["rolling_evidence_missing", "no_current_capability_vdot", "phase_evidence_invalid"].includes(first)
-    ? ERROR_CODES.ROLLING_EVIDENCE_MISSING
-    : ["rolling_day_changed", "rolling_scope_violation"].includes(first)
-      ? ERROR_CODES.ROLLING_STATE_CHANGED
-      : ERROR_CODES.ROLLING_SCHEDULE_CONFLICT;
+  const code =
+    first === "rolling_dependency_pending"
+      ? ERROR_CODES.ROLLING_DEPENDENCY_PENDING
+      : ["rolling_evidence_missing", "no_current_capability_vdot", "phase_evidence_invalid"].includes(first)
+        ? ERROR_CODES.ROLLING_EVIDENCE_MISSING
+        : ["rolling_day_changed", "rolling_scope_violation"].includes(first)
+          ? ERROR_CODES.ROLLING_STATE_CHANGED
+          : ERROR_CODES.ROLLING_SCHEDULE_CONFLICT;
   throw newPermanentError(code, new Error(detail));
 }
 
@@ -192,6 +195,7 @@ function rejectedPublish(job: PlanJob, error: RollingPublishRejectedError, owned
 function receiptMatchesRows(receipt: WeeklyPlanAppliedWeek[], docs: WeeklyPlan[], rows: WeeklyPlanWeekRow[]): boolean {
   return (
     receipt.length === docs.length &&
+    docs.every((doc) => receipt.some((w) => w.week_start === mondayOf(doc) && w.plan_id && w.revision > 0 && !w.replaced)) &&
     receipt.every((week) =>
       rows.some((row) => row.week_start === week.week_start && row.revision === week.revision && row.plan_id === week.plan_id && row.materialized !== false),
     )
@@ -249,10 +253,25 @@ export async function runScopedRollingJob(
   const rollingDeps = observedRollingDeps(deps, stages, job.userId, true);
   const fixedWeeks = activeMondaysOf(rowsBefore, scope.targets);
   const rowsAtGeneration = rowsBefore;
+  const historicalWeeks = rowsBefore.flatMap((row) => {
+    if (
+      !row.materialized ||
+      row.revision !== 1 ||
+      row.master_plan_id !== rollingMasterId ||
+      !row.created_at ||
+      !active.createdAt ||
+      row.week_start >= scope.day
+    )
+      return [];
+    const since = Date.parse(row.created_at);
+    return since >= active.createdAt.getTime() ? [{ monday: row.week_start, since }] : [];
+  });
   const projectionScope = {
+    ...(historicalWeeks.length ? { historicalWeeks } : {}),
     kind: scope.kind,
     day: scope.day,
     earliestDate: scope.earliest_date,
+    ...(scope.origin === "scan" && scope.earliest_date === scope.day ? { scan: true } : {}),
     weekStarts: scope.week_starts,
     targets: scope.targets,
     omittable: scope.omittable,
@@ -287,7 +306,13 @@ export async function runScopedRollingJob(
       weeks: docs,
     });
   } catch (error) {
-    if (!(error instanceof RollingPublishRejectedError)) throw error;
+    if (!(error instanceof RollingPublishRejectedError)) {
+      if (!(await ownsJob(deps, job))) return { result: "", abandoned: true };
+      const found = await readRows().catch(() => null);
+      if (!found || !docs.every((doc) => found.some((r) => r.week_start === mondayOf(doc) && r.plan_id && r.materialized === true)))
+        stateChanged("rolling publish acknowledgement lost; check the stored calendar");
+      return resultOf(noOpBody(rollingMasterId, scope, "写入回执未确认，已回读现有课表。", readBackWeeks(found, openMondays)));
+    }
     const owned = await ownsJob(deps, job);
     if (error.code === "rolling_state_changed" && owned && retryOnConflict && serviceDay() === scope.day) {
       logger.warn({ jobId: job.jobId }, "rolling publish met a changed plan state; recomputing once on the same day and scope");
@@ -296,7 +321,7 @@ export async function runScopedRollingJob(
     return rejectedPublish(job, error, owned);
   }
 
-  const rowsFinal = await readRows();
+  const rowsFinal = await readRows().catch(() => stateChanged("rolling publish result cannot be read back"));
   const mandatory = openMondays.filter((monday) => !scope.omittable.includes(monday));
   const missing = mandatory.filter((monday) => !rowsFinal.some((row) => row.week_start === monday));
   if (missing.length > 0) stateChanged(`mandatory weeks are still unpublished after the write: ${missing.join(",")}`);

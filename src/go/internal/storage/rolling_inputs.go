@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"time"
 
 	"github.com/zhaochy1990/stride/internal/job"
@@ -67,7 +68,8 @@ func rollingInputs(tx *gorm.DB, uid string, scope *job.RollingScope, lock bool) 
 		query string
 		args  []any
 	}{
-		{"SELECT plan_id,revision,status,master_plan_id,week_start,content FROM weekly_plan WHERE user_id=? ORDER BY week_start", []any{uid}},
+		{"SELECT plan_id,status,revision,created_at,content FROM master_plan WHERE user_id=? ORDER BY plan_id", []any{uid}},
+		{"SELECT plan_id,revision,status,master_plan_id,week_start,created_at,content FROM weekly_plan WHERE user_id=? ORDER BY week_start", []any{uid}},
 		{"SELECT workout_id,date,source,kind,status,updated_at,plan_id,session_index,spec_json,total_distance_m,total_duration_s,estimated_dose FROM workout WHERE user_id=? AND date BETWEEN ? AND ? ORDER BY workout_id", []any{uid, first.Format(time.DateOnly), end}},
 		{"SELECT a.label_id,a.date,a.sport,a.sport_name,a.name,a.distance_m,a.duration_s,a.synced_at,t.session_class,t.training_dose,t.excluded_from_pmc,t.coverage_status,t.computed_at,t.algorithm_version,t.calibration_id FROM activities a LEFT JOIN activity_training_load t ON a.user_id=t.user_id AND a.label_id=t.label_id WHERE a.user_id=? AND a.date>=? AND a.date<? ORDER BY a.label_id", []any{uid, day.AddDate(0, 0, -730).UTC(), day.AddDate(0, 0, 1).UTC()}},
 		{"SELECT date,training_dose,acute_load,chronic_load,coverage_status,computed_at,algorithm_version,calibration_id,calibration_provenance_json FROM daily_training_load WHERE user_id=? AND date BETWEEN ? AND ? ORDER BY date", []any{uid, first.Format(time.DateOnly), scope.Day}},
@@ -91,7 +93,7 @@ func rollingInputs(tx *gorm.DB, uid string, scope *job.RollingScope, lock bool) 
 	return fmt.Sprintf("rolling/1:%x", h.Sum(nil)), nil
 }
 
-func checkRollingInputs(tx *gorm.DB, uid string, guard RollingPublishGuard, master *MasterPlan, items []WeeklyPlanBatchItem) error {
+func checkRollingInputs(tx *gorm.DB, uid string, guard *RollingPublishGuard, master *MasterPlan, items []WeeklyPlanBatchItem) error {
 	var running jobModel
 	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=? AND user_id=?", guard.JobID, uid).Take(&running).Error; err != nil {
 		return err
@@ -100,7 +102,15 @@ func checkRollingInputs(tx *gorm.DB, uid string, guard RollingPublishGuard, mast
 	if !ok || running.Type != job.RollingJobType || running.Status != string(job.StatusRunning) || running.Attempts != guard.ClaimAttempt || running.InputJSON != guard.InputJSON {
 		return ErrWeeklyPlanBoundaryChanged
 	}
+	guard.SlotDeadline = time.Time{}
 	var season struct {
+		Availability struct {
+			Windows []struct {
+				Day   string `json:"day"`
+				Start string `json:"start_time"`
+			} `json:"available_training_windows"`
+			Unavailable []string `json:"unavailable_days"`
+		} `json:"availability"`
 		Start string `json:"start_date"`
 		End   string `json:"end_date"`
 	}
@@ -128,6 +138,43 @@ func checkRollingInputs(tx *gorm.DB, uid string, guard RollingPublishGuard, mast
 	}
 	for _, item := range items {
 		monday, _ := job.ParseRollingDay(item.WeekStart)
+		if item.WeekStart == scope.Day {
+			var doc weeklyPlanWorkoutContent
+			if json.Unmarshal([]byte(item.Content), &doc) != nil {
+				return ErrWeeklyPlanBoundaryChanged
+			}
+			for _, session := range doc.Sessions {
+				if session.Date != scope.Day {
+					continue
+				}
+				if scope.Origin != "scan" || scope.EarliestDate != scope.Day || monday.Weekday() != time.Monday || slices.Contains(season.Availability.Unavailable, "monday") {
+					return ErrWeeklyPlanBoundaryChanged
+				}
+				for _, slot := range season.Availability.Windows {
+					if slot.Day != "monday" {
+						continue
+					}
+					start, err := time.ParseInLocation("2006-01-02 15:04", scope.Day+" "+slot.Start, timefmt.Shanghai)
+					if err != nil {
+						return ErrWeeklyPlanBoundaryChanged
+					}
+					if guard.SlotDeadline.IsZero() || start.Before(guard.SlotDeadline) {
+						guard.SlotDeadline = start
+					}
+				}
+				if guard.SlotDeadline.IsZero() || !time.Now().Before(guard.SlotDeadline) {
+					return ErrWeeklyPlanBoundaryChanged
+				}
+				var rest int64
+				if err := tx.Model(&DailyTrainingLoad{}).Where("user_id=? AND date=? AND coverage_status='rest_confirmed' AND training_dose=0", uid, scope.Day).Count(&rest).Error; err != nil {
+					return err
+				}
+				if rest != 1 {
+					return ErrWeeklyPlanBoundaryChanged
+				}
+				break
+			}
+		}
 		var conflicts int64
 		if err := tx.Model(&Workout{}).Where("user_id=? AND status=? AND date BETWEEN ? AND ?", uid, WorkoutStatusActive, item.WeekStart, monday.AddDate(0, 0, 6).Format(time.DateOnly)).Count(&conflicts).Error; err != nil {
 			return err

@@ -49,11 +49,12 @@ type batchApplyWeeklyPlansResponse struct {
 }
 
 type internalWeekRowResponse struct {
-	Materialized bool    `json:"materialized"`
-	WeekStart    string  `json:"week_start"`
-	MasterPlanID *string `json:"master_plan_id"`
-	PlanID       string  `json:"plan_id"`
-	Revision     int64   `json:"revision"`
+	Materialized bool      `json:"materialized"`
+	CreatedAt    time.Time `json:"created_at"`
+	WeekStart    string    `json:"week_start"`
+	MasterPlanID *string   `json:"master_plan_id"`
+	PlanID       string    `json:"plan_id"`
+	Revision     int64     `json:"revision"`
 }
 
 type listInternalWeeksResponse struct {
@@ -305,7 +306,7 @@ func (w *weeklyPlanRoutes) listInternalWeeks(c *gin.Context) {
 			return
 		}
 		weeks = append(weeks, internalWeekRowResponse{
-			Materialized: materialized[plan.PlanID], WeekStart: start.Format("2006-01-02"), MasterPlanID: plan.MasterPlanID, PlanID: plan.PlanID, Revision: plan.Revision,
+			CreatedAt: plan.CreatedAt, Materialized: materialized[plan.PlanID], WeekStart: start.Format("2006-01-02"), MasterPlanID: plan.MasterPlanID, PlanID: plan.PlanID, Revision: plan.Revision,
 		})
 	}
 	sort.Slice(weeks, func(i, j int) bool { return weeks[i].WeekStart < weeks[j].WeekStart })

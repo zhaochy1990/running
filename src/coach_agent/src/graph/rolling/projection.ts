@@ -44,9 +44,9 @@ import { halfMarathonTrainingPace, runwayWeeks as raceRunwayWeeks } from "../mas
 import { longRunMaxKmOfZone } from "../master_plan/phasing/sessionCaps.js";
 import type { AdjustRecipe } from "./adjust/recipes.js";
 import { type ExistingWeekRef, evaluateAdjustWindow } from "./adjust/window.js";
-import { cannotCompleteWeek, verifyRollingFacts } from "./facts.js";
+import { cannotCompleteWeek, seasonPeak, verifyRollingFacts } from "./facts.js";
 import { loadChecks, measuredWeeks, repairLoad, reviewLoad } from "./recheck.js";
-import { type RollingProjectionScope, scopedPublishableDocs, scopedRollingWindow } from "./scope.js";
+import { mondaySlotOpen, type RollingProjectionScope, scopedPublishableDocs, scopedRollingWindow } from "./scope.js";
 import { buildWeeklyDocs, freezePastSessions, mergeAdjustedWeekDocs } from "./weeklyDocs.js";
 import { currentWeekOf, evaluateRollingWindow, type RollingWindow } from "./window.js";
 
@@ -290,7 +290,15 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
   const historyRaw = historyKmOf(series, master.planStartMonday, Math.min(currentWeek - 1, master.totalWeeks));
   if (currentWeek > master.totalWeeks) return { decision: "no_op", reason: "计划已结束" };
   const availability = schedulingAvailabilityOf(master.availability.detail);
-  const remainingDays = (availability.availableWeekdays ?? [0, 1, 2, 3, 4, 5, 6]).filter((d) => !facts || addDays(facts.monday, d) > asOfDay);
+  const todayOpen =
+    scope?.scan &&
+    scope.earliestDate === asOfDay &&
+    facts?.dayStart &&
+    scope.targets.includes(asOfDay) &&
+    !scope.fixedWeeks.includes(asOfDay) &&
+    mondaySlotOpen(master.availability.detail, input.asOf);
+  const settledThrough = todayOpen ? addDays(asOfDay, -1) : asOfDay;
+  const remainingDays = (availability.availableWeekdays ?? [0, 1, 2, 3, 4, 5, 6]).filter((d) => !facts || addDays(facts.monday, d) > settledThrough);
   const runDays = new Set(facts?.runs.map((a) => a.shanghaiDay)).size;
   const remainingMax = Math.min(remainingDays.length, master.availability.weeklyRunDaysMax - runDays);
   const anchorWeek = scope || adjust ? Math.max(1, currentWeek) : 1;
@@ -315,6 +323,7 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
     recentWeeksKm,
     historyKm,
     rolling: !!scope,
+    confirmedLongRunKm: 0,
     returnSeed: !!scope && baseline.scenario === "detrain_return",
   };
   if (scope && baseline.scenario === "fallback_avg4" && baseline.avg4_km <= 0)
@@ -322,7 +331,7 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
   let skeletonNew = buildLoadPlan(loadInput);
   let omitted: string | undefined;
   let fixedDoc: WeeklyPlan | null | undefined;
-  let pmc = facts?.pmc;
+  let pmc = todayOpen ? facts?.dayStart : facts?.pmc;
   if (facts && scope && currentWeek >= 1) {
     const current = skeletonNew.weeks[currentWeek - 1]!;
     const open = scope.targets.filter((d) => !scope.fixedWeeks.includes(d));
@@ -354,7 +363,7 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
         return scopedInfeasible("context_unavailable", "已排周读取失败");
       }
       if ((scope.fixedWeeks.includes(facts.monday) && !fixedDoc) || (scope.kind === "target_only" && !fixedDoc && !impossible))
-        return scopedInfeasible("rolling_schedule_conflict", "本周仍需核实已有安排，请先完成本周排课。");
+        return scopedInfeasible("rolling_dependency_pending", "本周仍需核实已有安排，请先完成本周排课。");
       let km = facts.km;
       const future = fixedDoc?.sessions.filter((s) => s.kind === "run" && s.date > asOfDay) ?? [];
       if (
@@ -379,6 +388,10 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
     } else if (facts.runs.some((a) => !["easy", "recovery"].includes(a.strideSessionClass ?? "")) || current.km <= facts.km) {
       return scopedInfeasible("rolling_schedule_conflict", "本周实绩无法核实完整课包，不能重复补课。");
     }
+  }
+  if (facts && scope?.historicalWeeks && loadInput.distance === "FM") {
+    loadInput.confirmedLongRunKm = seasonPeak(facts.activities, skeletonNew.weeks, scope.historicalWeeks, master.planStartMonday, historyKm.length);
+    skeletonNew.checks = loadChecks(loadInput, skeletonNew.weeks);
   }
   let repaired = false;
   if (scope && skeletonNew.checks.some((c) => !c.pass)) {
@@ -455,7 +468,7 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
         role: week.role,
         totalKm: week.km - (facts && week.week === currentWeek ? facts.km : 0),
         ...(scope ? { rolling: true } : {}),
-        ...(facts && week.week === currentWeek ? { completedKm: facts.km, settledThrough: asOfDay, remainingDays, remainingMax } : {}),
+        ...(facts && week.week === currentWeek ? { completedKm: facts.km, settledThrough, remainingDays, remainingMax } : {}),
         longRunKm: week.lr,
         qualitySessions: qualityCap != null ? Math.min(week.q, qualityCap) : week.q,
         qualityFamily: master.race.distance === "HM" && week.canonical === "final_quality" ? "T 巡航与半马配速分段" : (QUALITY_FAMILY_OF[week.canonical] ?? ""),
@@ -529,6 +542,7 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
       scheduled = await generateWeekContent(batchInput, deps.models.contentModel, { pmcSeed });
     }
     for (let outer = 2; outer <= MAX_OUTER_CONTENT_TRIES && scheduled.source === "fallback"; outer++) {
+      if (scope && scheduled.attemptsDetail.every((a) => a.parseError)) break;
       logger.warn(
         {
           batch: `${window.startWeek}-${window.endWeek}`,
@@ -544,7 +558,7 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
     if (scheduled.source === "fallback")
       logger.warn(
         { batch: `${window.startWeek}-${window.endWeek}`, weeks: rows.map((row) => row.week), attempts: scheduled.attempts },
-        `rolling content fell back to the template after ${MAX_OUTER_CONTENT_TRIES} outer tries`,
+        "rolling content fell back to the template",
       );
 
     // ⑧ 偏差 + 周课文档；⑨ 过去日期处理区分两条路径：调整已有课表=按日合并
@@ -594,7 +608,7 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
     });
     let omittedWeeks: string[] | undefined;
     if (scope !== undefined) {
-      const cutoff = scope.earliestDate > asOfDay ? scope.earliestDate : addDays(asOfDay, 1);
+      const cutoff = scope.earliestDate > settledThrough ? scope.earliestDate : addDays(settledThrough, 1);
       if (weeklyDocs.some((doc) => doc.sessions.some((s) => s.kind === "run" && s.date < cutoff)))
         return scopedInfeasible("rolling_schedule_conflict", "排课结果包含已过时段。");
       weeklyDocs = freezePastSessions(weeklyDocs, addDays(cutoff, -1));

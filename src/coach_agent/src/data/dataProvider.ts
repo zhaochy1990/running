@@ -298,6 +298,7 @@ export interface RaceTarget {
   weekly_training_days: number;
 }
 export interface ActiveMasterPlanMetadata {
+  createdAt?: Date;
   planId: string;
   revision: number;
   status: string;

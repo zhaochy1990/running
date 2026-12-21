@@ -69,6 +69,7 @@ type WeeklyPlanBoundaryExpectation struct {
 }
 
 type RollingPublishGuard struct {
+	SlotDeadline                     time.Time
 	ExpectedInputs, JobID, InputJSON string
 	ClaimAttempt                     int
 	ExpectedMasterRevision           *int64
@@ -496,7 +497,7 @@ func (s *Store) applyWeeklyPlansBatch(
 				}
 			}
 			if guard != nil && guard.JobID != "" {
-				if err := checkRollingInputs(tx, uid, *guard, activeMaster, items); err != nil {
+				if err := checkRollingInputs(tx, uid, guard, activeMaster, items); err != nil {
 					return err
 				}
 			}
@@ -513,6 +514,9 @@ func (s *Store) applyWeeklyPlansBatch(
 					return err
 				}
 				results[week.index] = batchResultOf(created, replaced)
+			}
+			if guard != nil && !guard.SlotDeadline.IsZero() && !time.Now().Before(guard.SlotDeadline) {
+				return ErrWeeklyPlanBoundaryChanged
 			}
 			if guard != nil && guard.ExpectedDay != "" && timefmt.ShanghaiDayStr(time.Now()) != guard.ExpectedDay {
 				return ErrWeeklyPlanDayChanged

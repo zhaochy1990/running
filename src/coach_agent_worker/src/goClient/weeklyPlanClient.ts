@@ -18,6 +18,7 @@ export interface WeeklyPlanWeekRow {
   revision: number;
   plan_id?: string | null;
   materialized?: boolean;
+  created_at?: string;
 }
 
 export interface RollingPublishInput {
@@ -130,7 +131,7 @@ interface BatchApplyResponse {
 }
 
 interface ListWeeksResponse {
-  weeks?: Array<{ week_start?: unknown; master_plan_id?: unknown; revision?: unknown; plan_id?: unknown; materialized?: boolean }>;
+  weeks?: Array<{ week_start?: unknown; master_plan_id?: unknown; revision?: unknown; plan_id?: unknown; materialized?: boolean; created_at?: string }>;
   protocol?: unknown;
   insert_only_supported?: unknown;
 }
@@ -333,6 +334,7 @@ export class GoWeeklyPlanClient implements RollingWeeklyChannel, RollingPublishC
       week_start: String(row.week_start ?? ""),
       master_plan_id: typeof row.master_plan_id === "string" ? row.master_plan_id : null,
       revision: Number(row.revision ?? 0),
+      ...(typeof row.created_at === "string" ? { created_at: row.created_at } : {}),
       ...(typeof row.materialized === "boolean" ? { materialized: row.materialized } : {}),
       ...(typeof row.plan_id === "string" ? { plan_id: row.plan_id } : {}),
     }));

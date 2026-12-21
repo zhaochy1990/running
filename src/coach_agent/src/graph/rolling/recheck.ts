@@ -21,6 +21,7 @@ export function loadChecks(input: LoadInput, weeks: LoadWeek[]) {
     input.distance,
     input.longRunMaxKm,
     input.returnSeed,
+    input.confirmedLongRunKm,
   );
 }
 

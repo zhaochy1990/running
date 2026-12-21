@@ -35,6 +35,7 @@ export function validateLoad(
   /** 按能力换算的长跑公里上限（devops#1054）；缺省=只受距离封顶。 */
   longRunMaxKm?: number,
   returnSeed = false,
+  confirmedLongRunKm = 0,
 ): LoadCheck[] {
   const hm = distance === "HM";
   const checks: LoadCheck[] = [];
@@ -147,8 +148,10 @@ export function validateLoad(
   })();
   checks.push({
     id: "L3 LR曲线",
-    pass: lrMax >= lrFloor - TOLERANCE_KM && lrMax <= lrCeiling + TOLERANCE_KM && shareOk && weeks.at(-1)?.lr == null && monoOk,
-    detail: `峰${lrMax}/下限${r1(lrFloor)}-上限${r1(lrCeiling)} 份额${shareOk ? "✓" : "✗"} 单调${monoOk ? "✓" : "✗"}${factNote}`,
+    pass: Math.max(lrMax, confirmedLongRunKm) >= lrFloor - TOLERANCE_KM && lrMax <= lrCeiling + TOLERANCE_KM && shareOk && weeks.at(-1)?.lr == null && monoOk,
+    detail:
+      (confirmedLongRunKm > 0 ? `实绩峰${r1(confirmedLongRunKm)}；` : "") +
+      `峰${lrMax}/下限${r1(lrFloor)}-上限${r1(lrCeiling)} 份额${shareOk ? "✓" : "✗"} 单调${monoOk ? "✓" : "✗"}${factNote}`,
   });
 
   // 门 5：taper——赛周物理下限（≥比赛里程）+ 赛周 0.35-0.72×峰 OR 激活量合规、

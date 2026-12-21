@@ -77,6 +77,7 @@ export type {
 
 export interface LoadInput {
   returnSeed?: boolean;
+  confirmedLongRunKm?: number;
   rolling?: boolean;
   distance?: "FM" | "HM";
   raceDate?: string;
@@ -381,6 +382,7 @@ export function buildLoadPlan(input: LoadInput): LoadPlan {
     input.distance,
     input.longRunMaxKm,
     input.returnSeed,
+    input.confirmedLongRunKm,
   );
   return {
     weeks,

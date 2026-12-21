@@ -267,7 +267,7 @@ export class MySqlDataProvider implements DataProvider {
   async getMasterPlanMetadataForDate(userId: string, day: string): Promise<ActiveMasterPlanMetadata | null> {
     assertDay(day);
     const [rows] = await this.pool.query<RowDataPacket[]>(
-      `SELECT plan_id, revision, status, content
+      `SELECT plan_id, revision, status, content, created_at
 	         FROM master_plan
 	        WHERE user_id = ?
 	          AND content_version = 2
@@ -278,6 +278,7 @@ export class MySqlDataProvider implements DataProvider {
     const matches = rows
       .map((row) => ({
         planId: row.plan_id as string,
+        ...(row.created_at instanceof Date ? { createdAt: row.created_at } : {}),
         revision: row.revision as number,
         status: row.status as string,
         content: parsePlanContent(row.content, "master_plan"),

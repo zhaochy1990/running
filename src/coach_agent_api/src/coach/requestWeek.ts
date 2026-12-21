@@ -53,7 +53,7 @@ const FAILURE_HINTS: Record<string, string> = {
   rolling_evidence_missing: "近期训练记录还不完整，请先完成同步并等待分析更新，再重新发送排课请求。",
   rolling_schedule_conflict: "按当前的可用训练日和训练约束，这次排不出安全的课表。请检查可用训练日或调整计划后再试。",
   rolling_state_changed: "计划状态在排课期间发生了变化，请刷新训练计划后重新发送排课请求。",
-  rolling_dependency_pending: "本周的排课还在进行，完成后再请求下周。",
+  rolling_dependency_pending: "请先核实或生成本周课表，再请求下周。",
   rolling_publish_unsupported: "排课服务正在升级，请稍后重新发送排课请求。",
   kernel_rolling_infeasible: "按最近的训练记录，这次排不出符合负荷要求的课表。请核对近期训练记录或调整赛季目标。",
   kernel_rolling_no_master_plan: "目前没有覆盖这段时间的激活计划，请先启用赛季训练计划。",

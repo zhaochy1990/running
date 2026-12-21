@@ -594,3 +594,14 @@ test("a dose-only conflict consumes the same retry budget as a concurrent week",
   assert.equal(h.observed.length, 2);
   assert.equal(h.publish.publishes.length, 0);
 });
+
+test("a lost write response only reads back and cannot claim delivery", async () => {
+  const h = harness({ projection: () => completed([3, 4]) });
+  h.publish.outcome = async () => {
+    h.publish.rows.push(...["2026-08-24", "2026-08-31"].map((d) => ({ ...row(d, "stored-" + d), materialized: true })));
+    throw new Error("connection lost");
+  };
+  const result = parse(await createRollingJobHandler(h.deps, NOW)(h.job, heartbeat));
+  assert.equal(result.decision, "no_op");
+  assert.equal(h.publish.publishes.length, 1);
+});
