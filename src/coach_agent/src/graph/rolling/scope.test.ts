@@ -1208,7 +1208,7 @@ test("W0 missing watch calendar, unreadable plan and historical gaps never decay
 
 test("replaying today's reserved quality checks the previous day before adding its dose", async () => {
   for (const day of ["2026-08-08", "2026-08-03"])
-    for (const previous of ["quality", "easy", null]) {
+    for (const previous of ["quality", "easy", "strides", "long_easy", null]) {
       const spec = {
         schema: "run-workout/v1",
         name: "tempo",
@@ -1254,7 +1254,7 @@ test("replaying today's reserved quality checks the previous day before adding i
       const { master } = storedPlan();
       master.lastGeneratedWeek = 0;
       const result = await runScoped(master, h.deps, scopeOf({ day, earliestDate: addDays(day, 1), targets: [START_DATE], weekStarts: [START_DATE] }));
-      if (previous === "easy") assert.equal(result.decision, "completed");
+      if (previous === "easy" || previous === "strides" || previous === "long_easy") assert.equal(result.decision, "completed", result.decision==="infeasible" ? previous + ": "+result.reason : previous);
       else {
         assert.match(result.decision === "infeasible" ? result.reason : "", previous ? /固定质量课相邻/ : /分类待核实/);
         assert.equal(h.modelCalls.length, 0);

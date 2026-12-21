@@ -356,14 +356,14 @@ func TestRollingArchivedCustomStillPushed(t *testing.T) {
 		user, workout string
 		id            int64
 	}{{uuid.NewString(), row.WorkoutID, second}, {uid, uuid.NewString(), second}, {uid, row.WorkoutID, first}} {
-		if changed, err := st.ConfirmCustomWorkoutRemoval(ctx, bad.user, bad.workout, bad.id); err != nil || changed {
+		if changed, err := st.ConfirmScheduledWorkoutRemoval(ctx, bad.user, bad.workout, bad.id); err != nil || changed {
 			t.Fatal(err)
 		}
 	}
 	if got, err := st.GetLatestScheduledWorkoutForWorkout(ctx, uid, row.WorkoutID); err != nil || got.Status != "pushed" {
 		t.Fatal("wrong push removed")
 	}
-	if changed, err := st.ConfirmCustomWorkoutRemoval(ctx, uid, row.WorkoutID, second); err != nil || !changed {
+	if changed, err := st.ConfirmScheduledWorkoutRemoval(ctx, uid, row.WorkoutID, second); err != nil || !changed {
 		t.Fatal(err)
 	}
 	if e = apply(); !errors.Is(e, ErrWeeklyPlanBoundaryChanged) {

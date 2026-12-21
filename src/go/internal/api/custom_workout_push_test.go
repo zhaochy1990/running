@@ -269,3 +269,43 @@ func TestRePushRejectsUnidentifiedPrior(t *testing.T) {
 		t.Fatal("unknown prior was sent or deleted")
 	}
 }
+
+func TestCustomTargetNameNeverAuthorizesDeletion(t *testing.T) {
+	for _, mode := range []string{"first", "moved", "retry", "unknown"} {
+		t.Run(mode, func(t *testing.T) {
+			h, _, device, rows := newCustomPushHarness(t)
+			sends, deletes := 0, 0
+			if mode == "retry" {
+				pushedPriorFor(rows, "2026-08-12")
+				device.pushErr = errors.New("failed")
+				r := h.postCustomPush(t, "u1", "w-custom", "")
+				if r.Code != http.StatusBadGateway || rows.prior.Status != "skipped" || len(device.deleteCalls) != 1 {
+					t.Fatal("first attempt did not retire only the prior")
+				}
+				device.pushErr = nil
+				sends, deletes = 1, 1
+			}
+			if mode == "moved" {
+				pushedPriorFor(rows, "2026-08-11")
+			}
+			device.occupied = true
+			if mode == "unknown" {
+				device.deleteErr = errors.New("schedule unavailable")
+			}
+			r := h.postCustomPush(t, "u1", "w-custom", "")
+			if r.Code != http.StatusConflict || device.runCalls != sends || len(device.deleteCalls) != deletes || len(rows.recorded) != 0 {
+				t.Errorf("status=%d sends=%d deletes=%v", r.Code, device.runCalls, device.deleteCalls)
+			}
+			if mode == "retry" {
+				device.occupied = false
+				next := h.postCustomPush(t, "u1", "w-custom", "")
+				if next.Code != http.StatusOK || len(device.deleteCalls) != 1 || device.runCalls != 2 || len(rows.recorded) != 1 {
+					t.Fatal("retry did not recover after resolving collision")
+				}
+			}
+			if mode == "moved" && rows.prior.Status != "pushed" {
+				t.Error("moved prior lost before target verified")
+			}
+		})
+	}
+}

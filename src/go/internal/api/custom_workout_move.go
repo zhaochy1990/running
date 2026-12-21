@@ -34,7 +34,8 @@ type moveCustomWorkoutRequest struct {
 // re-publish to the new date failed.
 type moveCustomWorkoutResponse struct {
 	planSessionDTO
-	WatchSynced bool `json:"watch_synced"`
+	WatchSynced bool   `json:"watch_synced"`
+	WatchDetail string `json:"watch_detail,omitempty"`
 }
 
 // moveCustomWorkout moves the caller's custom workout to another date: DB
@@ -81,7 +82,7 @@ func (w *workoutRoutes) moveCustomWorkout(c *gin.Context) {
 	// state (a prior push stranded on another date by an earlier failed move
 	// stays reported as out of sync).
 	if row.Date == req.Date {
-		w.respondMoved(c, *row, known && (prior == nil || prior.Date == req.Date), prior != nil)
+		w.respondMoved(c, *row, known && (prior == nil || prior.Date == req.Date), prior != nil, "")
 		return
 	}
 
@@ -111,6 +112,7 @@ func (w *workoutRoutes) moveCustomWorkout(c *gin.Context) {
 	// trivially satisfied. Any failure — including a provider without delete
 	// capability — only downgrades watch_synced; it never fails the move.
 	watchSynced := known
+	var watchDetail string
 	pushed := prior != nil
 	if prior != nil {
 		if _, serr := w.syncCustomWorkoutToWatch(ctx, uid, moved, ""); serr != nil {
@@ -118,20 +120,23 @@ func (w *workoutRoutes) moveCustomWorkout(c *gin.Context) {
 				zap.String("user", uid), zap.String("workout", workoutID),
 				zap.Int("status", serr.status), zap.String("detail", serr.detail))
 			watchSynced = false
+			if serr.status == http.StatusConflict {
+				watchDetail = serr.detail
+			}
 			latest, _ := w.latestPushedForWorkout(ctx, uid, workoutID)
 			pushed = latest != nil
 		}
 	}
-	w.respondMoved(c, *moved, watchSynced, pushed)
+	w.respondMoved(c, *moved, watchSynced, pushed, watchDetail)
 }
 
 // respondMoved writes the move response: the row's DTO plus the watch-sync
 // outcome. pushed mirrors listPlanSessions semantics (a pushed
 // scheduled_workout row exists for this workout_id).
-func (w *workoutRoutes) respondMoved(c *gin.Context, row storage.Workout, watchSynced, pushed bool) {
+func (w *workoutRoutes) respondMoved(c *gin.Context, row storage.Workout, watchSynced, pushed bool, detail string) {
 	dto := newPlanSessionDTO(row)
 	dto.Pushed = pushed
-	c.JSON(http.StatusOK, moveCustomWorkoutResponse{planSessionDTO: dto, WatchSynced: watchSynced})
+	c.JSON(http.StatusOK, moveCustomWorkoutResponse{planSessionDTO: dto, WatchSynced: watchSynced, WatchDetail: detail})
 }
 
 func (w *workoutRoutes) latestPushedForWorkout(ctx context.Context, uid, workoutID string) (*storage.ScheduledWorkout, bool) {

@@ -5,6 +5,7 @@
 package coros
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -80,61 +81,20 @@ func (p *Provider) PushStrengthWorkout(ctx context.Context, user string, w provi
 // expects YYYYMMDD so it is coerced. Returns true when at least one matching
 // entity was deleted, false when no STRIDE entries existed (still success).
 func (p *Provider) DeleteScheduledWorkout(ctx context.Context, user, date, name string) (bool, error) {
-	return p.deleteScheduledWorkout(ctx, user, date, name, nil)
-}
-
-func (p *Provider) ClearCustomWorkout(ctx context.Context, user, date, name, watchID string) (bool, error) {
-	return p.deleteScheduledWorkout(ctx, user, date, name, &watchID)
-}
-
-func (p *Provider) deleteScheduledWorkout(ctx context.Context, user, date, name string, watchID *string) (bool, error) {
 	client, err := p.clientFor(ctx, user)
 	if err != nil {
 		return false, err
 	}
 	corosDate := strings.ReplaceAll(date, "-", "")
-	data, err := client.QuerySchedule(ctx, corosDate, corosDate)
+	sched, err := readWorkoutDay(ctx, client, corosDate)
 	if err != nil {
 		return false, err
-	}
-	var sched struct {
-		PlanID   any              `json:"id"`
-		Entities []map[string]any `json:"entities"`
-		Programs []map[string]any `json:"programs"`
-	}
-	if err := json.Unmarshal(data, &sched); err != nil {
-		return false, fmt.Errorf("coros: decode schedule: %w", err)
-	}
-	if watchID != nil {
-		if sched.Entities == nil || sched.Programs == nil || strAny(sched.PlanID) == "" || name == "" {
-			return false, nil
-		}
-		if len(sched.Entities) == 0 {
-			return len(sched.Programs) == 0, nil
-		}
-		if *watchID == "" {
-			return false, nil
-		}
-		matches := 0
-		for _, entity := range sched.Entities {
-			if strAny(entity["idInPlan"]) == *watchID {
-				matches++
-			}
-		}
-		if matches != 1 {
-			return false, nil
-		}
 	}
 	// The schedule API returns names in programs[] (parallel array), not on the
 	// entity itself — entities only carry idInPlan / planProgramId references.
 	namesByIDInPlan := make(map[string]string, len(sched.Programs))
 	for _, prog := range sched.Programs {
 		if idip := firstNonEmpty(prog, "idInPlan", "id"); idip != "" {
-			if watchID != nil {
-				if _, duplicate := namesByIDInPlan[idip]; duplicate || strAny(prog["idInPlan"]) == "" {
-					return false, nil
-				}
-			}
 			namesByIDInPlan[idip] = strAny(prog["name"])
 		}
 	}
@@ -149,9 +109,6 @@ func (p *Provider) deleteScheduledWorkout(ctx context.Context, user, date, name 
 			continue
 		}
 		idip := firstNonEmpty(entity, "idInPlan", "planProgramId")
-		if watchID != nil && strAny(entity["idInPlan"]) != *watchID {
-			continue
-		}
 		programName := namesByIDInPlan[idip]
 		// Always require the [STRIDE] prefix (project rule: never delete
 		// user-authored watch entries).
@@ -170,6 +127,110 @@ func (p *Provider) deleteScheduledWorkout(ctx context.Context, user, date, name 
 		deleted++
 	}
 	return deleted > 0, nil
+}
+
+type workoutDay struct {
+	PlanID   any              `json:"id"`
+	Entities []map[string]any `json:"entities"`
+	Programs []map[string]any `json:"programs"`
+}
+
+func readWorkoutDay(ctx context.Context, client *Client, day string) (workoutDay, error) {
+	var sched workoutDay
+	data, err := client.QuerySchedule(ctx, day, day)
+	if err != nil {
+		return sched, err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(&sched); err != nil {
+		return sched, fmt.Errorf("coros: decode schedule: %w", err)
+	}
+	return sched, nil
+}
+
+func (p *Provider) ClearCustomWorkout(ctx context.Context, user, date, name, watchID string) (bool, error) {
+	if watchID == "" {
+		return false, nil
+	}
+	client, err := p.clientFor(ctx, user)
+	if err != nil {
+		return false, err
+	}
+	day := strings.ReplaceAll(date, "-", "")
+	sched, err := readWorkoutDay(ctx, client, day)
+	if err != nil {
+		return false, err
+	}
+	entity, confirmed := sched.match(day, name, watchID)
+	if entity == nil {
+		return confirmed, nil
+	}
+	_, err = client.DeleteScheduledWorkout(ctx, entity, strAny(sched.PlanID))
+	return err == nil, err
+}
+
+func (p *Provider) WorkoutTargetAvailable(ctx context.Context, user, date, name string) (bool, error) {
+	client, err := p.clientFor(ctx, user)
+	if err != nil {
+		return false, err
+	}
+	day := strings.ReplaceAll(date, "-", "")
+	sched, err := readWorkoutDay(ctx, client, day)
+	if err != nil {
+		return false, err
+	}
+	_, available := sched.match(day, name, "")
+	return available, nil
+}
+
+func scheduleID(raw any) string {
+	switch id := raw.(type) {
+	case string:
+		return strings.TrimSpace(id)
+	case json.Number:
+		return id.String()
+	default:
+		return ""
+	}
+}
+
+func (s workoutDay) match(day, name, watchID string) (map[string]any, bool) {
+	if s.Entities == nil || s.Programs == nil || scheduleID(s.PlanID) == "" || strings.TrimSpace(name) == "" {
+		return nil, false
+	}
+	name = provider.ApplyStrideWorkoutPrefix(name)
+	names := make(map[string]string, len(s.Programs))
+	for _, program := range s.Programs {
+		id := scheduleID(program["idInPlan"])
+		title, _ := program["name"].(string)
+		if id == "" || strings.TrimSpace(title) == "" || names[id] != "" {
+			return nil, false
+		}
+		names[id] = title
+	}
+	var match map[string]any
+	sameName := false
+	for _, entity := range s.Entities {
+		id := scheduleID(entity["idInPlan"])
+		title, known := names[id]
+		if !known || scheduleID(entity["happenDay"]) != day || (watchID != "" && id != watchID && scheduleID(entity["planProgramId"]) == watchID) {
+			return nil, false
+		}
+		delete(names, id)
+		same := title == name || strings.HasPrefix(title, name+hrCapSuffixPrefix)
+		if id == watchID {
+			if !same || scheduleID(entity["id"]) == "" {
+				return nil, false
+			}
+			match = entity
+		}
+		sameName = sameName || same
+	}
+	if len(names) != 0 {
+		return nil, false
+	}
+	return match, match != nil || !sameName
 }
 
 // QuerySchedule lists the workouts scheduled in [start, end] (ISO YYYY-MM-DD)

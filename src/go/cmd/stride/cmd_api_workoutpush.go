@@ -54,12 +54,18 @@ func (a workoutPushAdapter) PushStrengthWorkout(ctx context.Context, user string
 	return p.PushStrengthWorkout(ctx, user, w)
 }
 
-func (a workoutPushAdapter) DeleteScheduledWorkout(ctx context.Context, user, date, name string) (bool, error) {
+func (a workoutPushAdapter) WorkoutTargetAvailable(ctx context.Context, user, date, name string) (bool, error) {
 	p, _, err := a.build(ctx, user)
 	if err != nil {
 		return false, err
 	}
-	return p.DeleteScheduledWorkout(ctx, user, date, name)
+	reader, ok := p.(interface {
+		WorkoutTargetAvailable(context.Context, string, string, string) (bool, error)
+	})
+	if !ok {
+		return false, nil
+	}
+	return reader.WorkoutTargetAvailable(ctx, user, date, name)
 }
 
 // DeleteWorkoutByID forwards the precise by-id deletion (Garmin) when the
@@ -89,7 +95,7 @@ func (a workoutPushAdapter) ClearCustomWorkout(ctx context.Context, user string,
 		return false, nil
 	}
 	if info.Name != "coros" {
-		return p.DeleteScheduledWorkout(ctx, user, prior.Date, prior.Name)
+		return false, nil
 	}
 	cleaner, ok := p.(interface {
 		ClearCustomWorkout(context.Context, string, string, string, string) (bool, error)

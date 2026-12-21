@@ -34,7 +34,7 @@ import { buildProvenSessions, type ContentGeneratorInput, type ContentWeekRow, Q
 import { generateWeekContent, type ScheduledOutcome, WeekCapacityError } from "../master_plan/phasing/content/generate.js";
 import { projectZones } from "../master_plan/phasing/content/project.js";
 import { doubleSessionAllowed, schedulingAvailabilityOf } from "../master_plan/phasing/content/schedule/availability.js";
-import { boundaryBefore, publishedWeekFacts } from "../master_plan/phasing/content/schedule/boundary.js";
+import { actualFact, boundaryBefore, publishedWeekFacts } from "../master_plan/phasing/content/schedule/boundary.js";
 import { contextMetrics, type DayFact } from "../master_plan/phasing/content/schedule/distribution.js";
 import { courseDose, DEFAULT_DOSE_COEFFICIENTS } from "../master_plan/phasing/content/schedule/dose.js";
 import { DOUBLE_ADMISSION_KM, longRunCalendarOk, RATIO_CAP, RATIO_CAP_EPS, scheduleGates } from "../master_plan/phasing/content/schedule/gates.js";
@@ -356,6 +356,12 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
   let pending: WeeklyPlan["sessions"] = [];
   let work = { quality: 0, intensity: 0 };
   let completedLongKm: number | undefined;
+  const todayQuality =
+    !!facts &&
+    actualFact(
+      asOfDay,
+      facts.runs.filter((a) => a.shanghaiDay === asOfDay),
+    ).quality === true;
   let replayedThrough = settledThrough;
   const fixedDocs = new Map<string, Pick<WeeklyPlan, "sessions">>();
   let fixedDoc: WeeklyPlan | null | undefined;
@@ -449,7 +455,6 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
         (scope.currentPublished || scope.fixedWeeks.includes(facts.monday) || (!beforeStart && !impossible && open.includes(addDays(facts.monday, 7))))
       )
         return scopedInfeasible("rolling_dependency_pending", "本周仍需核实已有安排，请先完成本周排课。");
-      const todayQuality = facts.runs.some((a) => a.shanghaiDay === asOfDay && !["easy", "recovery"].includes(a.strideSessionClass ?? ""));
       let priorQuality: boolean | null = todayQuality;
       replayedThrough = asOfDay;
       for (let monday = facts.monday; monday < (firstOpen ?? facts.monday); monday = addDays(monday, 7)) {
@@ -494,7 +499,7 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
             pmc = facts.initial;
             replayedThrough = addDays(asOfDay, -1);
             const previous = facts.activities.filter((a) => a.shanghaiDay === replayedThrough);
-            priorQuality = previous.every(knownRollingClass) ? previous.some((a) => !["easy", "recovery"].includes(a.strideSessionClass ?? "")) : null;
+            priorQuality = actualFact(replayedThrough, previous).quality;
           }
         }
         if (extra.length) fixedDocs.set(monday, { sessions: [...(doc?.sessions ?? []), ...extra] });
@@ -656,7 +661,7 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
           ? {
               completedKm: facts.km,
               completedIntensity: work.intensity,
-              previousQuality: facts.runs.some((a) => a.shanghaiDay === asOfDay && !["easy", "recovery"].includes(a.strideSessionClass ?? "")),
+              previousQuality: todayQuality,
               settledThrough,
               remainingDays,
               remainingMax,

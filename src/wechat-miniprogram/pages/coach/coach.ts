@@ -1432,7 +1432,7 @@ Page<CoachPageData, CoachPageHandlers>({
         wx.showToast({ title: '已改期', icon: 'success' });
       } else {
         this.markCustomWorkoutCard(messageId, '已改期·手表未同步', false, false);
-        wx.showToast({ title: '已改期，手表暂未同步', icon: 'none' });
+        wx.showToast({ title: res.watch_detail || '已改期，请核对手表日程', icon: 'none' });
       }
     } catch {
       wx.showToast({ title: '改期失败，请稍后再试', icon: 'none' });

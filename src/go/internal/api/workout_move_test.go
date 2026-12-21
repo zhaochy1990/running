@@ -86,13 +86,8 @@ func TestMoveCustomWorkoutPushedRepublishesToNewDate(t *testing.T) {
 	if pusher.runCalls != 1 {
 		t.Fatalf("runCalls = %d, want 1", pusher.runCalls)
 	}
-	// … sweeping both the old and the new date.
-	swept := map[string]bool{}
-	for _, call := range pusher.deleteCalls {
-		swept[strings.SplitN(call, "\x00", 2)[0]] = true
-	}
-	if !swept["2026-08-12"] || !swept["2026-08-15"] {
-		t.Fatalf("sweep dates = %v, want old 2026-08-12 + new 2026-08-15", swept)
+	if len(pusher.deleteCalls) != 1 || !strings.HasPrefix(pusher.deleteCalls[0], "2026-08-12\x00") || len(pusher.checked) != 1 || pusher.checked[0] != "2026-08-15" {
+		t.Fatalf("unexpected deletes %v or target reads %v", pusher.deleteCalls, pusher.checked)
 	}
 	// … recording the new scheduled_workout row and superseding the prior one.
 	if len(swstore.recorded) != 1 {
@@ -232,5 +227,15 @@ func TestMoveCustomWorkoutRepublishStampsSpecEmbeddedDate(t *testing.T) {
 	spec := swstore.recorded[0].SpecJSON
 	if !strings.Contains(spec, `"date":"2026-08-15"`) || strings.Contains(spec, "2026-08-12") {
 		t.Fatalf("recorded spec embeds a stale date: %s", spec)
+	}
+}
+
+func TestMoveToOccupiedWatchDayPreservesOriginal(t *testing.T) {
+	h, _, device, rows := newCustomPushHarness(t)
+	pushedPriorFor(rows, "2026-08-12")
+	device.occupied = true
+	got := decodeMoveBody(t, h.postCustomMove(t, "u1", "w-custom", `{"date":"2026-08-15"}`))
+	if got.WatchSynced || !got.Pushed || got.Date != "2026-08-15" || !strings.Contains(got.WatchDetail, "同名") || len(device.deleteCalls) != 0 || device.runCalls != 0 || rows.prior.Status != "pushed" {
+		t.Fatal("move hid collision or changed watch")
 	}
 }

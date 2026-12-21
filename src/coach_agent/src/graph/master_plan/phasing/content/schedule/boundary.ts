@@ -28,7 +28,7 @@ const sumOf = (values: ReadonlyArray<number | null | undefined>): number | null 
 const restFact = (date: string): DayFact => ({ date, run: false, runMinutes: 0, loadPt: 0, key: false, quality: false });
 
 /** 实绩日：≥0.5km 的跑步活动算跑步，同日多条合计。 */
-function actualFact(date: string, activities: readonly PhasingActivityInput[]): DayFact {
+export function actualFact(date: string, activities: readonly PhasingActivityInput[]): DayFact {
   const runs = activities.filter((activity) => isRunLikeActivity(activity) && ((activity.distanceM ?? 0) / 1000 >= RUN_DAY_MIN_KM || "labelId" in activity));
   if (runs.length === 0) return restFact(date);
   return {

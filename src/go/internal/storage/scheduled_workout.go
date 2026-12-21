@@ -178,12 +178,12 @@ func (s *Store) RecordPushedScheduledWorkout(
 	return row.ID, nil
 }
 
-func (s *Store) ConfirmCustomWorkoutRemoval(ctx context.Context, userID, workoutID string, id int64) (bool, error) {
+func (s *Store) ConfirmScheduledWorkoutRemoval(ctx context.Context, userID, workoutID string, id int64) (bool, error) {
 	uid, err := canonicalUserID(userID)
 	if err != nil {
 		return false, err
 	}
-	result := s.db.WithContext(ctx).Model(&ScheduledWorkout{}).Where("id=? AND user_id=? AND workout_id=? AND status=?", id, uid, workoutID, ScheduledWorkoutStatusPushed).Updates(map[string]any{"status": ScheduledWorkoutStatusSkipped, "updated_at": time.Now().UTC()})
+	result := s.db.WithContext(ctx).Model(&ScheduledWorkout{}).Where("id=? AND user_id=? AND workout_id <=> NULLIF(?,'') AND status=?", id, uid, workoutID, ScheduledWorkoutStatusPushed).Updates(map[string]any{"status": ScheduledWorkoutStatusSkipped, "updated_at": time.Now().UTC()})
 	return result.RowsAffected == 1, result.Error
 }
 

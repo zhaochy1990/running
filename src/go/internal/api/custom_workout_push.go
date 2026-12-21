@@ -164,48 +164,9 @@ func (w *workoutRoutes) syncCustomWorkoutToWatch(ctx context.Context, uid string
 		w.log.Error("get latest scheduled workout failed", zapErr(err), zap.String("user", uid))
 		return nil, &customWatchSyncError{status: http.StatusInternalServerError, detail: "internal error"}
 	}
-	var priorID *int64
-	priorWasPushed := false
-	priorPushedDate := ""
-	if prior != nil {
-		id := prior.ID
-		priorID = &id
-		if prior.Status == storage.ScheduledWorkoutStatusPushed {
-			if prior.Provider == nil || *prior.Provider != info.Name || prior.Name == "" {
-				return nil, &customWatchSyncError{status: http.StatusConflict, detail: "Prior watch workout identity is unconfirmed"}
-			}
-			priorWasPushed = true
-			priorPushedDate = prior.Date
-		}
-	}
-
-	// Delete sweep — same discipline as the weekly push: clear the target date
-	// plus the prior pushed date when the workout moved; [STRIDE] prefix +
-	// exact name filtering keeps user-authored watch entries untouched.
-	if info.Capabilities.Has(provider.CapDeleteWorkout) {
-		if priorWasPushed {
-			cleared, err := w.pusher.ClearCustomWorkout(ctx, uid, prior)
-			if err != nil || !cleared {
-				return nil, &customWatchSyncError{status: http.StatusConflict, detail: "Prior watch workout removal is unconfirmed"}
-			}
-			removed, err := w.swstore.ConfirmCustomWorkoutRemoval(ctx, uid, row.WorkoutID, prior.ID)
-			if err != nil {
-				return nil, &customWatchSyncError{status: http.StatusInternalServerError, detail: "Could not record watch removal"}
-			}
-			if !removed {
-				return nil, &customWatchSyncError{status: http.StatusConflict, detail: "Prior watch workout changed"}
-			}
-		}
-		if priorPushedDate != workout.Date {
-			if _, err := w.pusher.DeleteScheduledWorkout(ctx, uid, workout.Date, workout.Name); err != nil {
-				return nil, &customWatchSyncError{status: http.StatusConflict, detail: "Target watch schedule is unconfirmed"}
-			}
-		}
-	} else if priorWasPushed {
-		return nil, &customWatchSyncError{status: http.StatusBadRequest,
-			detail: fmt.Sprintf(
-				"Provider %q does not support deletion; remove the prior workout from the watch manually before re-pushing",
-				info.Name)}
+	priorID, problem := prepareWatchPush(ctx, w.pusher, w.swstore, uid, row.WorkoutID, info, workout, prior)
+	if problem != nil {
+		return nil, problem
 	}
 
 	// Push to the watch.
@@ -221,12 +182,6 @@ func (w *workoutRoutes) syncCustomWorkoutToWatch(ctx context.Context, uid string
 		return nil, &customWatchSyncError{status: http.StatusBadGateway, detail: "Could not push workout to watch service"}
 	}
 
-	// Push succeeded — record the new scheduled_workout row (identity =
-	// workout_id) and supersede the prior pushed row.
-	priorToSupersede := priorID
-	if !priorWasPushed {
-		priorToSupersede = nil
-	}
 	newID, err := w.swstore.RecordPushedScheduledWorkout(ctx, uid, storage.RecordPushedWorkoutInput{
 		WorkoutID:         row.WorkoutID,
 		PushDate:          workout.Date,
@@ -235,7 +190,7 @@ func (w *workoutRoutes) syncCustomWorkoutToWatch(ctx context.Context, uid string
 		SpecJSON:          workout.SpecJSON,
 		Provider:          info.Name,
 		ProviderWorkoutID: providerWorkoutID,
-		PriorID:           priorToSupersede,
+		PriorID:           priorID,
 	})
 	if err != nil {
 		w.log.Error("record pushed scheduled workout failed", zapErr(err), zap.String("user", uid))

@@ -75,6 +75,15 @@ func TestScheduledWorkoutRecordAndSupersede(t *testing.T) {
 		t.Errorf("pushed_at not stamped: %v", latest.PushedAt)
 	}
 
+	if ok, err := st.ConfirmScheduledWorkoutRemoval(ctx, uid, uuid.NewString(), latest.ID); err != nil || ok {
+		t.Fatalf("custom identity cleared weekly row: %v", err)
+	}
+	if ok, err := st.ConfirmScheduledWorkoutRemoval(ctx, uid, "", latest.ID); err != nil || !ok {
+		t.Fatalf("weekly row was not retired: %v", err)
+	}
+	if ok, err := st.ConfirmScheduledWorkoutRemoval(ctx, uid, "", latest.ID); err != nil || ok {
+		t.Fatalf("stale weekly row was cleared: %v", err)
+	}
 	var priorRow ScheduledWorkout
 	if err := st.db.WithContext(ctx).First(&priorRow, id1).Error; err != nil {
 		t.Fatalf("read prior: %v", err)

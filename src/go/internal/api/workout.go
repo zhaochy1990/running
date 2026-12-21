@@ -409,7 +409,7 @@ func (w *workoutRoutes) deleteWatchCopy(ctx context.Context, uid string, row *st
 		return
 	}
 	confirmed := func() {
-		if _, err := w.swstore.ConfirmCustomWorkoutRemoval(ctx, uid, row.WorkoutID, sw.ID); err != nil {
+		if _, err := w.swstore.ConfirmScheduledWorkoutRemoval(ctx, uid, row.WorkoutID, sw.ID); err != nil {
 			w.log.Warn("watch removal could not be recorded", zapErr(err))
 		}
 	}
