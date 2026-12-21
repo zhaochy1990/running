@@ -64,6 +64,10 @@ const AEROBIC_FLOOR_ROLE_CUT: Record<string, number> = { progress: 0, absorb: 0.
 /** P2 相邻判定容差（无——相邻=周内位差恰 1）。 */
 const LR_EVE_KM_TOL = 0.1;
 
+export function longRunCalendarOk(lrWd: number | null, easyOnly: boolean, saturdayKm: number) {
+  return lrWd === 6 && easyOnly && saturdayKm <= LR_EVE_MAX_KM + LR_EVE_KM_TOL;
+}
+
 /** P6 比值 cap（越界=调度无解上浮；scheduler 修复与门判定共用单源）。 */
 export const RATIO_CAP = 1.3;
 /** P6 舍入容差（ratio 取整 2 位的粒度）。 */
@@ -112,8 +116,14 @@ export function scheduleGates(input: GateInput): ScheduleCheck[] {
   // E 带中点：周六课 recovery time 步折算锚（sessionKm 同源；E 带缺失传 null）
   const eMid = easyMidOfZones(zones);
   const satKm = sat.sessions.reduce((s, w) => s + (sessionKm(w, eMid) ?? 0), 0);
-  const satLight = sat.sessions.every((w) => w.type === "E") && (sat.sessions.length === 0 || satKm <= LR_EVE_MAX_KM + LR_EVE_KM_TOL);
-  const p3Ok = row.longRunKm == null ? lrs.length === 0 : lrWd === 6 && satLight;
+  const p3Ok =
+    row.longRunKm == null
+      ? lrs.length === 0
+      : longRunCalendarOk(
+          lrWd,
+          sat.sessions.every((w) => w.type === "E"),
+          satKm,
+        );
   checks.push({
     id: "P3 LR周日+前日轻量",
     pass: p3Ok,

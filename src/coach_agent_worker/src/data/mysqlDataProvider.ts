@@ -304,9 +304,30 @@ export class MySqlDataProvider implements DataProvider {
   /**
    * 区间内活动按 date 升序，`laps` 恒为空（列表查询用，不碰 laps 表）。
    */
+  async getReservedWorkouts(userId: string, day: string, end: string) {
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      `SELECT w.workout_id,w.date,w.kind,w.spec_json,w.total_distance_m,w.estimated_dose,w.updated_at,
+      EXISTS(SELECT 1 FROM scheduled_workout s WHERE s.user_id=w.user_id AND s.workout_id=w.workout_id AND s.status IN ('pushed','completed')) AS linked
+      FROM workout w WHERE w.user_id=? AND w.source<>'weekly' AND w.status='active' AND (w.date BETWEEN ? AND ? OR EXISTS(
+        SELECT 1 FROM scheduled_workout s WHERE s.user_id=w.user_id AND s.workout_id=w.workout_id AND s.status IN ('pushed','completed') AND s.date BETWEEN ? AND ?))
+      ORDER BY w.workout_id`,
+      [userId, day, end, day, end],
+    );
+    return rows.map((r) => ({
+      id: String(r.workout_id),
+      date: String(r.date),
+      kind: String(r.kind),
+      spec: r.spec_json ? (JSON.parse(r.spec_json) as unknown) : null,
+      meters: r.total_distance_m as number | null,
+      dose: r.estimated_dose as number | null,
+      watch: !!r.linked,
+      updatedAt: r.updated_at as Date,
+    }));
+  }
+
   async getFixedRuns(userId: string, monday: string, day: string) {
     const [rows] = await this.pool.query<RowDataPacket[]>(
-      `SELECT week_folder,planned_date,date,session_index,status,completed_label_id,spec_json,pushed_at FROM scheduled_workout WHERE user_id=? AND kind='run' AND workout_id IS NULL AND status IN ('pushed','completed') AND (planned_date BETWEEN ? AND ? OR date BETWEEN ? AND ?)`,
+      `SELECT week_folder,planned_date,date,session_index,status,completed_label_id,spec_json,pushed_at,updated_at FROM scheduled_workout WHERE user_id=? AND kind='run' AND workout_id IS NULL AND status IN ('pushed','completed') AND (planned_date BETWEEN ? AND ? OR date BETWEEN ? AND ?)`,
       [userId, monday, day, monday, day],
     );
     return rows.map((r) => ({
@@ -314,6 +335,7 @@ export class MySqlDataProvider implements DataProvider {
       planned: String(r.planned_date),
       date: String(r.date),
       index: r.session_index == null ? -1 : Number(r.session_index),
+      ...(r.updated_at instanceof Date ? { updatedAt: r.updated_at } : {}),
       ...(r.pushed_at ? { pushedAt: r.pushed_at as Date } : {}),
       status: String(r.status),
       label: r.completed_label_id as string | null,

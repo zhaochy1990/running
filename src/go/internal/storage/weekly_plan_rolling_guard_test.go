@@ -259,14 +259,60 @@ func TestRollingOmissionSurvivesLostReceipt(t *testing.T) {
 		if err := st.db.Model(&jobModel{}).Where("id=?", g.JobID).Updates(map[string]any{"status": status, "result_json": `{"decision":"no_op"}`}).Error; err != nil {
 			t.Fatal(err)
 		}
-		proof, err := st.VerifiedOmissions(ctx, uid, plans)
+		proof, _, err := st.VerifiedRollingGaps(ctx, uid, plans)
 		if err != nil || !proof[plans[0].PlanID] {
 			t.Fatalf("status %s omission lost %v", status, err)
 		}
 	}
 	plans[0].Revision++
-	proof, err := st.VerifiedOmissions(ctx, uid, plans)
+	proof, _, err := st.VerifiedRollingGaps(ctx, uid, plans)
 	if err != nil || proof[plans[0].PlanID] {
 		t.Fatal("replaced receipt accepted")
+	}
+}
+
+func TestRollingPriorCustomNeedsExactAcknowledgementAndSnapshot(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	uid, master, revision := rollingGuardFixture(t, st)
+	d := timefmt.ShanghaiDayStr(time.Now())
+	tomorrow, _ := job.ParseRollingDay(d)
+	prior := tomorrow.AddDate(0, 0, 1).Format(time.DateOnly)
+	if prior >= rollingDate(7) {
+		t.Skip("no future date before next week")
+	}
+	dose, meters, spec := 40.0, 8000.0, `{"type":"E"}`
+	row, err := st.UpsertCustomWorkout(ctx, uid, UpsertCustomWorkoutInput{Date: prior, Kind: "run", Name: "E", SpecJSON: &spec, TotalDistanceM: &meters, EstimatedDose: &dose, SaveToken: uuid.NewString()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := claimedGuard(t, st, uid, master, rollingGuardFor(revision, d))
+	apply := func() error {
+		_, e := st.ApplyRollingWeeklyPlans(ctx, uid, []WeeklyPlanBatchItem{rollingWeek(rollingDate(7)), rollingWeek(rollingDate(14))}, master, g)
+		return e
+	}
+	for _, ids := range [][]string{nil, {"different"}} {
+		g.FixedWorkoutIDs = ids
+		if e := apply(); !errors.Is(e, ErrWeeklyPlanBoundaryChanged) {
+			t.Fatalf("unexpected %v", e)
+		}
+	}
+	g.FixedWorkoutIDs = []string{row.WorkoutID}
+	if err := st.db.Model(&Workout{}).Where("workout_id=?", row.WorkoutID).Update("estimated_dose", 45).Error; err != nil {
+		t.Fatal(err)
+	}
+	if e := apply(); !errors.Is(e, ErrWeeklyPlanBoundaryChanged) {
+		t.Fatalf("stale %v", e)
+	}
+	_, sc, _ := job.DecodeRollingRequest(g.InputJSON)
+	g.ExpectedInputs, err = st.RollingInputs(ctx, uid, sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := apply(); e != nil {
+		t.Fatal(e)
+	}
+	if got, e := st.GetCustomWorkout(ctx, uid, row.WorkoutID); e != nil || got == nil || got.Status != "active" || *got.EstimatedDose != 45 {
+		t.Fatalf("prior changed %v", e)
 	}
 }

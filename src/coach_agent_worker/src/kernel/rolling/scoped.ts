@@ -1,4 +1,4 @@
-import type { RollingOutcome } from "@stride/coach-agent";
+import { type RollingOutcome, rollingMasterForDay } from "@stride/coach-agent";
 import { getLogger } from "@stride/common";
 import {
   addDays,
@@ -81,8 +81,8 @@ function rejectInfeasible(outcome: RollingOutcome): void {
   throw newPermanentError(code, new Error(detail));
 }
 
-async function readActiveMaster(deps: RollingHandlerDeps, userId: string, day: string, expectedMasterPlanId: string | undefined) {
-  const active = await deps.masterPlans.getMasterPlanMetadataForDate(userId, day);
+async function readActiveMaster(deps: RollingHandlerDeps, userId: string, day: string, expectedMasterPlanId: string | undefined, start?: string) {
+  const active = await rollingMasterForDay(deps.masterPlans, userId, day, start);
   if (active === null) {
     throw newPermanentError("kernel_rolling_no_master_plan", new Error(`user ${userId} has no master plan covering ${day}`));
   }
@@ -220,19 +220,26 @@ export async function runScopedRollingJob(
 
   const stages = new StageHeartbeats(hb);
   await stages.report(STAGE_READING);
-  const { active, rollingMasterId } = await readActiveMaster(deps, job.userId, scope.day, request.master_plan_id);
+  const { active, rollingMasterId } = await readActiveMaster(
+    deps,
+    job.userId,
+    scope.day,
+    request.master_plan_id,
+    scope.start_week === 1 ? scope.week_starts[0] : undefined,
+  );
   if (active.planId !== scope.master_row_id || active.revision !== scope.master_revision) {
     stateChanged(`master plan revision is ${active.revision}, the request was frozen at ${scope.master_revision}`);
   }
 
-  const readRows = () => publish.listWeeklyPlanWeeks(job.userId, rollingMasterId);
+  const prior = scope.start_week === 1 && scope.day < scope.week_starts[0]! ? addDays(scope.week_starts[0]!, -7) : undefined;
+  const readRows = () => publish.listWeeklyPlanWeeks(job.userId, rollingMasterId, prior);
   const readInputs = () => publish.rollingInputs(job.userId, rollingMasterId, job.jobId, scope);
   const expectedInputs = await readInputs();
   const rowsBefore = await readRows();
   if (
     rowsBefore.some(
       (r) =>
-        (!r.materialized || !r.plan_id || r.master_plan_id !== rollingMasterId) &&
+        (!r.materialized || !r.plan_id || (r.week_start !== prior && r.master_plan_id !== rollingMasterId)) &&
         (scope.targets.includes(r.week_start) || (r.week_start <= scope.day && addDays(r.week_start, 6) >= scope.day)),
     )
   )
@@ -305,6 +312,7 @@ export async function runScopedRollingJob(
       claimAttempt: job.attempts,
       expectedDay: scope.day,
       expectedInputs,
+      ...(outcome.fixedWorkoutIds ? { fixedWorkoutIds: outcome.fixedWorkoutIds } : {}),
       ...(outcome.omittedWeeks?.[0] ? { omittedWeek: outcome.omittedWeeks[0] } : {}),
       expectedMasterRevision: scope.master_revision,
       boundary: boundaryExpectations(rowsAtGeneration, docs, scope),

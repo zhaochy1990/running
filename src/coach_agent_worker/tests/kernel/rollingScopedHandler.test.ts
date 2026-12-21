@@ -716,3 +716,27 @@ test("real projection after a competing prefix consumes all seven published days
   assert.equal(seeds.length, 2);
   assert.ok(Math.abs(seeds[1]! - state.acute) < 1e-6, JSON.stringify({ seeds, state }));
 });
+
+test("W0 selects W1 by its frozen start and locks the prior season boundary", async () => {
+  const day = "2026-08-05",
+    start = "2026-08-10";
+  const scope = scopeOf({ day, start_week: 1, end_week: 1, week_starts: [start], targets: [start], earliest_date: "2026-08-06" });
+  const h = harness({ scope, rows: [row("2026-08-03", "old-week", 2, "prior-season")], projection: () => completed([1]) });
+  const read = h.deps.masterPlans.getMasterPlanMetadataForDate;
+  h.deps.masterPlans.getMasterPlanMetadataForDate = async (u, d) => (d === start ? read(u, d) : null);
+  const asOf = day + "T10:00:00+08:00";
+  h.job.inputJson = JSON.stringify({ ...JSON.parse(h.job.inputJson), as_of: asOf });
+  await createRollingJobHandler(h.deps, () => new Date(asOf))(h.job, heartbeat);
+  assert.deepEqual(h.publish.publishes[0]!.boundary, [{ week_start: "2026-08-03", plan_id: "old-week", revision: 2 }]);
+});
+
+test("the scoped worker passes only recorded activation times and same-season materialized history", async () => {
+  for (const createdAt of [undefined, new Date("2026-08-08T00:00Z")]) {
+    const h = harness({ rows: [{ ...row("2026-08-10", "published"), created_at: "2026-08-09T01:00Z" }], projection: () => completed([3, 4]) });
+    const read = h.deps.masterPlans.getMasterPlanMetadataForDate;
+    h.deps.masterPlans.getMasterPlanMetadataForDate = async (u, d) => ({ ...(await read(u, d))!, ...(createdAt ? { createdAt } : {}) });
+    await createRollingJobHandler(h.deps, NOW)(h.job, heartbeat);
+    assert.equal(h.observed[0]!.scope!.activeSince, createdAt?.getTime());
+    assert.deepEqual(h.observed[0]!.scope!.historicalWeeks, createdAt ? [{ monday: "2026-08-10", since: Date.parse("2026-08-09T01:00Z") }] : undefined);
+  }
+});

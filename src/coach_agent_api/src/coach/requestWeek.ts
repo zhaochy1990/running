@@ -3,11 +3,16 @@ import {
   cannotCompleteWeek,
   computeRollingWindow,
   currentWeekOf,
+  effectiveFixedWeek,
   fromStoredContent,
+  knownRollingClass,
+  pendingRuns,
   type RollingFacts,
   type RollingWindow,
   residualDays,
+  rollingMasterForDay,
   schedulingAvailabilityOf,
+  storedWeeklyDocOf,
   verifyRollingFacts,
   type WeekRequestBinding,
   type WeekRequestMode,
@@ -36,7 +41,7 @@ const logger = getLogger("coachApi:requestWeek");
 
 interface WeekDeps {
   latestCompute?: (userId: string, asOf: string) => Promise<"zero" | "running" | null>;
-  loadFacts?: (userId: string, start: string, end: string) => Promise<RollingFacts>;
+  loadFacts?: (userId: string, start: string, end: string, fixedThrough?: string) => Promise<RollingFacts>;
   gateway: Pick<CoachToolGateway, "getMasterPlanMetadataForDate" | "getWeeklyPlan">;
   weeklyPlans: Pick<RollingWeeklyChannel, "listWeeklyPlanWeeks" | "getInjuryState">;
   planJobs: Pick<PlanJobsService, "enqueue" | "get"> & Partial<PlanJobKeyLookup>;
@@ -106,6 +111,74 @@ async function evidenceHint(deps: WeekDeps, userId: string, missing: string | un
   return FAILURE_HINTS.rolling_evidence_missing!;
 }
 
+function evidenceGap(job: PlanJob) {
+  const m = job.errorMessage?.match(/rolling_evidence_missing：(\d{4}-\d{2}-\d{2}) ([^；]+)/);
+  const day = m?.[1],
+    detail = m?.[2] ?? "";
+  const kind = detail.startsWith("分类")
+    ? "分类"
+    : detail.startsWith("手表")
+      ? "手表"
+      : detail.startsWith("已跑长跑")
+        ? "长跑"
+        : detail.startsWith("训练负荷") || detail.startsWith("负荷")
+          ? "负荷"
+          : "安排";
+  const identity = detail.match(/\[(\d{4}-\d{2}-\d{2})\/(\d+)\]/);
+  const subject = kind === "手表" ? "手表日期或活动与课程的完成关联" : detail.startsWith("保留") ? "自建或手表课的日期、剂量和关联" : kind;
+  return { day, kind, identity, hint: day ? day + " 的" + subject + "待核实。" : "" };
+}
+
+async function repairedEvidence(deps: WeekDeps, user: string, job: PlanJob, asOf: string, scope: RollingScope, masterId: string) {
+  const gap = evidenceGap(job),
+    missing = gap.day;
+  if (!missing || !deps.loadFacts) return FAILURE_HINTS.rolling_evidence_missing!;
+  const monday = mondayOnOrBefore(scope.day);
+  const raw = await deps.loadFacts(user, addDays(monday, -28), scope.day, addDays(scope.week_starts.at(-1)!, 6));
+  const facts = verifyRollingFacts(raw, asOf);
+  const newer = (t?: Date) => !!t && t > job.updatedAt && t.getTime() <= Date.parse(asOf);
+  if (!facts.pmc) return facts.watch ? facts.missing + " 的手表记录待核实。" : await evidenceHint(deps, user, facts.missing, asOf, raw);
+  const activities = facts.runs.filter((a) => a.shanghaiDay === missing);
+  const updated = activities.some((a) => newer(a.computedAt) || newer(a.syncedAt));
+  if (gap.kind === "分类" || (gap.kind === "长跑" && !facts.runs.some((a) => a.strideSessionClass?.startsWith("long_"))))
+    return updated && facts.runs.every(knownRollingClass) ? null : gap.hint;
+  if (gap.kind === "手表") {
+    const changed = facts.fixed.filter(
+      (r) =>
+        (gap.identity ? r.planned === gap.identity[1] && r.index === Number(gap.identity[2]) : r.date === missing) && (newer(r.updatedAt) || newer(r.pushedAt)),
+    );
+    if (changed.length !== 1) return gap.hint;
+    const week = mondayOnOrBefore(changed[0]!.date);
+    if (
+      week < monday ||
+      (scope.targets.includes(week) && !(await deps.weeklyPlans.listWeeklyPlanWeeks(user, masterId)).some((r) => r.week_start === week && r.materialized))
+    )
+      return gap.hint;
+
+    const rawDoc = await deps.gateway.getWeeklyPlan(user, weekFolder(week));
+    if (!rawDoc) return gap.hint;
+    const doc = effectiveFixedWeek(storedWeeklyDocOf(rawDoc, week), week, facts.fixed);
+    if (
+      !doc ||
+      doc.week_name.slice(0, 10) !== week ||
+      !pendingRuns(
+        doc.sessions.filter((s) => s.kind === "run" && s.date === scope.day),
+        facts.fixed,
+        facts.runs,
+      )
+    )
+      return gap.hint;
+    return null;
+  }
+  if (gap.kind === "安排" && job.errorMessage?.includes(" 保留的自建或手表课") && raw.reserved?.length === 0) return null;
+  if (gap.kind === "负荷")
+    return raw.loads.some((l) => l.date === missing && newer(l.computedAt)) ||
+      raw.activities.some((a) => a.shanghaiDay === missing && (newer(a.computedAt) || newer(a.syncedAt)))
+      ? null
+      : await evidenceHint(deps, user, missing, asOf, raw);
+  return gap.hint;
+}
+
 async function finishedReply(
   deps: WeekDeps,
   userId: string,
@@ -121,6 +194,10 @@ async function finishedReply(
   if (resolution.kind !== "binding" || resolution.binding.state === "stale") return { message: FAILURE_HINTS.rolling_state_changed! };
   if (resolution.binding.state === "delivered") return { message: `${target}课表已生成（${range}）。可以在「训练」里查看。` };
   if (resolution.binding.state === "available") return { message: existingMessage };
+  if (job.status === "failed" && job.errorCode === "rolling_evidence_missing") {
+    const gap = evidenceGap(job);
+    if (gap.day && gap.kind !== "负荷") return { message: target + "课表没有生成。" + gap.hint };
+  }
   if (job.status === "failed")
     return {
       message: `${target}课表没有生成。${resolution.binding.missing_day ? resolution.binding.missing_day + " 的负荷待核实。" : ""}${job.errorCode === "rolling_evidence_missing" ? await evidenceHint(deps, userId, resolution.binding.missing_day, asOf) : failureMessageOf(job.errorCode)}`,
@@ -209,11 +286,16 @@ async function dependencyMessage(
     const data = await deps.loadFacts(args.userId, addDays(currentMonday, -28), args.day);
     const facts = verifyRollingFacts(data, args.asOf);
     const plan = args.facts.master;
-    const days = residualDays(currentMonday, args.day, schedulingAvailabilityOf(plan.availability.detail).availableWeekdays);
+    const availability = schedulingAvailabilityOf(plan.availability.detail);
+    const days = residualDays(currentMonday, args.day, availability.availableWeekdays);
+    const week = plan.skeleton.weeks[args.currentWeek - 1];
     if (
       facts.pmc &&
-      plan.skeleton.weeks[args.currentWeek - 1]?.role !== "race" &&
-      cannotCompleteWeek(facts.runs, days, plan.availability.weeklyRunDaysMax, 0, true, args.day)
+      week &&
+      week.role !== "race" &&
+      (facts.runs.some((a) => a.strideSessionClass?.startsWith("long_")) ||
+        availability.windowMinutes !== null ||
+        cannotCompleteWeek(facts.runs, days, plan.availability.weeklyRunDaysMax, week, availability, args.day))
     )
       return null;
   }
@@ -277,7 +359,7 @@ async function evaluateWeekRequest(
       }
     }
     const published = await deps.gateway.getWeeklyPlan(userId, weekFolder(week));
-    const active = await deps.gateway.getMasterPlanMetadataForDate(userId, day);
+    const active = await rollingMasterForDay(deps.gateway, userId, day, week);
     if (active?.status !== "active") return { message: `目前没有覆盖本周的激活计划。请先启用赛季训练计划，再生成${target}课表。` };
     const masterId = rollingMasterIdOf(active.content, active.planId);
     const stale = { message: FAILURE_HINTS.rolling_state_changed! };
@@ -320,25 +402,15 @@ async function evaluateWeekRequest(
           return { message: "已核对原任务，请稍后查询排课进度。", job: { job_id: retry.jobId, week_start: week } };
         }
         if (retry.status === "failed" && retry.errorCode === "rolling_evidence_missing") {
-          const missing = retry.errorMessage?.match(/rolling_evidence_missing：(\d{4}-\d{2}-\d{2}) /)?.[1];
-          const raw = missing && deps.loadFacts ? await deps.loadFacts(userId, addDays(monday, -28), day) : null;
-          const newer = (t?: Date) => !!t && t > retry!.updatedAt && t.getTime() <= Date.parse(asOf);
-          if (
-            !raw ||
-            !verifyRollingFacts(raw, asOf).pmc ||
-            !(
-              raw.loads.some((l) => l.date === missing && newer(l.computedAt)) ||
-              raw.activities.some((a) => a.shanghaiDay === missing && (newer(a.computedAt) || newer(a.syncedAt)))
-            )
-          )
-            return { message: await evidenceHint(deps, userId, missing, asOf, raw ?? undefined) };
+          const message = await repairedEvidence(deps, userId, retry, asOf, prior.scope, masterId);
+          if (message) return { message };
         }
         if (retry.status === "running" || retry.status === "queued")
           return { message: "原排课任务仍在进行中。", job: { job_id: retry.jobId, week_start: week } };
         if (
           retry.status !== "failed" ||
           retry.idempotencyKey.endsWith(":retry") ||
-          ![...TRANSIENT_FAILURES, "rolling_dependency_pending", "rolling_evidence_missing"].includes(retry.errorCode ?? "")
+          ![...TRANSIENT_FAILURES, "rolling_dependency_pending", "rolling_evidence_missing", "rolling_state_changed"].includes(retry.errorCode ?? "")
         )
           return finishedReply(deps, userId, retry, target, week, range, existing.message, day, asOf);
       }
@@ -368,7 +440,8 @@ async function evaluateWeekRequest(
     });
     const notCovered = { message: `当前计划可续排的范围没有覆盖 ${range}，这次没有生成新课表。` };
 
-    if (hasPublicationHole(weeklyRows, facts.planStartMonday, currentWeek + 1)) return notCovered;
+    if (hasPublicationHole(weeklyRows, facts.planStartMonday, currentWeek + 1))
+      return { message: notCovered.message + "已有周课表中间存在未核实的缺周，请先在「训练」里确认并调整。" };
     const requestedWeek = target === "本周" ? currentWeek : currentWeek + 1;
     const continuesBlock = window !== null && window.startWeek <= requestedWeek && requestedWeek <= window.endWeek;
     let idempotencyKey: string;
@@ -438,7 +511,7 @@ async function evaluateWeekRequest(
       job.errorCode !== null &&
       (TRANSIENT_FAILURES.has(job.errorCode) ||
         (job.errorCode === "rolling_dependency_pending" && weeklyRows.some((r) => r.week_start === monday && r.materialized)) ||
-        (retry && job.errorCode === "rolling_evidence_missing"))
+        (retry && (job.errorCode === "rolling_evidence_missing" || job.errorCode === "rolling_state_changed")))
     ) {
       const original = scopedRequestOf(job)!;
       scope = original.scope;

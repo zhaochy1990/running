@@ -76,7 +76,7 @@ func rollingInputs(tx *gorm.DB, uid string, scope *job.RollingScope, lock bool) 
 		{"SELECT plan_id,status,revision,created_at,content FROM master_plan WHERE user_id=? ORDER BY plan_id", []any{uid}},
 		{"SELECT plan_id,revision,status,master_plan_id,week_start,created_at,content FROM weekly_plan WHERE user_id=? ORDER BY week_start", []any{uid}},
 		{"SELECT workout_id,date,source,kind,status,updated_at,plan_id,session_index,spec_json,total_distance_m,total_duration_s,estimated_dose FROM workout WHERE user_id=? AND date BETWEEN ? AND ? ORDER BY workout_id", []any{uid, first.Format(time.DateOnly), end}},
-		{"SELECT id,week_folder,planned_date,date,kind,pushed_at,session_index,workout_id,status,completed_label_id,spec_json FROM scheduled_workout WHERE user_id=? AND (planned_date BETWEEN ? AND ? OR date BETWEEN ? AND ?) ORDER BY id", watchArgs},
+		{"SELECT id,week_folder,planned_date,date,kind,pushed_at,updated_at,session_index,workout_id,status,completed_label_id,spec_json FROM scheduled_workout WHERE user_id=? AND (planned_date BETWEEN ? AND ? OR date BETWEEN ? AND ?) ORDER BY id", watchArgs},
 		{"SELECT l.label_id,l.lap_index,l.lap_type,l.exercise_type,l.distance_m,l.duration_s FROM laps l JOIN activities a ON l.user_id=a.user_id AND l.label_id=a.label_id WHERE a.user_id=? AND a.date>=? AND a.date<? ORDER BY l.label_id,l.lap_index,l.lap_type", []any{uid, first.UTC(), day.AddDate(0, 0, 1).UTC()}},
 		{"SELECT a.label_id,a.date,a.sport,a.sport_name,a.name,a.distance_m,a.duration_s,a.synced_at,t.session_class,t.training_dose,t.excluded_from_pmc,t.coverage_status,t.computed_at,t.algorithm_version,t.calibration_id FROM activities a LEFT JOIN activity_training_load t ON a.user_id=t.user_id AND a.label_id=t.label_id WHERE a.user_id=? AND a.date>=? AND a.date<? ORDER BY a.label_id", []any{uid, day.AddDate(0, 0, -730).UTC(), day.AddDate(0, 0, 1).UTC()}},
 		{"SELECT date,training_dose,acute_load,chronic_load,coverage_status,computed_at,algorithm_version,calibration_id,calibration_provenance_json FROM daily_training_load WHERE user_id=? AND date BETWEEN ? AND ? ORDER BY date", []any{uid, first.Format(time.DateOnly), scope.Day}},
@@ -152,13 +152,18 @@ func checkRollingInputs(tx *gorm.DB, uid string, guard *RollingPublishGuard, mas
 	if actual != guard.ExpectedInputs {
 		return ErrWeeklyPlanBoundaryChanged
 	}
-	var other int64
+	var other []Workout
 	last, _ := job.ParseRollingDay(scope.WeekStarts[len(scope.WeekStarts)-1])
-	if err := tx.Model(&Workout{}).Where("user_id=? AND status=? AND source<>? AND date BETWEEN ? AND ?", uid, WorkoutStatusActive, WorkoutSourceWeekly, scope.Day, last.AddDate(0, 0, 6).Format(time.DateOnly)).Count(&other).Error; err != nil {
+	if err := tx.Model(&Workout{}).Where("user_id=? AND status=? AND source<>? AND date BETWEEN ? AND ?", uid, WorkoutStatusActive, WorkoutSourceWeekly, scope.Day, last.AddDate(0, 0, 6).Format(time.DateOnly)).Order("workout_id").Find(&other).Error; err != nil {
 		return err
 	}
-	if other > 0 {
+	if len(other) != len(guard.FixedWorkoutIDs) {
 		return ErrWeeklyPlanBoundaryChanged
+	}
+	for i, r := range other {
+		if r.WorkoutID != guard.FixedWorkoutIDs[i] || r.Kind != "run" || r.Date <= scope.Day || r.SpecJSON == nil || r.TotalDistanceM == nil || *r.TotalDistanceM <= 0 || r.EstimatedDose == nil || *r.EstimatedDose <= 0 || slices.ContainsFunc(items, func(item WeeklyPlanBatchItem) bool { return r.Date >= item.WeekStart }) {
+			return ErrWeeklyPlanBoundaryChanged
+		}
 	}
 	for _, item := range items {
 		if !slices.Contains(scope.Targets, item.WeekStart) {
@@ -210,7 +215,7 @@ func checkRollingInputs(tx *gorm.DB, uid string, guard *RollingPublishGuard, mas
 			return ErrWeeklyPlanExists
 		}
 		var conflicts int64
-		if err := tx.Model(&Workout{}).Where("user_id=? AND status=? AND date BETWEEN ? AND ?", uid, WorkoutStatusActive, item.WeekStart, monday.AddDate(0, 0, 6).Format(time.DateOnly)).Count(&conflicts).Error; err != nil {
+		if err := tx.Model(&Workout{}).Where("user_id=? AND status=? AND (source=? OR date>=?) AND date BETWEEN ? AND ?", uid, WorkoutStatusActive, WorkoutSourceWeekly, scope.Day, item.WeekStart, monday.AddDate(0, 0, 6).Format(time.DateOnly)).Count(&conflicts).Error; err != nil {
 			return err
 		}
 		if conflicts != 0 {
@@ -266,15 +271,16 @@ func (s *Store) MaterializedRuns(ctx context.Context, uid string, plans []Weekly
 	return valid, nil
 }
 
-func (s *Store) VerifiedOmissions(ctx context.Context, uid string, plans []WeeklyPlan) (map[string]bool, error) {
+func (s *Store) VerifiedRollingGaps(ctx context.Context, uid string, plans []WeeklyPlan) (map[string]bool, map[string]bool, error) {
+	resumed := map[string]bool{}
 	verified := map[string]bool{}
 	active, err := s.GetCurrentMasterPlan(ctx, uid)
 	if err != nil || active == nil || active.Revision == nil {
-		return verified, err
+		return verified, resumed, err
 	}
 	var jobs []jobModel
 	if err := s.db.WithContext(ctx).Select("id,status,input_json,result_json").Where("user_id=? AND job_type=?", uid, job.RollingJobType).Find(&jobs).Error; err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, j := range jobs {
 		master, scope, ok := job.DecodeRollingRequest(j.InputJSON)
@@ -294,7 +300,11 @@ func (s *Store) VerifiedOmissions(ctx context.Context, uid string, plans []Weekl
 			continue
 		}
 		var result struct {
-			Decision string   `json:"decision"`
+			Decision string `json:"decision"`
+			Window   struct {
+				Mode  string `json:"mode"`
+				Start int    `json:"start_week"`
+			} `json:"window"`
 			Verified bool     `json:"publish_verified"`
 			Master   string   `json:"master_plan_id"`
 			Revision int64    `json:"master_revision"`
@@ -305,13 +315,25 @@ func (s *Store) VerifiedOmissions(ctx context.Context, uid string, plans []Weekl
 				Revision int64  `json:"revision"`
 			} `json:"weekly_weeks"`
 		}
-		if json.Unmarshal([]byte(j.ResultJSON), &result) != nil || result.Decision != "completed" || !result.Verified || result.Master != master || result.Revision != *active.Revision || len(result.Omitted) != 1 {
+		if json.Unmarshal([]byte(j.ResultJSON), &result) != nil || result.Decision != "completed" || !result.Verified || result.Master != master || result.Revision != *active.Revision {
 			continue
 		}
 		day, _ := job.ParseRollingDay(scope.Day)
 		monday := day.AddDate(0, 0, -(int(day.Weekday())+6)%7)
 		next := monday.AddDate(0, 0, 7).Format(time.DateOnly)
-		if result.Omitted[0] != monday.Format(time.DateOnly) || !slices.Contains(scope.Targets, next) || (scope.Kind != "target_only" && !slices.Contains(scope.Omittable, result.Omitted[0])) {
+		if len(result.Omitted) == 0 && scope.Kind == job.RollingScopeKindBlock && result.Window.Mode == "catch_up" && result.Window.Start == scope.StartWeek && scope.WeekStarts[0] == monday.Format(time.DateOnly) && slices.Contains(scope.Targets, scope.WeekStarts[0]) {
+			for _, w := range result.Weeks {
+				if w.Start != scope.WeekStarts[0] || w.Revision != 1 {
+					continue
+				}
+				for _, p := range plans {
+					if p.PlanID == w.ID && p.MasterPlanID != nil && *p.MasterPlanID == master && p.Revision == w.Revision && len(p.WeekStart) >= 10 && p.WeekStart[:10] == w.Start {
+						resumed[p.PlanID] = true
+					}
+				}
+			}
+		}
+		if len(result.Omitted) != 1 || result.Omitted[0] != monday.Format(time.DateOnly) || !slices.Contains(scope.Targets, next) || (scope.Kind != "target_only" && !slices.Contains(scope.Omittable, result.Omitted[0])) {
 			continue
 		}
 		for _, w := range result.Weeks {
@@ -325,5 +347,5 @@ func (s *Store) VerifiedOmissions(ctx context.Context, uid string, plans []Weekl
 			}
 		}
 	}
-	return verified, nil
+	return verified, resumed, nil
 }

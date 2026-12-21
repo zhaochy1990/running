@@ -65,15 +65,23 @@ export function targetScopeOf(args: { facts: ScopePlanFacts; day: string; target
 }
 
 export function hasPublicationHole(
-  rows: readonly { week_start: string; omitted_previous?: boolean; materialized?: boolean }[],
+  rows: readonly { week_start: string; catch_up_start?: boolean; omitted_previous?: boolean; materialized?: boolean }[],
   planStartMonday: string,
   beforeWeek: number,
 ): boolean {
   const published = rows
-    .map((row) => ({ week: weekIndexAt(planStartMonday, row.week_start) ?? 0, skip: row.omitted_previous === true && row.materialized === true }))
+    .map((row) => ({
+      week: weekIndexAt(planStartMonday, row.week_start) ?? 0,
+      resumed: row.catch_up_start === true && row.materialized === true,
+      skip: row.omitted_previous === true && row.materialized === true,
+    }))
     .filter((r) => r.week >= 1 && r.week < beforeWeek)
     .sort((a, b) => a.week - b.week);
-  return published.some(({ week, skip }, i) => i > 0 && week !== published[i - 1]!.week + 1 && !(skip && week === published[i - 1]!.week + 2));
+  return published.some(({ week, skip, resumed }, i) => {
+    if (!i) return false;
+    const gap = week - published[i - 1]!.week;
+    return gap < 1 || (gap > 1 && !resumed && !(skip && gap === 2));
+  });
 }
 
 export function blockKeyOf(userId: string, masterPlanId: string, startWeek: number, day: string): string {

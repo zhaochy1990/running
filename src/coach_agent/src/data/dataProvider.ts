@@ -8,6 +8,7 @@ export interface DataProvider {
   getWeeklyFeedbackByDateRange(userId: string, startDay: string, endDay: string): Promise<WeeklyFeedback[]>;
   getMasterPlanMetadataForDate(userId: string, day: string): Promise<ActiveMasterPlanMetadata | null>;
   /** 区间内活动按 date 升序，不含 `laps`（列表/问答用；避免拉整段分段数据）。 */
+  getReservedWorkouts?(userId: string, day: string, end: string): Promise<ReservedWorkout[]>;
   getFixedRuns?(userId: string, monday: string, end: string): Promise<FixedRun[]>;
   getActivitySummariesByDateRange(userId: string, startDay: string, endDay: string, options?: { excludeStrength?: boolean }): Promise<Activity[]>;
   /** 全量活动（含 `laps` 分段），供 master/weekly context 等需要完整数据的调用方。 */
@@ -452,6 +453,17 @@ export interface PerformanceBaseline {
   running_calibration: RunningCalibration | null;
 }
 
+export interface ReservedWorkout {
+  id: string;
+  date: string;
+  kind: string;
+  spec: unknown;
+  meters: number | null;
+  dose: number | null;
+  watch?: boolean;
+  updatedAt?: Date;
+}
+
 export interface FixedRun {
   monday: string;
   planned: string;
@@ -461,4 +473,5 @@ export interface FixedRun {
   label: string | null;
   spec: unknown;
   pushedAt?: Date;
+  updatedAt?: Date;
 }

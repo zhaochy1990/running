@@ -557,3 +557,136 @@ test("failed evidence feedback distinguishes raw gaps, pending compute, zero wri
  assert.equal(h.jobs.size,1);
  }
 });
+
+test("W0 next week may use only the active plan starting next Monday", async () => {
+  for (let i = 0; i < 7; i++) {
+    const h = harness({ rows: [] }),
+      day = addDays("2026-08-03", i);
+    Object.assign(h.deps.gateway, { getMasterPlanMetadataForDate: async (_: string, d: string) => (d === "2026-08-10" ? activePlan() : null) });
+    const reply = await requestWeek(h.deps, USER_ID, day, "下周", at(day));
+    assert.equal(reply.job?.week_start, "2026-08-10", reply.message);
+    assert.equal(scopeOf(h.enqueued[0]!).start_week, 1);
+  }
+});
+test("S2 running A delegates a long run with unresolved residual capacity to the kernel", async () => {
+  const h = harness({ rows: weeksUpTo(7), batch: jobOf(A_KEY_SATURDAY, "running") });
+  Object.assign(h.deps, { loadFacts: async () => saturdayFacts(true, "long_easy") });
+  await requestWeek(h.deps, USER_ID, W8_SATURDAY, "下周", at(W8_SATURDAY));
+  assert.deepEqual(scopeOf(h.enqueued[0]!).targets, [W9_MONDAY]);
+});
+test("S5 updates on Saturday do not repair Tuesday classification", async () => {
+  const h = harness({ rows: weeksUpTo(7) });
+  const raw = saturdayFacts(true, "easy"),
+    tue = raw.activities[4]!;
+  tue.sport = "run";
+  tue.strideSessionClass = "unknown";
+  Object.assign(h.deps, { loadFacts: async () => raw });
+  const first = await requestWeek(h.deps, USER_ID, W8_SATURDAY, "下周", at(W8_SATURDAY));
+  const job = [...h.jobs.values()][0]!;
+  Object.assign(job, {
+    status: "failed",
+    errorCode: "rolling_evidence_missing",
+    updatedAt: new Date(W8_SATURDAY + "T09:30:00+08:00"),
+    errorMessage: "rolling_evidence_missing：2026-09-29 分类待核实",
+  });
+  const retry = () => requestWeek(h.deps, USER_ID, W8_SATURDAY, "下周", at(W8_SATURDAY), { mode: "retry", binding: first.binding });
+  await retry();
+  assert.equal(h.jobs.size, 1);
+  tue.strideSessionClass = "easy";
+  tue.computedAt = new Date(W8_SATURDAY + "T09:00:00+08:00");
+  await retry();
+  assert.equal(h.jobs.size, 1);
+  tue.computedAt = raw.loads[4]!.computedAt;
+  await retry();
+  assert.equal(h.jobs.size, 2);
+  assert.deepEqual(scopeOf(h.enqueued[0]!), scopeOf(h.enqueued[1]!));
+});
+
+test("S5 an effective Sunday watch correction requires matching identity and a fresh timestamp", async () => {
+  const h = harness({ rows: weeksUpTo(8) });
+  const raw = saturdayFacts(true, "easy"),
+    doc = createTestWeeklyPlanDoc(8);
+  const date = W8_SUNDAY,
+    planned = addDays(W8_MONDAY, 4);
+  const spec = {
+    schema: "run-workout/v1",
+    date: planned,
+    name: "E",
+    note: null,
+    type: "E",
+    purpose: null,
+    blocks: [
+      {
+        repeat: 1,
+        steps: [
+          {
+            step_kind: "work",
+            duration: { kind: "distance_m", value: 8000 },
+            target: { kind: "pace_s_km", low: 330, high: 360 },
+            note: null,
+            hr_cap_bpm: null,
+          },
+        ],
+      },
+    ],
+  };
+  const row = { monday: W8_MONDAY, planned, date, index: 1, status: "pushed", spec: { ...spec, date }, label: null, updatedAt: raw.loads[0]!.computedAt };
+  Object.assign(h.deps.gateway, {
+    getWeeklyPlan: async (_: string, w: string) =>
+      w.startsWith(W8_MONDAY)
+        ? { ...doc, sessions: [{ ...doc.sessions[0], date: planned, spec }, ...doc.sessions.slice(1).filter((s) => s.date !== planned)] }
+        : null,
+  });
+  Object.assign(h.deps, { loadFacts: async () => ({ ...raw, fixed: [row] }) });
+  const first = await requestWeek(h.deps, USER_ID, W8_SATURDAY, "下周", at(W8_SATURDAY));
+  const job = [...h.jobs.values()][0]!;
+  Object.assign(job, {
+    status: "failed",
+    errorCode: "rolling_evidence_missing",
+    updatedAt: new Date(W8_SATURDAY + "T09:30:00+08:00"),
+    errorMessage: "rolling_evidence_missing：2026-10-04 手表推送日期或身份待核实",
+  });
+  const retry = () => requestWeek(h.deps, USER_ID, W8_SATURDAY, "下周", at(W8_SATURDAY), { mode: "retry", binding: first.binding });
+  await retry();
+  assert.equal(h.jobs.size, 1);
+  row.index = 0;
+  row.updatedAt = new Date(W8_SATURDAY + "T09:00:00+08:00");
+  await retry();
+  assert.equal(h.jobs.size, 1);
+  row.updatedAt = raw.loads[0]!.computedAt;
+  await retry();
+  assert.equal(h.jobs.size, 2);
+  assert.deepEqual(scopeOf(h.enqueued[0]!), scopeOf(h.enqueued[1]!));
+});
+
+test("only verified catch-up receipts bridge historical gaps and each omission needs its own proof", async () => {
+  const { hasPublicationHole } = await import("../src/coach/rollingScope.js");
+  const rows = weeksUpTo(8)
+    .map((week_start, i) => ({ week_start, materialized: true, catch_up_start: i === 5, omitted_previous: i === 2 }))
+    .filter((_, i) => ![1, 3, 4].includes(i));
+  const gap = () => hasPublicationHole(rows, "2026-08-10", 9);
+  assert.equal(gap(), false);
+  rows[2]!.catch_up_start = false;
+  assert.equal(gap(), true);
+  rows[2]!.catch_up_start = true;
+  rows[1]!.omitted_previous = false;
+  assert.equal(gap(), true);
+  rows[1]!.omitted_previous = true;
+  rows[2]!.materialized = false;
+  assert.equal(gap(), true);
+});
+
+test("explicit state recovery uses the original scope once and requires the same day and revision", async () => {
+  const h = harness({ rows: weeksUpTo(8) });
+  const first = await requestWeek(h.deps, USER_ID, W8_SATURDAY, "下周", at(W8_SATURDAY));
+  const job = [...h.jobs.values()][0]!;
+  Object.assign(job, { status: "failed", errorCode: "rolling_state_changed" });
+  const retry = (day: string) => requestWeek(h.deps, USER_ID, day, "下周", at(day), { mode: "retry", binding: first.binding });
+  await retry(W8_SUNDAY);
+  assert.equal(h.jobs.size, 1);
+  await retry(W8_SATURDAY);
+  assert.equal(h.jobs.size, 2);
+  assert.deepEqual(scopeOf(h.enqueued[0]!), scopeOf(h.enqueued[1]!));
+  await retry(W8_SATURDAY);
+  assert.equal(h.jobs.size, 2);
+});

@@ -1,4 +1,4 @@
-import { storedWeeklyDocOf } from "@stride/coach-agent";
+import { rollingMasterForDay, storedWeeklyDocOf } from "@stride/coach-agent";
 import { type PlanJob, type RollingWeeklyChannel, rollingMasterIdOf } from "@stride/coach-agent-worker";
 import { ROLLING_SCOPE_VERSION, RollingJobRequest, type RollingScope, shanghaiDay, weekFolder } from "@stride/contract";
 import type { CoachToolGateway } from "./toolGateway.js";
@@ -125,7 +125,8 @@ export async function resolveRollingWeek(
     },
   });
   const masterPlanId = request.master_plan_id;
-  const active = masterPlanId === undefined ? null : await deps.gateway.getMasterPlanMetadataForDate(userId, today);
+  const active =
+    masterPlanId === undefined ? null : await rollingMasterForDay(deps.gateway, userId, today, scope.start_week === 1 ? scope.week_starts[0] : undefined);
   if (active === null || active.status !== "active") return binding("stale");
   if (active.planId !== scope.master_row_id || rollingMasterIdOf(active.content, active.planId) !== masterPlanId || active.revision !== scope.master_revision)
     return binding("stale");
@@ -137,7 +138,7 @@ export async function resolveRollingWeek(
   if (!hasUsableRun(await deps.gateway.getWeeklyPlan(userId, weekFolder(weekStart)), weekStart, scope.start_week + scope.week_starts.indexOf(weekStart)))
     return binding(missing);
   const [updated, latest] = await Promise.all([
-    deps.gateway.getMasterPlanMetadataForDate(userId, today),
+    rollingMasterForDay(deps.gateway, userId, today, scope.start_week === 1 ? scope.week_starts[0] : undefined),
     deps.weeklyPlans.listWeeklyPlanWeeks(userId, masterPlanId),
   ]);
   if (

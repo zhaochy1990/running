@@ -1,12 +1,26 @@
 import { isDeepStrictEqual } from "node:util";
 import { addDays, type LoadWeek, mondayOnOrBefore, shanghaiDay, type WeeklyPlan } from "@stride/contract";
 import { isRunLikeActivity, normalizeSessionClass, QUALITY_SESSION_CLASSES } from "../../data/activityClassification.js";
-import type { DailyTrainingLoad, FixedRun, SyncCoverage } from "../../data/dataProvider.js";
+import type { DailyTrainingLoad, DataProvider, FixedRun, ReservedWorkout, SyncCoverage } from "../../data/dataProvider.js";
+import { type AvailabilityConstraints, doubleSessionAllowed } from "../master_plan/phasing/content/schedule/availability.js";
+import { DOUBLE_ADMISSION_KM } from "../master_plan/phasing/content/schedule/gates.js";
 import { advancePmc, type PmcState } from "../master_plan/phasing/content/schedule/scheduler.js";
 import type { PhasingActivityInput } from "../master_plan/phasing/evidence.js";
 
+export async function rollingMasterForDay(source: Pick<DataProvider, "getMasterPlanMetadataForDate">, user: string, day: string, start?: string) {
+  const current = await source.getMasterPlanMetadataForDate(user, day);
+  if (current?.status === "active" || !start || start !== addDays(mondayOnOrBefore(day), 7)) return current;
+  const next = await source.getMasterPlanMetadataForDate(user, start);
+  return next?.status === "active" && next.content.start_date === start ? next : current;
+}
+
+export function knownRollingClass(a: PhasingActivityInput) {
+  return ["easy", "recovery", "strides", "quality", "interval", "tempo", "long_easy", "long_quality", "race"].includes(a.strideSessionClass ?? "");
+}
+
 export interface RollingFacts {
   fixed?: FixedRun[];
+  reserved?: ReservedWorkout[];
   loads: DailyTrainingLoad[];
   coverage?: SyncCoverage | null;
   activities: (PhasingActivityInput & {
@@ -29,7 +43,8 @@ export function verifyRollingFacts(facts: RollingFacts | undefined, asOf: string
   if (!facts || !Number.isFinite(cutoff)) return { missing: day };
   const readiness = facts.coverage?.readiness?.recentAnalysis;
 
-  if (facts.fixed?.some((r) => r.pushedAt && !(r.pushedAt.getTime() <= cutoff))) return { missing: day };
+  const late = facts.fixed?.find((r) => [r.pushedAt, r.updatedAt].some((t) => t && !(t.getTime() <= cutoff)));
+  if (late) return { missing: late.date, watch: true };
   const recent = facts.coverage?.stages.find((s) => s.stage === "recent_raw");
   const scanned = (date: string) =>
     recent?.scannedFrom &&
@@ -128,10 +143,29 @@ export function verifyRollingFacts(facts: RollingFacts | undefined, asOf: string
   }
   if (!pmc || pmc.chronic <= 0) return { missing: day };
   const runs = activities.filter((a) => a.shanghaiDay >= monday && a.shanghaiDay <= day);
-  return { pmc, fixed: facts.fixed ?? [], initial, todayDose, dayStart, activities, runs, monday, km: runs.reduce((n, a) => n + a.distanceM! / 1000, 0) };
+  return {
+    pmc,
+    calendarRead: facts.fixed !== undefined,
+    reserved: facts.reserved ?? [],
+    fixed: facts.fixed ?? [],
+    initial,
+    todayDose,
+    dayStart,
+    activities,
+    runs,
+    monday,
+    km: runs.reduce((n, a) => n + a.distanceM! / 1000, 0),
+  };
 }
 
-export function cannotCompleteWeek(runs: PhasingActivityInput[], remaining: number[], maxDays: number, quality: number, double: boolean, day: string) {
+export function cannotCompleteWeek(
+  runs: PhasingActivityInput[],
+  remaining: number[],
+  maxDays: number,
+  week: LoadWeek,
+  availability: AvailabilityConstraints,
+  day: string,
+) {
   if (!remaining.length || new Set(runs.map((a) => a.shanghaiDay)).size >= maxDays) return true;
   const classes = runs.map((a) => normalizeSessionClass(a.strideSessionClass));
   if (classes.some((c) => c == null || !["easy", "recovery", "strides", ...QUALITY_SESSION_CLASSES].includes(c))) return false;
@@ -141,7 +175,11 @@ export function cannotCompleteWeek(runs: PhasingActivityInput[], remaining: numb
     if (sat.some((a) => !["easy", "recovery"].includes(a.strideSessionClass ?? "")) || sat.reduce((n, a) => n + (a.distanceM ?? 0), 0) > 8100) return true;
   }
   const completed = classes.filter((c) => QUALITY_SESSION_CLASSES.has(c!)).length;
-  return !double && quality > completed + remaining.filter((d) => d < 5).length + 1;
+  const km = runs.reduce((sum, a) => sum + (a.distanceM ?? 0) / 1000, 0);
+  return (
+    km >= week.km + Math.max(3, week.km * 0.03) ||
+    (!doubleSessionAllowed(week.km, DOUBLE_ADMISSION_KM, availability) && week.q > completed + remaining.filter((d) => d < 5).length + 1)
+  );
 }
 
 export function seasonPeak(runs: RollingFacts["activities"], weeks: LoadWeek[], history: { monday: string; since: number }[], start: string, through: number) {
@@ -241,22 +279,27 @@ export function completedWork(runs: RollingFacts["activities"], easy: number) {
 }
 
 export function effectiveFixedWeek(doc: WeeklyPlan, monday: string, fixed: FixedRun[]) {
+  return checkFixedWeek(doc, monday, fixed).doc;
+}
+
+export function checkFixedWeek(doc: WeeklyPlan, monday: string, fixed: FixedRun[]) {
   const sessions = [...doc.sessions];
   const end = addDays(monday, 6);
   const seen = new Set<string>();
   for (const row of fixed) {
     if (row.monday !== monday && !(row.date >= monday && row.date <= end) && !(row.planned >= monday && row.planned <= end)) continue;
     const key = row.planned + "-" + row.index;
-    if (seen.has(key) || row.monday !== monday || mondayOnOrBefore(row.planned) !== monday || mondayOnOrBefore(row.date) !== monday) return null;
+    if (seen.has(key) || row.monday !== monday || mondayOnOrBefore(row.planned) !== monday || mondayOnOrBefore(row.date) !== monday)
+      return { doc: null, missing: row };
     seen.add(key);
     const i = doc.sessions.findIndex((s) => s.date === row.planned && s.session_index === row.index && s.kind === "run");
     const s = doc.sessions[i];
-    if (!s?.spec) return null;
+    if (!s?.spec) return { doc: null, missing: row };
     const spec = { ...s.spec, date: row.date };
-    if (!matchesPush(spec, row)) return null;
+    if (!matchesPush(spec, row)) return { doc: null, missing: row };
     sessions[i] = { ...s, date: row.date, spec } as typeof s;
   }
-  return { ...doc, sessions };
+  return { doc: { ...doc, sessions } };
 }
 
 export function longRunResidual(input: {

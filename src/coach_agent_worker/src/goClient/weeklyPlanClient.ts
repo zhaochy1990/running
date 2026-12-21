@@ -17,6 +17,7 @@ export interface WeeklyPlanWeekRow {
   master_plan_id: string | null;
   revision: number;
   plan_id?: string | null;
+  catch_up_start?: boolean;
   omitted_previous?: boolean;
   materialized?: boolean;
   created_at?: string;
@@ -29,6 +30,7 @@ export interface RollingPublishInput {
   expectedDay: string;
   expectedInputs: string;
   omittedWeek?: string;
+  fixedWorkoutIds?: string[];
   expectedMasterRevision: number;
   boundary: Array<{ week_start: string; plan_id: string; revision: number }>;
   weeks: unknown[];
@@ -54,7 +56,7 @@ export class RollingPublishRejectedError extends Error {
 }
 
 export interface RollingPublishChannel {
-  listWeeklyPlanWeeks(userId: string, masterPlanId: string): Promise<WeeklyPlanWeekRow[]>;
+  listWeeklyPlanWeeks(userId: string, masterPlanId: string, boundary?: string): Promise<WeeklyPlanWeekRow[]>;
   rollingInputs(userId: string, masterPlanId: string, jobId: string, scope: RollingScope): Promise<string | null>;
   publishRollingWeeks(userId: string, input: RollingPublishInput): Promise<RollingPublishOutcome>;
 }
@@ -100,7 +102,7 @@ export interface AdjustmentChannel {
 /** handler 依赖的周课通道面（GoWeeklyPlanClient 即其实现，测试用 fake）。 */
 export interface RollingWeeklyChannel extends AdjustmentChannel, InjuryChannel {
   batchApplyWeeklyPlans(userId: string, masterPlanId: string, weeks: unknown[]): Promise<WeeklyPlanAppliedWeek[]>;
-  listWeeklyPlanWeeks(userId: string, masterPlanId: string): Promise<WeeklyPlanWeekRow[]>;
+  listWeeklyPlanWeeks(userId: string, masterPlanId: string, boundary?: string): Promise<WeeklyPlanWeekRow[]>;
 }
 
 // ── #858 PR-D：伤病模式内部通道（plan_injury）────────────────────────────────
@@ -138,6 +140,7 @@ interface ListWeeksResponse {
     master_plan_id?: unknown;
     revision?: unknown;
     plan_id?: unknown;
+    catch_up_start?: boolean;
     omitted_previous?: boolean;
     materialized?: boolean;
     created_at?: string;
@@ -292,6 +295,7 @@ export class GoWeeklyPlanClient implements RollingWeeklyChannel, RollingPublishC
       expected_day: input.expectedDay,
       expected_inputs: input.expectedInputs,
       omitted_week: input.omittedWeek,
+      fixed_workout_ids: input.fixedWorkoutIds,
       expected_master_revision: input.expectedMasterRevision,
       boundary: input.boundary,
     });
@@ -332,8 +336,11 @@ export class GoWeeklyPlanClient implements RollingWeeklyChannel, RollingPublishC
     }));
   }
 
-  async listWeeklyPlanWeeks(userId: string, masterPlanId: string): Promise<WeeklyPlanWeekRow[]> {
-    const response = await this.call("GET", `/api/internal/users/${encodeURIComponent(userId)}/plan/weeks?master_plan_id=${encodeURIComponent(masterPlanId)}`);
+  async listWeeklyPlanWeeks(userId: string, masterPlanId: string, boundary?: string): Promise<WeeklyPlanWeekRow[]> {
+    const response = await this.call(
+      "GET",
+      `/api/internal/users/${encodeURIComponent(userId)}/plan/weeks?master_plan_id=${encodeURIComponent(masterPlanId)}${boundary ? "&boundary_week=" + encodeURIComponent(boundary) : ""}`,
+    );
     if (response.status === 404) return [];
     if (response.status !== 200) {
       throw await this.describe("weekly list weeks", response);
@@ -346,6 +353,7 @@ export class GoWeeklyPlanClient implements RollingWeeklyChannel, RollingPublishC
       master_plan_id: typeof row.master_plan_id === "string" ? row.master_plan_id : null,
       revision: Number(row.revision ?? 0),
       ...(typeof row.created_at === "string" ? { created_at: row.created_at } : {}),
+      ...(row.catch_up_start === true ? { catch_up_start: true } : {}),
       ...(row.omitted_previous === true ? { omitted_previous: true } : {}),
       ...(typeof row.materialized === "boolean" ? { materialized: row.materialized } : {}),
       ...(typeof row.plan_id === "string" ? { plan_id: row.plan_id } : {}),

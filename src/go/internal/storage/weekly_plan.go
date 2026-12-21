@@ -69,6 +69,7 @@ type WeeklyPlanBoundaryExpectation struct {
 }
 
 type RollingPublishGuard struct {
+	FixedWorkoutIDs                  []string
 	OmittedWeek                      string
 	proofWeek                        string
 	SlotDeadline                     time.Time

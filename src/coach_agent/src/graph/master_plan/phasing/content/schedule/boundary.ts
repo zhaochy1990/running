@@ -92,7 +92,7 @@ export function boundaryBefore(args: {
   /** 截至 asOfDay 的活动（Provider 已按 shanghaiDay 归日）；缺省=实绩未知。 */
   activities?: readonly PhasingActivityInput[];
   /** 首周之前一周的存量周文档；无=null（未来日=未知）。 */
-  existingDoc?: WeeklyPlan | null;
+  existingDoc?: Pick<WeeklyPlan, "sessions"> | null;
   /** 存量周所处周的训练带（质量课判定用）；缺省=质量课属性未知。 */
   zones?: PaceZones | null;
 }): DayFact[] {

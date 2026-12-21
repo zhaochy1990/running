@@ -22,6 +22,7 @@ import (
 // tier cannot enter.
 
 type batchApplyWeeklyPlansRequest struct {
+	FixedWorkoutIDs        []string                    `json:"fixed_workout_ids,omitempty"`
 	MasterPlanID           string                      `json:"master_plan_id" binding:"required"`
 	Weeks                  []map[string]any            `json:"weeks"`
 	RollingWeeks           []map[string]any            `json:"rolling_weeks"`
@@ -51,6 +52,7 @@ type batchApplyWeeklyPlansResponse struct {
 }
 
 type internalWeekRowResponse struct {
+	CatchUpStart    bool      `json:"catch_up_start,omitempty"`
 	OmittedPrevious bool      `json:"omitted_previous,omitempty"`
 	Materialized    bool      `json:"materialized"`
 	CreatedAt       time.Time `json:"created_at"`
@@ -306,7 +308,7 @@ func (w *weeklyPlanRoutes) listInternalWeeks(c *gin.Context) {
 	}
 	weeks := make([]internalWeekRowResponse, 0, len(plans))
 	for _, plan := range plans {
-		if plan.MasterPlanID == nil || *plan.MasterPlanID != masterPlanID {
+		if (plan.MasterPlanID == nil || *plan.MasterPlanID != masterPlanID) && (c.Query("boundary_week") == "" || len(plan.WeekStart) < 10 || c.Query("boundary_week") != plan.WeekStart[:10]) {
 			continue
 		}
 		start, err := parseStoredWeekStart(plan.WeekStart)
@@ -322,18 +324,19 @@ func (w *weeklyPlanRoutes) listInternalWeeks(c *gin.Context) {
 	sort.Slice(weeks, func(i, j int) bool { return weeks[i].WeekStart < weeks[j].WeekStart })
 	for i := 1; i < len(weeks); i++ {
 		prev, _ := job.ParseRollingDay(weeks[i-1].WeekStart)
-		if prev.AddDate(0, 0, 14).Format(time.DateOnly) != weeks[i].WeekStart {
+		if prev.AddDate(0, 0, 7).Format(time.DateOnly) == weeks[i].WeekStart {
 			continue
 		}
 		if reader, ok := w.store.(interface {
-			VerifiedOmissions(context.Context, string, []storage.WeeklyPlan) (map[string]bool, error)
+			VerifiedRollingGaps(context.Context, string, []storage.WeeklyPlan) (map[string]bool, map[string]bool, error)
 		}); ok {
-			proof, err := reader.VerifiedOmissions(c.Request.Context(), userID, plans)
+			proof, resumed, err := reader.VerifiedRollingGaps(c.Request.Context(), userID, plans)
 			if err != nil {
 				c.JSON(http.StatusInternalServerError, errorResponse{Error: "internal error"})
 				return
 			}
 			for k := range weeks {
+				weeks[k].CatchUpStart = weeks[k].Materialized && resumed[weeks[k].PlanID]
 				weeks[k].OmittedPrevious = weeks[k].Materialized && proof[weeks[k].PlanID]
 			}
 		}
