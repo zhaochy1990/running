@@ -39,6 +39,9 @@ var DefaultBases = map[string]string{
 
 // COROS result/apiCode values.
 const (
+	scheduleUpdatePath = "/training/schedule/update"
+	scheduleQueryPath  = "/training/schedule/query"
+	calculatePath      = "/training/program/calculate"
 	resultSuccess      = "0000"
 	resultTokenInvalid = "0101"
 	resultTokenExpired = "0102"
@@ -467,6 +470,10 @@ func (c *Client) doJSON(ctx context.Context, rawURL string, body any, token stri
 // for the auth endpoints, which evaluate the result code themselves.
 func (c *Client) send(req *http.Request, classifyCodes bool) (apiEnvelope, error) {
 	var env apiEnvelope
+	if req.URL.Path == scheduleUpdatePath {
+		err := c.sendOnce(req, &env, classifyCodes)
+		return env, err
+	}
 	err := httpx.DoN(req.Context(), c.retryAttempts, c.retryDelay, func() error {
 		// Reset the body for a retry (POST via doJSON); GET has none.
 		if req.GetBody != nil {
@@ -482,7 +489,13 @@ func (c *Client) send(req *http.Request, classifyCodes bool) (apiEnvelope, error
 }
 
 func (c *Client) sendOnce(req *http.Request, env *apiEnvelope, classifyCodes bool) error {
-	resp, err := c.http.Do(req)
+	client := c.http
+	if req.URL.Path == scheduleUpdatePath {
+		once := *client
+		once.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &once
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("coros: %s %s: %w", req.Method, req.URL.Path, err)
 	}
@@ -494,8 +507,19 @@ func (c *Client) sendOnce(req *http.Request, env *apiEnvelope, classifyCodes boo
 	if resp.StatusCode >= 400 {
 		return &httpx.StatusError{Code: resp.StatusCode, Body: string(raw)}
 	}
+	*env = apiEnvelope{}
 	if err := json.Unmarshal(raw, env); err != nil {
 		return fmt.Errorf("coros: decode %s: %w", req.URL.Path, err)
+	}
+	switch req.URL.Path {
+	case scheduleQueryPath, scheduleUpdatePath, calculatePath:
+		code := env.code()
+		if resp.StatusCode != http.StatusOK || code == "" || (env.Result != "" && env.APICode != "" && env.Result != env.APICode) {
+			return fmt.Errorf("coros: unconfirmed response for %s", req.URL.Path)
+		}
+		if code == resultSuccess && (len(env.Data) == 0 || env.Data[0] != '{') {
+			return fmt.Errorf("coros: invalid response data for %s", req.URL.Path)
+		}
 	}
 	// COROS reports application-level failures as HTTP 200 + a business result
 	// code. On the request path, surface a retryable *APIError for any
@@ -551,12 +575,6 @@ func (c *Client) GetDashboardDetail(ctx context.Context) (json.RawMessage, error
 // yfheader (required by the training/workout endpoints), transparently
 // refreshing the token once on expiry/invalid/wrong-region, and returns the
 // response envelope's data payload.
-//
-// Unlike the read path (request), COROS business codes are NOT blindly retried:
-// schedule/update and exercise/add are writes, so a non-success answer surfaces
-// immediately instead of being re-sent (a re-send could double-apply a workout
-// the user already received). Transport failures and HTTP 429/5xx still go
-// through the shared retry policy inside send.
 func (c *Client) postJSON(ctx context.Context, path string, body any) (json.RawMessage, error) {
 	token, region := c.currentToken()
 	if token == "" {
@@ -588,18 +606,18 @@ func (c *Client) postJSON(ctx context.Context, path string, body any) (json.RawM
 // QuerySchedule returns the training schedule for a date range (data payload).
 // COROS dates are YYYYMMDD.
 func (c *Client) QuerySchedule(ctx context.Context, startDate, endDate string) (json.RawMessage, error) {
-	return c.request(ctx, http.MethodGet, "/training/schedule/query",
+	return c.request(ctx, http.MethodGet, scheduleQueryPath,
 		url.Values{"startDate": {startDate}, "endDate": {endDate}, "supportRestExercise": {"1"}}, false)
 }
 
 // CalculateWorkout POSTs a program to the calculate endpoint (data payload).
 func (c *Client) CalculateWorkout(ctx context.Context, program, entity map[string]any) (json.RawMessage, error) {
-	return c.postJSON(ctx, "/training/program/calculate", program)
+	return c.postJSON(ctx, calculatePath, program)
 }
 
 // UpdateSchedule pushes entities + programs onto the watch schedule (data payload).
 func (c *Client) UpdateSchedule(ctx context.Context, entities, programs, versionObjects []any, pbVersion int) (json.RawMessage, error) {
-	return c.postJSON(ctx, "/training/schedule/update", map[string]any{
+	return c.postJSON(ctx, scheduleUpdatePath, map[string]any{
 		"entities":       entities,
 		"programs":       programs,
 		"versionObjects": versionObjects,
@@ -610,7 +628,7 @@ func (c *Client) UpdateSchedule(ctx context.Context, entities, programs, version
 // DeleteScheduledWorkout removes one schedule entity (status=3 delete). The
 // entity fields come from QuerySchedule; planID is the schedule plan id.
 func (c *Client) DeleteScheduledWorkout(ctx context.Context, entity map[string]any, planID string) (json.RawMessage, error) {
-	return c.postJSON(ctx, "/training/schedule/update", map[string]any{
+	return c.postJSON(ctx, scheduleUpdatePath, map[string]any{
 		"versionObjects": []any{map[string]any{
 			"id":            firstNonEmpty(entity, "idInPlan", "planProgramId"),
 			"labelId":       firstNonEmpty(entity, "id", ""),

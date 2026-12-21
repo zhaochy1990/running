@@ -92,6 +92,7 @@ export function deleteCustomWorkout(userId: string, workoutId: string): Promise<
 export interface MoveCustomWorkoutResponse extends PlanSessionRow {
   /** 已推送课 best-effort 重推的结果；未推送课无手表副本需同步，恒 true。 */
   watch_synced: boolean;
+  watch_detail?: string;
 }
 
 /**

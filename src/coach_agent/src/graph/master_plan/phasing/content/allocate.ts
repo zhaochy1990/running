@@ -46,7 +46,8 @@ const easyMidOf = (row: ContentWeekRow) => {
 export function allocateWeek(row: ContentWeekRow, maxTrainingDays: number, regeneration: boolean): WeekAllocation {
   const eMid = easyMidOf(row);
   const kmOf = (minutes: number) => (minutes * 60) / eMid;
-  let lr = row.longRunKm;
+  let lr = row.completedLongKm ? 0 : row.longRunKm;
+  maxTrainingDays = Math.min(maxTrainingDays, row.remainingMax ?? Infinity);
   if (lr == null) throw new Error(`allocate: 第${row.week}周非赛周但 lr=null`);
   const q = row.qualitySessions;
   if (q > 2) throw new Error(`allocate: 第${row.week}周 q=${q} 超模板域（L3 缺省 ∈{0,1,2}）`);
@@ -78,7 +79,7 @@ export function allocateWeek(row: ContentWeekRow, maxTrainingDays: number, regen
     eBudget = total - lr - q * (mBody + wuCdKm);
   }
 
-  const maxE = Math.max(0, Math.min(eSlots.length, maxTrainingDays - 1 - q));
+  const maxE = Math.max(0, Math.min(eSlots.length, maxTrainingDays - (row.completedLongKm ? 0 : 1) - q));
   let chosen = 0;
   for (let n = maxE; n >= 1; n--) {
     const loSum = eSlots.slice(0, n).reduce((s, slot) => s + kmOf(slot.band[0]), 0);
@@ -109,15 +110,18 @@ export function allocateWeek(row: ContentWeekRow, maxTrainingDays: number, regen
     mBody = target;
   }
   if (Math.abs(rest) > 0.05) {
-    const grow = Math.max(-1.4, Math.min(1.4, rest, row.distance === "HM" ? (row.role === "taper" ? 15 : 24) - lr : Infinity));
-    lr += grow;
-    rest -= grow;
+    const grow = Math.max(-1.4, Math.min(row.rolling ? 0 : 1.4, rest, row.distance === "HM" ? (row.role === "taper" ? 15 : 24) - lr : Infinity));
+    if (!row.completedLongKm) {
+      lr += grow;
+      rest -= grow;
+    }
   }
   // ③ 热身/放松加时（E 时段不占 C9 分层带）——5min 分档、帽 10min：残量装得下
   // 才加（#825：LR 前日帽压缩 E 容量后，小残量硬加整档会超调 C1），装不下由容差吸收
   const wuCdExtraMin = q >= 1 ? (([10, 5] as const).find((m) => rest + 0.05 >= kmOf(m) * q) ?? 0) : 0;
 
   const eSessions = eMinutes.map((minutes, i) => ({ weekday: eSlots[i]!.wd, minutes, intervalDay: eSlots[i]!.intervalDay, lrEve: eSlots[i]!.lrEve }));
+  lr = Math.min(lr, row.lrLimit ?? Infinity);
   const sumKm = lr + q * (mBody + wuCdKm + kmOf(wuCdExtraMin)) + eSessions.reduce((s, e) => s + kmOf(e.minutes), 0);
   return {
     lr,

@@ -1,13 +1,18 @@
 import { AdjustJobRequest, MaintenanceJobRequest, PLAN_JOB_TYPES, type PlanJob, type PlanJobType, RollingJobRequest } from "@stride/coach-agent-worker";
-import { MASTER_PLAN_TARGET_TIME_REQUIRED, MasterPlanGenerationRequest } from "@stride/contract";
+import { MASTER_PLAN_TARGET_TIME_REQUIRED, MasterPlanGenerationRequest, shanghaiDay } from "@stride/contract";
 import type { Context, Hono, MiddlewareHandler } from "hono";
 import { type AuthEnv, createAdminMiddleware } from "../auth.js";
+import { type RollingAttributionDeps, resolveRollingWeek, resultJsonForClients } from "../coach/rollingAttribution.js";
 
 /**
  * Deterministic plan-job surface (ADR 0030): enqueue a directly-submitted
  * kernel request (server-side zod re-validation — the client payload is never
  * trusted) and poll the job. Idempotent by (user, idempotency_key).
  */
+export interface PlanJobKeyLookup {
+  findByKey(userId: string, idempotencyKey: string): Promise<PlanJob | null>;
+}
+
 export interface PlanJobsService {
   enqueue(input: {
     userId: string;
@@ -19,15 +24,31 @@ export interface PlanJobsService {
 }
 
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const USER_INITIABLE_JOB_TYPES: readonly PlanJobType[] = ["generate_master_plan", "generate_adjustment"];
+const RESERVED_IDEMPOTENCY_PREFIXES = ["pipeline:", "pipeline-child:", "rolling:", "adjust:", "maintenance:"];
 
-export function registerPlanJobRoutes(app: Hono<AuthEnv>, dependencies: { planJobs: PlanJobsService; auth: MiddlewareHandler<AuthEnv> }): void {
+function squatsReservedIdempotencyPrefix(key: string): boolean {
+  const normalized = key
+    .normalize("NFKD")
+    .replace(/[\p{M}\p{Cf}]/gu, "")
+    .toLowerCase();
+  return RESERVED_IDEMPOTENCY_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+}
+
+interface PlanJobRouteDependencies {
+  planJobs: PlanJobsService;
+  auth: MiddlewareHandler<AuthEnv>;
+  rolling?: RollingAttributionDeps;
+}
+
+export function registerPlanJobRoutes(app: Hono<AuthEnv>, dependencies: PlanJobRouteDependencies): void {
   app.post("/api/users/me/coach/plan-jobs", dependencies.auth, async (context) => {
     const userId = context.get("userId");
     return enqueueFor(context, dependencies.planJobs, userId);
   });
 
   app.get("/api/users/me/coach/plan-jobs/:job_id", dependencies.auth, async (context) => {
-    return pollFor(context, dependencies.planJobs, context.get("userId"));
+    return pollFor(context, dependencies, context.get("userId"));
   });
 
   // Admin Dashboard surface: start / poll a plan job on behalf of any athlete.
@@ -38,7 +59,7 @@ export function registerPlanJobRoutes(app: Hono<AuthEnv>, dependencies: { planJo
     return enqueueFor(context, dependencies.planJobs, context.req.param("user_id"));
   });
   app.get("/api/admin/users/:user_id/coach/plan-jobs/:job_id", dependencies.auth, admin, async (context) => {
-    return pollFor(context, dependencies.planJobs, context.req.param("user_id"));
+    return pollFor(context, dependencies, context.req.param("user_id"));
   });
 }
 
@@ -55,12 +76,25 @@ async function enqueueFor(context: Context<AuthEnv>, planJobs: PlanJobsService, 
   return context.json({ job_id: jobId, job_type: jobType, estimated_duration_seconds: estimatedDurationSeconds }, 201);
 }
 
-async function pollFor(context: Context<AuthEnv>, planJobs: PlanJobsService, userId: string): Promise<Response> {
+const WEEK_START_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+async function pollFor(context: Context<AuthEnv>, dependencies: PlanJobRouteDependencies, userId: string): Promise<Response> {
   const jobId = context.req.param("job_id") ?? "";
   if (!ID_RE.test(jobId)) return context.json({ error: "invalid_job_id" }, 400);
-  const job = await planJobs.get(userId, jobId);
-  if (job === null) return context.json({ error: "plan_job_not_found" }, 404);
-  return context.json(toPollResponse(job));
+  const weekStart = context.req.query("week_start");
+  if (weekStart !== undefined && !WEEK_START_RE.test(weekStart)) return context.json({ error: "invalid_week_start" }, 400);
+  const job = await dependencies.planJobs.get(userId, jobId);
+  if (job === null || job.userId !== userId || job.jobId !== jobId) return context.json({ error: "plan_job_not_found" }, 404);
+  const body = toPollResponse(job);
+  if (weekStart !== undefined && dependencies.rolling !== undefined && job.jobType === "generate_rolling_block") {
+    const resolution = await resolveRollingWeek(dependencies.rolling, userId, job, weekStart, shanghaiDay(new Date().toISOString()));
+    if (resolution.kind === "outside_scope") return context.json({ error: "week_not_in_scope" }, 400);
+    if (resolution.kind === "binding") {
+      body.rolling = resolution.binding;
+      if (resolution.binding.state === "delivered") body.result_json = resultJsonForClients(job, true);
+    }
+  }
+  return context.json(body);
 }
 
 function toPollResponse(job: PlanJob): Record<string, unknown> {
@@ -72,7 +106,7 @@ function toPollResponse(job: PlanJob): Record<string, unknown> {
     progress_pct: job.progressPct,
     error_code: job.errorCode,
     result_draft_id: draftIdOf(job),
-    result_json: job.status === "done" ? job.resultJson : null,
+    result_json: resultJsonForClients(job),
   };
 }
 
@@ -98,12 +132,18 @@ async function readEnqueueRequest(
   if (!isRecord(value)) return { ok: false, error: "invalid_request" };
 
   const jobType = value.job_type;
-  if (typeof jobType !== "string" || !(PLAN_JOB_TYPES as readonly string[]).includes(jobType)) {
+  if (typeof jobType !== "string" || !(PLAN_JOB_TYPES as readonly string[]).includes(jobType) || !USER_INITIABLE_JOB_TYPES.includes(jobType as PlanJobType)) {
     return { ok: false, error: "invalid_job_type" };
   }
   const idempotencyKey = value.idempotency_key;
-  if (idempotencyKey !== undefined && (typeof idempotencyKey !== "string" || idempotencyKey.length === 0 || idempotencyKey.length > 128)) {
+  if (
+    idempotencyKey !== undefined &&
+    (typeof idempotencyKey !== "string" || idempotencyKey.length === 0 || idempotencyKey.length > 128 || squatsReservedIdempotencyPrefix(idempotencyKey))
+  ) {
     return { ok: false, error: "invalid_idempotency_key" };
+  }
+  if (isRecord(value.request) && "scope" in value.request) {
+    return { ok: false, error: "invalid_request" };
   }
   // Server-side re-validation: never trust the client's kernel request. The
   // request schema depends on the job type (per-type gate — a `generate_master_plan`

@@ -1,6 +1,7 @@
 import { z } from "zod/v4";
 import { CalibrationMetadataShape } from "../../data/calibrationMetadata.js";
 import { SYNC_READINESS_VALUES } from "../../data/dataProvider.js";
+import type { RollingFacts } from "../rolling/facts.js";
 import type { PhasingActivityInput } from "./phasing/evidence.js";
 
 const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
@@ -260,6 +261,7 @@ type DeepReadonly<T> = T extends (...args: never[]) => unknown
 export type ContextSnapshot = DeepReadonly<z.infer<typeof ContextSnapshotSchema>>;
 
 export interface MasterPlanContextProvider {
+  loadRollingFacts?(userId: string, startDay: string, endDay: string, fixedThrough?: string): Promise<RollingFacts>;
   loadSnapshot(userId: string, asOf?: string): Promise<ContextSnapshot>;
   /**
    * 区间内跑步活动（L1 证据层的 6 个月月度焦点与质量课计数要逐条活动，
@@ -271,7 +273,9 @@ export interface MasterPlanContextProvider {
 export class FrozenMasterPlanContextProvider implements MasterPlanContextProvider {
   readonly #snapshot: ContextSnapshot;
   readonly #activities: PhasingActivityInput[];
-  constructor(snapshot: z.input<typeof ContextSnapshotSchema>, activities: PhasingActivityInput[] = []) {
+  readonly loadRollingFacts?: (userId: string, startDay: string, endDay: string, fixedThrough?: string) => Promise<RollingFacts>;
+  constructor(snapshot: z.input<typeof ContextSnapshotSchema>, activities: PhasingActivityInput[] = [], facts?: RollingFacts) {
+    if (facts) this.loadRollingFacts = async () => facts;
     this.#snapshot = ContextSnapshotSchema.parse(snapshot);
     this.#activities = activities;
   }

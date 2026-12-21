@@ -76,6 +76,16 @@ C1 周量守恒（E 带区间可行性）｜C2 LR 唯一且=long_run_km ±1.5（
 
 /** L4 周骨架行（L3 LoadWeek + 该周投影带 + E 带折算锚）。 */
 export interface ContentWeekRow {
+  completedKm?: number;
+  completedLongKm?: number;
+  completedIntensity?: number;
+  previousQuality?: boolean;
+  remainingDays?: number[];
+  remainingMax?: number;
+  settledThrough?: string;
+  fillTarget?: number;
+  lrLimit?: number;
+  rolling?: boolean;
   distance?: "FM" | "HM";
   specificPaceSKm?: number;
   week: number;
@@ -239,7 +249,7 @@ function budgetHint(row: ContentWeekRow, maxTrainingDays: number, race: ContentR
     return `比赛42.2km + ${parts.join("+")} ≈ ${a.sumKm.toFixed(1)}km${warn}`;
   }
   const a = allocateWeek(row, maxTrainingDays, isRegeneration(row));
-  const parts = [`LR ${a.lr.toFixed(1)}km`];
+  const parts = row.completedLongKm ? ["本周长跑已完成，禁止新增 LR"] : [`LR ${a.lr.toFixed(1)}km`];
   if (a.qualitySessions > 0) parts.push(`${a.qualitySessions}节质量课（热身${a.warmupMin}′+主体${a.mBodyKm.toFixed(1)}km+放松${a.cooldownMin}′）`);
   const normal = a.eSessions.filter((e) => !e.intervalDay && !e.lrEve).length;
   const interval = a.eSessions.filter((e) => e.intervalDay).length;

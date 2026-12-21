@@ -1,3 +1,4 @@
+import { type RollingScope, RollingScopeSchema } from "@stride/contract";
 import { newPermanentError } from "../job/errors.js";
 
 /**
@@ -15,6 +16,50 @@ export interface WeeklyPlanWeekRow {
   week_start: string;
   master_plan_id: string | null;
   revision: number;
+  plan_id?: string | null;
+  broken_predecessor?: boolean;
+  catch_up_start?: boolean;
+  omitted_previous?: boolean;
+  materialized?: boolean;
+  created_at?: string;
+}
+
+export interface RollingPublishInput {
+  masterPlanId: string;
+  jobId: string;
+  claimAttempt: number;
+  expectedDay: string;
+  expectedInputs: string;
+  omittedWeek?: string;
+  fixedWorkoutIds?: string[];
+  expectedMasterRevision: number;
+  boundary: Array<{ week_start: string; plan_id: string; revision: number }>;
+  weeks: unknown[];
+}
+
+export type RollingPublishOutcome =
+  | { kind: "applied"; weeks: WeeklyPlanAppliedWeek[] }
+  | { kind: "unverified"; weeks: WeeklyPlanAppliedWeek[] }
+  | { kind: "exists"; weekStart: string; planId: string; revision: number };
+
+export type RollingPublishRejection =
+  | "rolling_job_mismatch"
+  | "rolling_scope_violation"
+  | "rolling_guard_unsupported"
+  | "rolling_day_changed"
+  | "rolling_state_changed";
+
+export class RollingPublishRejectedError extends Error {
+  constructor(readonly code: RollingPublishRejection) {
+    super(`rolling publish rejected: ${code}`);
+    this.name = "RollingPublishRejectedError";
+  }
+}
+
+export interface RollingPublishChannel {
+  listWeeklyPlanWeeks(userId: string, masterPlanId: string, boundary?: string): Promise<WeeklyPlanWeekRow[]>;
+  rollingInputs(userId: string, masterPlanId: string, jobId: string, scope: RollingScope): Promise<string | null>;
+  publishRollingWeeks(userId: string, input: RollingPublishInput): Promise<RollingPublishOutcome>;
 }
 
 /** 调整提案内部通道（#858 PR-C）：同意流存储的 worker 侧形状。 */
@@ -58,7 +103,7 @@ export interface AdjustmentChannel {
 /** handler 依赖的周课通道面（GoWeeklyPlanClient 即其实现，测试用 fake）。 */
 export interface RollingWeeklyChannel extends AdjustmentChannel, InjuryChannel {
   batchApplyWeeklyPlans(userId: string, masterPlanId: string, weeks: unknown[]): Promise<WeeklyPlanAppliedWeek[]>;
-  listWeeklyPlanWeeks(userId: string, masterPlanId: string): Promise<WeeklyPlanWeekRow[]>;
+  listWeeklyPlanWeeks(userId: string, masterPlanId: string, boundary?: string): Promise<WeeklyPlanWeekRow[]>;
 }
 
 // ── #858 PR-D：伤病模式内部通道（plan_injury）────────────────────────────────
@@ -91,7 +136,33 @@ interface BatchApplyResponse {
 }
 
 interface ListWeeksResponse {
-  weeks?: Array<{ week_start?: unknown; master_plan_id?: unknown; revision?: unknown }>;
+  weeks?: Array<{
+    week_start?: unknown;
+    master_plan_id?: unknown;
+    revision?: unknown;
+    plan_id?: unknown;
+    broken_predecessor?: boolean;
+    catch_up_start?: boolean;
+    omitted_previous?: boolean;
+    materialized?: boolean;
+    created_at?: string;
+  }>;
+  protocol?: unknown;
+  insert_only_supported?: unknown;
+}
+
+interface RollingApplyResponse {
+  results?: Array<{ week_start?: unknown; plan_id?: unknown; revision?: unknown; replaced?: unknown }>;
+  mode?: unknown;
+  protocol?: unknown;
+  week_starts?: unknown;
+}
+
+interface RollingApplyConflict {
+  error?: unknown;
+  week_start?: unknown;
+  plan_id?: unknown;
+  revision?: unknown;
 }
 
 interface AdjustmentResponseShape {
@@ -116,6 +187,36 @@ interface InjuryStateResponseShape {
     last_checkin_day?: unknown;
     last_checkin_answer?: unknown;
   };
+}
+
+const ROLLING_PUBLISH_PROTOCOL = 1;
+
+const ROLLING_PUBLISH_REJECTIONS: readonly RollingPublishRejection[] = [
+  "rolling_job_mismatch",
+  "rolling_scope_violation",
+  "rolling_guard_unsupported",
+  "rolling_day_changed",
+  "rolling_state_changed",
+];
+
+function isRollingPublishRejection(error: string): error is RollingPublishRejection {
+  return (ROLLING_PUBLISH_REJECTIONS as readonly string[]).includes(error);
+}
+
+function weekStartOf(week: unknown): string[] {
+  if (typeof week !== "object" || week === null) return [];
+  const name = (week as { week_name?: unknown }).week_name;
+  return typeof name === "string" ? [name.slice(0, 10)] : [];
+}
+
+function appliedWeeksOf(results: RollingApplyResponse["results"]): WeeklyPlanAppliedWeek[] {
+  if (!Array.isArray(results)) return [];
+  return results.map((row) => ({
+    week_start: String(row.week_start ?? ""),
+    plan_id: String(row.plan_id ?? ""),
+    revision: Number(row.revision ?? 0),
+    replaced: row.replaced === true,
+  }));
 }
 
 function parseInjuryRow(raw: InjuryStateResponseShape): InjuryStateRow {
@@ -157,12 +258,67 @@ function parseAdjustmentRow(raw: AdjustmentResponseShape): PendingAdjustmentRow 
  * 错误分级同 jobClient：4xx（除 401）是对本次请求的确定性拒绝 → permanent；401/5xx
  * 是基础设施瞬态 → 抛普通错误走重试。
  */
-export class GoWeeklyPlanClient implements RollingWeeklyChannel {
+export class GoWeeklyPlanClient implements RollingWeeklyChannel, RollingPublishChannel {
   constructor(
     private readonly baseUrl: string,
     private readonly internalToken: string,
     private readonly fetchImpl: typeof fetch = fetch,
   ) {}
+
+  async rollingInputs(userId: string, masterPlanId: string, jobId: string, scope: RollingScope): Promise<string | null> {
+    const response = await this.call(
+      "GET",
+      `/api/internal/users/${encodeURIComponent(userId)}/plan/weeks?master_plan_id=${encodeURIComponent(masterPlanId)}&rolling_job_id=${encodeURIComponent(jobId)}`,
+    );
+    if (response.status === 409 || response.status === 404) return null;
+    if (!response.ok) throw await this.describe("rolling inputs", response);
+    const body = (await response.json()) as ListWeeksResponse & { scope?: unknown; expected_inputs?: unknown; mode?: unknown };
+    const echo = RollingScopeSchema.safeParse(body.scope);
+    if (
+      body.protocol !== ROLLING_PUBLISH_PROTOCOL ||
+      body.insert_only_supported !== true ||
+      body.mode !== "insert_only" ||
+      !echo.success ||
+      JSON.stringify(echo.data) !== JSON.stringify(RollingScopeSchema.parse(scope))
+    )
+      return null;
+    return typeof body.expected_inputs === "string" && /^rolling\/1:[a-f0-9]{64}$/.test(body.expected_inputs) ? body.expected_inputs : null;
+  }
+
+  async publishRollingWeeks(userId: string, input: RollingPublishInput): Promise<RollingPublishOutcome> {
+    const weekStarts = input.weeks.flatMap((week) => weekStartOf(week));
+    const response = await this.call("POST", `/api/internal/users/${encodeURIComponent(userId)}/plan/weeks/batch-apply`, {
+      master_plan_id: input.masterPlanId,
+      rolling_weeks: input.weeks,
+      mode: "insert_only",
+      protocol: ROLLING_PUBLISH_PROTOCOL,
+      job_id: input.jobId,
+      claim_attempt: input.claimAttempt,
+      expected_day: input.expectedDay,
+      expected_inputs: input.expectedInputs,
+      omitted_week: input.omittedWeek,
+      fixed_workout_ids: input.fixedWorkoutIds,
+      expected_master_revision: input.expectedMasterRevision,
+      boundary: input.boundary,
+    });
+    if (response.status === 201) {
+      const body = (await response.json()) as RollingApplyResponse;
+      const weeks = appliedWeeksOf(body.results);
+      const echoed = Array.isArray(body.week_starts) && JSON.stringify(body.week_starts) === JSON.stringify(weekStarts);
+      const verified = body.mode === "insert_only" && body.protocol === ROLLING_PUBLISH_PROTOCOL && echoed && weeks.length === weekStarts.length;
+      return { kind: verified ? "applied" : "unverified", weeks };
+    }
+    if (response.status === 409) {
+      const body = (await response.json().catch(() => ({}))) as RollingApplyConflict;
+      const error = String(body.error ?? "");
+      if (error === "weekly_plan_exists") {
+        return { kind: "exists", weekStart: String(body.week_start ?? ""), planId: String(body.plan_id ?? ""), revision: Number(body.revision ?? 0) };
+      }
+      if (isRollingPublishRejection(error)) throw new RollingPublishRejectedError(error);
+      if (error === "weekly_plan_changed") throw new RollingPublishRejectedError("rolling_state_changed");
+    }
+    throw await this.describe("rolling weekly publish", response);
+  }
 
   async batchApplyWeeklyPlans(userId: string, masterPlanId: string, weeks: unknown[]): Promise<WeeklyPlanAppliedWeek[]> {
     const response = await this.call("POST", `/api/internal/users/${encodeURIComponent(userId)}/plan/weeks/batch-apply`, {
@@ -182,18 +338,28 @@ export class GoWeeklyPlanClient implements RollingWeeklyChannel {
     }));
   }
 
-  async listWeeklyPlanWeeks(userId: string, masterPlanId: string): Promise<WeeklyPlanWeekRow[]> {
-    const response = await this.call("GET", `/api/internal/users/${encodeURIComponent(userId)}/plan/weeks?master_plan_id=${encodeURIComponent(masterPlanId)}`);
+  async listWeeklyPlanWeeks(userId: string, masterPlanId: string, boundary?: string): Promise<WeeklyPlanWeekRow[]> {
+    const response = await this.call(
+      "GET",
+      `/api/internal/users/${encodeURIComponent(userId)}/plan/weeks?master_plan_id=${encodeURIComponent(masterPlanId)}${boundary ? "&boundary_week=" + encodeURIComponent(boundary) : ""}`,
+    );
     if (response.status === 404) return [];
     if (response.status !== 200) {
       throw await this.describe("weekly list weeks", response);
     }
     const body = (await response.json()) as ListWeeksResponse;
     if (!Array.isArray(body.weeks)) throw new Error("go weekly list returned no weeks array");
+
     return body.weeks.map((row) => ({
       week_start: String(row.week_start ?? ""),
       master_plan_id: typeof row.master_plan_id === "string" ? row.master_plan_id : null,
       revision: Number(row.revision ?? 0),
+      ...(typeof row.created_at === "string" ? { created_at: row.created_at } : {}),
+      ...(row.broken_predecessor === true ? { broken_predecessor: true } : {}),
+      ...(row.catch_up_start === true ? { catch_up_start: true } : {}),
+      ...(row.omitted_previous === true ? { omitted_previous: true } : {}),
+      ...(typeof row.materialized === "boolean" ? { materialized: row.materialized } : {}),
+      ...(typeof row.plan_id === "string" ? { plan_id: row.plan_id } : {}),
     }));
   }
 

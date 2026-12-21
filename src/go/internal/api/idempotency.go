@@ -21,6 +21,11 @@ func reservedJobIdempotencyKey(key string) bool {
 	return strings.HasPrefix(key, "pipeline:")
 }
 
+func reservedPlanSystemIdempotencyKey(key string) bool {
+	key = idempotencyKeyForPrefixComparison(key)
+	return strings.HasPrefix(key, "rolling:") || strings.HasPrefix(key, "adjust:") || strings.HasPrefix(key, "maintenance:")
+}
+
 func idempotencyKeyForPrefixComparison(key string) string {
 	return strings.Map(func(r rune) rune {
 		if unicode.IsMark(r) || unicode.Is(unicode.Cf, r) {

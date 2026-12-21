@@ -13,6 +13,8 @@ import "time"
 // StatusSlot is a legacy storage marker kept in sync (always 'active'); it no
 // longer participates in any index.
 type WeeklyPlan struct {
+	CatchUpProof   *string   `gorm:"column:catch_up_proof;size:128" json:"-"`
+	OmissionJobID  *string   `gorm:"column:omission_job_id;size:36" json:"-"`
 	PlanID         string    `gorm:"column:plan_id;primaryKey;size:36"`
 	UserID         string    `gorm:"column:user_id;size:64;not null;uniqueIndex:uidx_weekly_plan_week,priority:1"`
 	MasterPlanID   *string   `gorm:"column:master_plan_id;size:36;index:idx_weekly_plan_master_plan"`

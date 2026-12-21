@@ -49,7 +49,7 @@ func (s *Service) createJob(c *gin.Context) {
 	userID := resolveUserID(caller, body.UserID)
 	createdBy := resolveCreatedBy(caller)
 	idem := c.GetHeader("Idempotency-Key")
-	if reservedJobIdempotencyKey(idem) {
+	if reservedJobIdempotencyKey(idem) || reservedPlanSystemIdempotencyKey(idem) {
 		c.JSON(http.StatusBadRequest, errorResponse{Error: reservedIdempotencyKeyError})
 		return
 	}

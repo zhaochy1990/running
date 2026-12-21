@@ -26,6 +26,8 @@ export interface PlanJobStore {
    * stamp one, so this must not reach them. Returns how many were failed.
    */
   failStaleRunning(olderThan: Date, now: Date, errorCode: string): Promise<number>;
+  markPublished(jobId: string): Promise<void>;
+  closeUnclaimed(olderThan: Date, errorCode: string): Promise<number>;
 }
 
 /**
@@ -40,6 +42,8 @@ export class JobStateChangedError extends Error {
 }
 
 /** Broker publisher for the three queues (mirrors Go `job.Publisher`). */
+export class PublishRejectedError extends Error {}
+
 export interface QueuePublisher {
   publishWork(message: PlanJobMessage): Promise<void>;
   publishRetry(message: PlanJobMessage, delayMs: number): Promise<void>;
@@ -54,6 +58,8 @@ export interface QueuePublisher {
  * stale-running reconcile can recover a crashed worker's job.
  */
 export type Heartbeat = (stage: string, progressPct: number) => Promise<void>;
+
+export const PUBLISHED_STAGE = "published";
 
 /** How many attempts a transient infra error may make before being poisoned. */
 export interface RetryPolicy {

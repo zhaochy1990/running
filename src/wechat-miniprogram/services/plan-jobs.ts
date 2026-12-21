@@ -13,6 +13,19 @@ import { http } from './request';
 import { COACH_BASE_URL } from '../constants/config';
 import type { AdjustReason } from '../types/adjustment';
 
+export type PlanJobRollingState = 'pending' | 'delivered' | 'available' | 'stale' | 'unverified' | 'failed';
+
+export interface PlanJobRollingBinding {
+  master_plan_id: string;
+  master_revision: number;
+  week_start: string;
+  state: PlanJobRollingState;
+  scope_version?: string;
+  plan_id?: string;
+  revision?: number;
+  missing_day?: string;
+}
+
 /** POST /api/users/me/coach/plan-jobs 的响应（201）。 */
 export interface PlanJobEnqueueResponse {
   job_id: string;
@@ -32,6 +45,7 @@ export interface PlanJobPollResponse {
    *  JSON **字符串**下发（coach_agent_api toPollResponse 直出 job.resultJson）；
    * 其余为 null。解析走 utils/planJobCards.planJobResultContent。 */
   result_json: string | Record<string, unknown> | null;
+  rolling?: PlanJobRollingBinding;
 }
 
 /** 随机 id（request_id / idempotency_key 共用）：服务端只要求非空字符串，
@@ -134,8 +148,9 @@ export function enqueueGenerateMasterPlan(input: {
 }
 
 /** 轮询一个 plan job（owner 校验：me 路径只能看到自己的单）。 */
-export function pollPlanJob(jobId: string): Promise<PlanJobPollResponse> {
+export function pollPlanJob(jobId: string, weekStart?: string): Promise<PlanJobPollResponse> {
+  const query = weekStart && /^\d{4}-\d{2}-\d{2}$/.test(weekStart) ? `?week_start=${encodeURIComponent(weekStart)}` : '';
   return http.get<PlanJobPollResponse>(
-    `${COACH_BASE_URL}/api/users/me/coach/plan-jobs/${encodeURIComponent(jobId)}`,
+    `${COACH_BASE_URL}/api/users/me/coach/plan-jobs/${encodeURIComponent(jobId)}${query}`,
   );
 }

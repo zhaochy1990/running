@@ -580,8 +580,8 @@ func nextIDInPlan(ctx context.Context, client *Client, date string) (int, int, e
 		return 0, 0, err
 	}
 	var sched struct {
-		MaxIDInPlan any `json:"maxIdInPlan"`
-		PBVersion   any `json:"pbVersion"`
+		MaxIDInPlan json.Number `json:"maxIdInPlan"`
+		PBVersion   any         `json:"pbVersion"`
 	}
 	if err := json.Unmarshal(data, &sched); err != nil {
 		return 0, 0, fmt.Errorf("coros: decode schedule: %w", err)
@@ -590,7 +590,21 @@ func nextIDInPlan(ctx context.Context, client *Client, date string) (int, int, e
 	if pbVersion == 0 {
 		pbVersion = 2
 	}
-	return intAny(sched.MaxIDInPlan) + 1, pbVersion, nil
+	if sched.MaxIDInPlan == "" {
+		var empty struct {
+			ID, MaxIDInPlan    json.RawMessage
+			Entities, Programs []json.RawMessage
+		}
+		if json.Unmarshal(data, &empty) == nil && empty.ID == nil && empty.MaxIDInPlan == nil &&
+			empty.Entities != nil && len(empty.Entities) == 0 && empty.Programs != nil && len(empty.Programs) == 0 {
+			return 1, pbVersion, nil
+		}
+	}
+	maxID, err := strconv.Atoi(sched.MaxIDInPlan.String())
+	if err != nil || maxID < 0 || maxID == math.MaxInt {
+		return 0, 0, fmt.Errorf("coros: invalid maxIdInPlan")
+	}
+	return maxID + 1, pbVersion, nil
 }
 
 // applyCalc merges the calculate response's derived metrics back onto the
@@ -638,7 +652,7 @@ func pushWorkout(ctx context.Context, client *Client, w *RunWorkoutBuilder) (str
 	if err != nil {
 		return "", err
 	}
-	return extractIDInPlan(resp, strconv.Itoa(nextID)), nil
+	return extractIDInPlan(resp, strconv.Itoa(nextID))
 }
 
 // pushStrengthWorkout runs the calculate → update flow for a strength workout.
@@ -665,26 +679,32 @@ func pushStrengthWorkout(ctx context.Context, client *Client, w *StrengthWorkout
 	if err != nil {
 		return "", err
 	}
-	return extractIDInPlan(resp, strconv.Itoa(nextID)), nil
+	return extractIDInPlan(resp, strconv.Itoa(nextID))
 }
 
 // extractIDInPlan pulls the idInPlan out of a schedule/update response
 // (data.programs[0].idInPlan when present), falling back to the id we sent.
-func extractIDInPlan(resp json.RawMessage, fallback string) string {
-	if len(resp) == 0 {
-		return fallback
+func extractIDInPlan(resp json.RawMessage, fallback string) (string, error) {
+	var data struct {
+		Programs json.RawMessage `json:"programs"`
 	}
-	var env struct {
-		Programs []struct {
-			IDInPlan any `json:"idInPlan"`
-		} `json:"programs"`
+	if err := json.Unmarshal(resp, &data); err != nil {
+		return "", err
 	}
-	if err := json.Unmarshal(resp, &env); err == nil && len(env.Programs) > 0 {
-		if id := strAny(env.Programs[0].IDInPlan); id != "" {
-			return id
-		}
+	if data.Programs == nil {
+		return fallback, nil
 	}
-	return fallback
+	var programs []struct {
+		ID json.Number `json:"idInPlan"`
+	}
+	if err := json.Unmarshal(data.Programs, &programs); err != nil || len(programs) != 1 {
+		return "", fmt.Errorf("coros: invalid schedule update programs")
+	}
+	id, err := programs[0].ID.Int64()
+	if err != nil || id <= 0 {
+		return "", fmt.Errorf("coros: invalid schedule update idInPlan")
+	}
+	return programs[0].ID.String(), nil
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

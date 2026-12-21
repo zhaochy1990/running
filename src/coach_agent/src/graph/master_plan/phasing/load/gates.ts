@@ -34,6 +34,9 @@ export function validateLoad(
   distance: "FM" | "HM" = "FM",
   /** 按能力换算的长跑公里上限（devops#1054）；缺省=只受距离封顶。 */
   longRunMaxKm?: number,
+  returnSeed = false,
+  confirmedLongRunKm = 0,
+  written?: ReadonlySet<number>,
 ): LoadCheck[] {
   const hm = distance === "HM";
   const checks: LoadCheck[] = [];
@@ -49,7 +52,7 @@ export function validateLoad(
   const factNote = historyWeeks > 0 ? `；历史${historyWeeks}周为事实只作上下文` : "";
 
   // 门 1a/1b：ACWR ≤1.3 与单周尖峰 ≤1.5×4 周均值（滚动含赛前实际周）
-  const roll4 = (i: number) => [...actual4, ...km.slice(0, i)].slice(-4);
+  const roll4 = (i: number) => [...actual4, ...km.slice(returnSeed ? historyWeeks : 0, i)].slice(-4);
   const acwrBad: number[] = [];
   const spikeBad: number[] = [];
   for (let i = 0; i < km.length; i++) {
@@ -97,7 +100,7 @@ export function validateLoad(
     const phase = phaseAt(w.week);
     const band = bandOf(intent, phase);
     if (!band) continue;
-    const rollMean = mean([...actual4, ...km.slice(0, i)].slice(-4));
+    const rollMean = mean([...actual4, ...km.slice(returnSeed ? historyWeeks : 0, i)].slice(-4));
     const capSuppressed = w.km <= 1.3 * rollMean + TOLERANCE_KM;
     const rampingIn = i > 0 && w.km >= km[i - 1]! - TOLERANCE_KM;
     if (w.km > band.weekly_km_max + 2 || (w.km < band.weekly_km_min - 2 && !rampingIn && !capSuppressed)) {
@@ -121,12 +124,13 @@ export function validateLoad(
   // （形式化=相位出口 LR 处于相位内峰值：阶段内递进无倒挂；相位起点的
   // ACWR washout 凹陷是帽强制的合法形态，不算倒挂；阶梯抖动容忍 2.5km）
   const peak = Math.max(...km);
+  const lrPeak = Math.max(0, ...weeks.filter((w) => !written || written.has(w.week)).map((w) => w.km));
   const lrs = weeks.filter((w) => w.lr != null && w.role !== "taper" && w.role !== "race");
-  const lrMax = Math.max(0, ...lrs.map((w) => w.lr ?? 0));
+  const lrMax = Math.max(0, ...lrs.filter((w) => !written || written.has(w.week)).map((w) => w.lr ?? 0));
   const shareOk = lrs.every((w) => (w.lr ?? 0) <= w.km * (w.km < 60 ? 0.42 : 0.36) + TOLERANCE_KM);
   // 短跑道（≤4 周，2026-11-10 用户拍板）：跳过 LR 递进下限——不是在建长跑能力，
   // 而是在维持状态去比赛；构造器的 LR 天花板（TAPER_LR_MAX_KM=25）已兜住上限
-  let lrFloor = hm ? 0 : weeks.length <= 4 ? 0 : peak >= LR_LOW_VOLUME_PEAK_KM ? 22 : peak * LR_LOW_VOLUME_FLOOR_RATIO;
+  let lrFloor = hm ? 0 : weeks.length <= 4 ? 0 : lrPeak >= LR_LOW_VOLUME_PEAK_KM ? 22 : lrPeak * LR_LOW_VOLUME_FLOOR_RATIO;
   // 封顶低于常规下限时下限随之下调（devops#1054）：那是能力的硬边界，不是构造缺陷
   const lrCeiling = Math.min(hm ? HM_LONG_RUN_MAX_KM : LONG_RUN_MAX_KM, longRunMaxKm ?? Infinity);
   lrFloor = Math.min(lrFloor, lrCeiling);
@@ -146,8 +150,10 @@ export function validateLoad(
   })();
   checks.push({
     id: "L3 LR曲线",
-    pass: lrMax >= lrFloor - TOLERANCE_KM && lrMax <= lrCeiling + TOLERANCE_KM && shareOk && weeks.at(-1)?.lr == null && monoOk,
-    detail: `峰${lrMax}/下限${r1(lrFloor)}-上限${r1(lrCeiling)} 份额${shareOk ? "✓" : "✗"} 单调${monoOk ? "✓" : "✗"}${factNote}`,
+    pass: Math.max(lrMax, confirmedLongRunKm) >= lrFloor - TOLERANCE_KM && lrMax <= lrCeiling + TOLERANCE_KM && shareOk && weeks.at(-1)?.lr == null && monoOk,
+    detail:
+      (confirmedLongRunKm > 0 ? `实绩峰${r1(confirmedLongRunKm)}；` : "") +
+      `峰${lrMax}/下限${r1(lrFloor)}-上限${r1(lrCeiling)} 份额${shareOk ? "✓" : "✗"} 单调${monoOk ? "✓" : "✗"}${factNote}`,
   });
 
   // 门 5：taper——赛周物理下限（≥比赛里程）+ 赛周 0.35-0.72×峰 OR 激活量合规、

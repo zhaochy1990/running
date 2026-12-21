@@ -381,6 +381,7 @@ func (s *Store) UpdateCustomWorkoutDate(ctx context.Context, userID, workoutID, 
 			workoutID, uid, WorkoutSourceCustom, WorkoutStatusActive).
 		Updates(map[string]any{
 			"date":       date,
+			"spec_json":  gorm.Expr("JSON_SET(spec_json, '$.date', ?)", date),
 			"updated_at": time.Now().UTC().Truncate(time.Millisecond),
 		})
 	if result.Error != nil {

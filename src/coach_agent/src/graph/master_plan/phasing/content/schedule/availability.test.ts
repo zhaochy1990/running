@@ -835,7 +835,7 @@ test("边界日历取数：已发生日用实绩、其后用存量周安排、�
   assert.equal(todayUnknown.run, null);
 });
 
-test("发布周的日事实（devops#1054）：文档里有安排的日期按安排（调整保留的已过安排照算）；冻结掉的已过日期有实绩按实绩、没有覆盖=未知", () => {
+test("发布周的日事实按实绩优先，原有安排不能把已跑日期改成休息", () => {
   const weekMonday = PLAN_START_MONDAY;
   const run = (date: string): WeeklyPlan["sessions"][number] => ({
     schema: "plan-session/v1",
@@ -883,14 +883,13 @@ test("发布周的日事实（devops#1054）：文档里有安排的日期按安
     [null, null, null, null, null],
     "实绩没有覆盖：已过日期一律未知，不按休息算",
   );
-  // 调整合并后的周文档：已过日期的旧安排是锁定的，照安排算，不被实绩改写
   const merged = {
     sessions: [...[0, 1, 2, 3, 4, 5].map((offset) => rest(addDays(weekMonday, offset))), run(addDays(weekMonday, 6))],
   } as unknown as WeeklyPlan;
   const locked = publishedWeekFacts({ weekMonday, asOfDay: friday, activities: [tuesdayRun], doc: merged, zones: null });
   assert.deepEqual(
     locked.map((day) => day.run),
-    [false, false, false, false, false, false, true],
+    [false, true, false, false, false, false, true],
   );
 });
 

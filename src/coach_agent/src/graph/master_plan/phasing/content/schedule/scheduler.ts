@@ -244,7 +244,7 @@ export interface SingleWeekContext {
   /** 用户可用度（devops#1043）；缺省=未声明。 */
   availability?: AvailabilityConstraints;
   /** 上周日（已知边界日）含质量课——P2 跨周判定（devops#1043）。 */
-  previousDayQuality?: boolean;
+  previousDayQuality?: boolean | null;
   /** 排位后课程校验器（同 ScheduleContext；候选比较用）。 */
   validateWeek?: WeekValidator;
 }
@@ -371,7 +371,7 @@ function materializeCourse(course: StructuredCourse, date: string): RunWorkout {
   return normalizeRunWorkout({ name: course.name, date, type: course.type, purpose: course.purpose, note: course.note, blocks: course.blocks });
 }
 
-const doseOf = (workout: RunWorkout, row: ContentWeekRow, coefficients: DoseCoefficients) => courseDose(workout, row.zones, coefficients);
+const doseOf = (workout: RunWorkout, row: ContentWeekRow, coefficients: DoseCoefficients) => courseDose(workout, row.zones, coefficients, row.rolling);
 
 // ── 排位（周内位决策）──
 
@@ -500,7 +500,7 @@ function placeNormalWeek(
   };
   const deadlineOf = (di: number, lastQ: number, remaining: number) => remaining > qSlotsFrom(di + 1, lastQ);
   // E 日预算（P1 训练日帽前置）：daysMax − LR日 − 质量课日；溢出槽位走双练/剪除（后置处置）
-  const eDayBudget = Math.max(0, daysMax - 1 - bag.courses.filter((c) => c.kind === "course" && c.type !== "LR").length);
+  const eDayBudget = Math.max(0, daysMax - (row.completedLongKm ? 0 : 1) - bag.courses.filter((c) => c.kind === "course" && c.type !== "LR").length);
   let eDaysUsed = 0;
   let lastQ = -10;
   let state = { ...pmc };
@@ -560,6 +560,13 @@ function placeNormalWeek(
     }
   }
   if (lr != null) dayCourses[6]!.push(lr);
+  if (row.completedLongKm)
+    for (const d of [6, 5]) {
+      if (es.length && isAvailable(d) && eDaysUsed < eDayBudget) {
+        dayCourses[d]!.push(es.shift()!);
+        eDaysUsed++;
+      }
+    }
 
   // 余量处置：P5 双练准入（周量 >110km 且用户许可，附到质量课日）；准入不了的余量课
   // 没有合法空日——固定课包不静默剪除（devops#1054：此前剪掉 E 槽位后量能收敛就
@@ -621,7 +628,7 @@ function bagCapacityConflictOf(count: number, row: ContentWeekRow, ctx: SingleWe
  */
 function eFlavorOf(di: number, qualityWds: Set<number>, row: ContentWeekRow, raceWd: number | null): EFlavor {
   if (raceWd != null && di < raceWd && raceWd - di <= 3) return "shake";
-  if (di === 5) return "lrEve";
+  if (di === 5 && !row.completedLongKm) return "lrEve";
   if (row.phase === "recovery") return "regen";
   // taper 周 E 全短带（2026-11-01 原书校准）：减量从单课体积出——E 多而短、保持频率
   if (row.role === "taper") return "interval";
@@ -716,6 +723,7 @@ export function instantiateWeek(input: {
   // C1 目标（赛周托底 max(骨架, 42.195)，与 validators 同口径）
   const c1Target = isRaceWeek ? Math.max(row.totalKm, ctx.race?.distance === "HM" ? 21.0975 : 42.195) : row.totalKm;
   const tol = Math.max(3, c1Target * 0.03);
+  const fillTarget = row.fillTarget ?? c1Target;
 
   // E 实例化：位置定带 → 中位起步 → water-fill 双向收敛（只动未顶格槽位）
   const instantiated: Array<{ di: number; slot: ESlotCourse; flavor: EFlavor; minutes: number }> = slotsAt.map(({ di, slot }) => {
@@ -725,7 +733,7 @@ export function instantiateWeek(input: {
   });
   const eKm = () => instantiated.reduce((s, x) => s + (x.minutes * 60) / eMid, 0);
   const structuredKm = structuredAt.reduce((s, { workout }) => s + (doseOf(workout, row, coefficients).km ?? 0), 0);
-  let gap = c1Target - structuredKm - eKm();
+  let gap = fillTarget - structuredKm - eKm();
   // water-fill：带内双向收敛（只动未到边的槽位；per-slot 均摊、上限钳制）
   const fill = () => {
     for (let pass = 0; pass < 6 && Math.abs(gap) > 0.05; pass++) {
@@ -739,7 +747,7 @@ export function instantiateWeek(input: {
         const band = bandOf(x.flavor, x.di);
         x.minutes = Math.max(band[0], Math.min(band[1], x.minutes + perMin));
       }
-      gap = c1Target - structuredKm - eKm();
+      gap = fillTarget - structuredKm - eKm();
     }
   };
   fill();
@@ -753,12 +761,12 @@ export function instantiateWeek(input: {
       const sat = instantiated[satIdx]!;
       const satMinutes = sat.minutes;
       instantiated.splice(satIdx, 1);
-      gap = c1Target - structuredKm - eKm();
+      gap = fillTarget - structuredKm - eKm();
       fill();
       if (Math.abs(gap) > tol) {
         instantiated.push(sat);
         sat.minutes = satMinutes;
-        gap = c1Target - structuredKm - eKm();
+        gap = fillTarget - structuredKm - eKm();
         fill();
       } else {
         repairs.push(`W${row.week} 周六 E ${Math.round(satMinutes)}min<${LR_EVE_MIN_MINUTES}min 无效剂量——置休，量摊至周内其他课`);
@@ -773,7 +781,7 @@ export function instantiateWeek(input: {
       const cutMin = Math.min(sat.minutes - band[0], ((-gap - tol) * eMid) / 60);
       if (cutMin > 0) {
         sat.minutes -= cutMin;
-        gap = c1Target - structuredKm - eKm();
+        gap = fillTarget - structuredKm - eKm();
         if (sat.minutes <= band[0] + 1e-6) {
           instantiated.splice(instantiated.indexOf(sat), 1);
           repairs.push(`W${row.week} 周六 E 置休（C1 超界）`);
@@ -791,7 +799,7 @@ export function instantiateWeek(input: {
     const victim = droppable.reduce((a, b) => (bandOf(a.flavor, a.di)[0] >= bandOf(b.flavor, b.di)[0] ? a : b));
     instantiated.splice(instantiated.indexOf(victim), 1);
     repairs.push(`W${row.week} ${DAY_LABELS[victim.di]} E 槽位剪除（C1 超界：普通带下限垫高）`);
-    gap = c1Target - structuredKm - eKm();
+    gap = fillTarget - structuredKm - eKm();
     fill();
   }
   if (Math.abs(gap) > tol) {
@@ -832,8 +840,9 @@ export function instantiateWeek(input: {
     for (let di = 0; di < 7; di++) {
       let dose = 0;
       for (const w of byDay[di]!) dose += doseOf(w, row, coefficients).loadPt;
-      state = advancePmc(state, dose);
-      const ratio = state.chronic > 0 ? round2(state.acute / state.chronic) : null;
+      const elapsed = row.settledThrough != null && dateOf(weekMonday, di) <= row.settledThrough;
+      if (!elapsed) state = advancePmc(state, dose);
+      const ratio = !elapsed && state.chronic > 0 ? round2(state.acute / state.chronic) : null;
       calendar.push({ week: row.week, date: dateOf(weekMonday, di), day: DAY_LABELS[di]!, sessions: byDay[di]! });
       loadSeries.push({
         date: dateOf(weekMonday, di),
@@ -939,8 +948,11 @@ export function instantiateWeek(input: {
     raceDate,
     coefficients,
     weeksToRace,
-    previousDayQuality: ctx.previousDayQuality === true,
+    previousDayQuality: ctx.previousDayQuality === undefined ? false : ctx.previousDayQuality,
     ...(ctx.availability != null ? { availability: ctx.availability } : {}),
+    ...(row.remainingDays && ctx.availability
+      ? { availability: { ...ctx.availability, availableWeekdays: row.remainingDays }, athlete: { weeklyRunDaysMax: row.remainingMax! } }
+      : {}),
   });
   if (checks.some((c) => !c.pass)) {
     return { failures: checks.filter((c) => !c.pass).map((c) => `W${row.week} ${c.id}：${c.detail}`) };
@@ -1236,9 +1248,12 @@ export function scheduleWeeks(bags: WeekBag[], ctx: ScheduleContext): ScheduleRe
     race: ctx.race,
     athlete: ctx.athlete,
     coefficients,
-    previousDayQuality: prefix[6]!.quality === true,
+    previousDayQuality: row.rolling ? prefix[6]!.quality : prefix[6]!.quality === true,
     ...(ctx.validateWeek != null ? { validateWeek: ctx.validateWeek } : {}),
     ...(ctx.availability != null ? { availability: ctx.availability } : {}),
+    ...(row.remainingDays && ctx.availability
+      ? { availability: { ...ctx.availability, availableWeekdays: row.remainingDays }, athlete: { weeklyRunDaysMax: row.remainingMax! } }
+      : {}),
   });
   /** 赛周不做分布比较（比赛日固定、激活窗/通勤日是既有赛周例外），无留痕、无可改选的候选。 */
   const raceWeekOf = (bag: WeekBag, row: ContentWeekRow, weekCtx: SingleWeekContext, pmc: PmcState): ScheduledChoice | WeekFailure => {

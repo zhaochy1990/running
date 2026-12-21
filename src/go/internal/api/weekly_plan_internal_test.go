@@ -266,4 +266,9 @@ func TestInternalListWeeksFiltersOtherMasterPlans(t *testing.T) {
 	if len(listed.Weeks) != 1 || listed.Weeks[0].WeekStart != "2026-08-17" {
 		t.Fatalf("weeks=%+v", listed.Weeks)
 	}
+	resp = h.do(http.MethodGet, "/api/internal/users/"+userID+"/plan/weeks?master_plan_id="+masterPlanID+"&boundary_week=2026-08-24", internalHdr())
+	if resp.Code != http.StatusOK || json.Unmarshal(resp.Body.Bytes(), &listed) != nil || len(listed.Weeks) != 2 || listed.Weeks[1].PlanID != unlinked.PlanID {
+		t.Fatal("missing previous season boundary")
+	}
+
 }

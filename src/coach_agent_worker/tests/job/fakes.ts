@@ -1,6 +1,28 @@
+import { RollingJobRequest } from "@stride/contract";
 import type { JobTransition, PlanJob, PlanJobMessage } from "../../src/job/model.js";
 import { isTerminal } from "../../src/job/model.js";
-import { JobStateChangedError, type PlanJobStore, type QueuePublisher } from "../../src/job/ports.js";
+import { JobStateChangedError, type PlanJobStore, PublishRejectedError, type QueuePublisher } from "../../src/job/ports.js";
+
+export const PUBLISHED_STAGE = "published";
+
+function unclaimedRollingRequest(row: PlanJob, olderThan: Date): boolean {
+  if (
+    row.jobType !== "generate_rolling_block" ||
+    row.status !== "queued" ||
+    row.attempts !== 0 ||
+    row.heartbeatAt !== null ||
+    row.stage !== "" ||
+    row.createdAt.getTime() >= olderThan.getTime() ||
+    row.idempotencyKey?.includes(":retry") === true
+  ) {
+    return false;
+  }
+  try {
+    return RollingJobRequest.parse(JSON.parse(row.inputJson)).scope !== undefined;
+  } catch {
+    return false;
+  }
+}
 
 /** In-memory PlanJobStore test double (mirrors Go's compare-and-set semantics). */
 export class FakePlanJobStore implements PlanJobStore {
@@ -9,6 +31,10 @@ export class FakePlanJobStore implements PlanJobStore {
   transitions: Array<{ jobId: string; change: JobTransition }> = [];
   /** When set, transitions throw (infra fault). */
   faultClaim = false;
+  marks: string[] = [];
+  markAttempts = 0;
+  markFailures = 0;
+  markRace = false;
 
   async create(job: PlanJob): Promise<{ jobId: string; created: boolean }> {
     if (job.idempotencyKey !== null) {
@@ -33,6 +59,11 @@ export class FakePlanJobStore implements PlanJobStore {
     const row = this.rows.get(jobId);
     if (!row) throw new JobStateChangedError(jobId);
     if (change.from !== undefined && row.status !== change.from) throw new JobStateChangedError(jobId);
+    if (
+      (change.expectedStage !== undefined && row.stage !== change.expectedStage) ||
+      (change.expectedUpdatedAt && change.expectedUpdatedAt.getTime() !== row.updatedAt.getTime())
+    )
+      throw new JobStateChangedError(jobId);
     if (change.attemptsLt !== undefined && row.attempts >= change.attemptsLt) throw new JobStateChangedError(jobId);
 
     row.status = change.to;
@@ -70,6 +101,28 @@ export class FakePlanJobStore implements PlanJobStore {
     return failed;
   }
 
+  async markPublished(jobId: string): Promise<void> {
+    this.markAttempts += 1;
+    if (this.markRace) throw new JobStateChangedError(jobId);
+    if (this.markAttempts <= this.markFailures) throw new Error("go api unavailable");
+    await this.transition(jobId, { from: "queued", to: "queued", stage: PUBLISHED_STAGE, attemptsLt: 1 });
+    this.marks.push(jobId);
+  }
+
+  async closeUnclaimed(olderThan: Date, errorCode: string): Promise<number> {
+    let closed = 0;
+    for (const row of this.rows.values()) {
+      if (!unclaimedRollingRequest(row, olderThan)) continue;
+      row.status = "failed";
+      row.errorCode = errorCode;
+      row.errorMessage = "queued request was never claimed; closed by reconcile";
+      row.completedAt = olderThan;
+      this.rows.set(row.jobId, structuredClone(row));
+      closed += 1;
+    }
+    return closed;
+  }
+
   static fixture(overrides: Partial<PlanJob> = {}): PlanJob {
     const base: PlanJob = {
       jobId: "job-1",
@@ -101,17 +154,17 @@ export class FakePublisher implements QueuePublisher {
   failPublish = false;
 
   async publishWork(message: PlanJobMessage): Promise<void> {
-    if (this.failPublish) throw new Error("broker unavailable");
+    if (this.failPublish) throw new PublishRejectedError("broker unavailable");
     this.work.push(structuredClone(message));
   }
 
   async publishRetry(message: PlanJobMessage, delayMs: number): Promise<void> {
-    if (this.failPublish) throw new Error("broker unavailable");
+    if (this.failPublish) throw new PublishRejectedError("broker unavailable");
     this.retries.push({ message: structuredClone(message), delayMs });
   }
 
   async publishPoison(message: PlanJobMessage): Promise<void> {
-    if (this.failPublish) throw new Error("broker unavailable");
+    if (this.failPublish) throw new PublishRejectedError("broker unavailable");
     this.poisons.push(structuredClone(message));
   }
 }

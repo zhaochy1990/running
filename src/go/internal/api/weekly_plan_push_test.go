@@ -24,6 +24,12 @@ import (
 // ─────────────────────────────────────────────────────────────────────────────
 
 type fakePusher struct {
+	occupied    bool
+	checked     []string
+	targetOnly  bool
+	emptyDay    bool
+	absent      bool
+	onDelete    func()
 	info        provider.ProviderInfo
 	pushRunID   string
 	runCalls    int
@@ -59,13 +65,28 @@ func (f *fakePusher) PushStrengthWorkout(_ context.Context, _ string, w provider
 
 func (f *fakePusher) DeleteScheduledWorkout(_ context.Context, _, date, name string) (bool, error) {
 	f.deleteCalls = append(f.deleteCalls, date+"\x00"+name)
+	if f.onDelete != nil {
+		f.onDelete()
+	}
+	if f.absent {
+		return false, nil
+	}
 	if f.deleteErr != nil {
 		return false, f.deleteErr
 	}
 	return true, nil
 }
 
+func (f *fakeScheduledWorkoutStore) ConfirmScheduledWorkoutRemoval(_ context.Context, _, workout string, id int64) (bool, error) {
+	if f.prior != nil && f.prior.ID == id && f.priorWorkoutID == workout && f.prior.Status == storage.ScheduledWorkoutStatusPushed {
+		f.prior.Status = storage.ScheduledWorkoutStatusSkipped
+		return true, nil
+	}
+	return false, nil
+}
+
 type fakeScheduledWorkoutStore struct {
+	lookupErr      error
 	prior          *storage.ScheduledWorkout
 	priorWorkoutID string
 	nextID         int64
@@ -81,6 +102,9 @@ func (f *fakeScheduledWorkoutStore) GetLatestScheduledWorkoutForPlanSession(
 func (f *fakeScheduledWorkoutStore) GetLatestScheduledWorkoutForWorkout(
 	_ context.Context, _ string, workoutID string,
 ) (*storage.ScheduledWorkout, error) {
+	if f.lookupErr != nil {
+		return nil, f.lookupErr
+	}
 	if f.priorWorkoutID == workoutID {
 		return f.prior, nil
 	}
@@ -293,8 +317,8 @@ func TestPushPlannedSessionRunSuccess(t *testing.T) {
 	}
 	// The delete sweep runs for the push date even without a tracked prior
 	// (clears stale untracked [STRIDE] entries).
-	if len(h.pusher.deleteCalls) != 1 {
-		t.Errorf("deleteCalls = %v, want 1 sweep", h.pusher.deleteCalls)
+	if !h.pusher.targetOnly || len(h.pusher.deleteCalls) != 0 || len(h.pusher.checked) != 1 {
+		t.Errorf("unexpected deletes %v or target reads %v", h.pusher.deleteCalls, h.pusher.checked)
 	}
 }
 
@@ -372,8 +396,8 @@ func TestPushPlannedSessionTargetDateMoves(t *testing.T) {
 		t.Errorf("spec_json date not moved: %s", rec.SpecJSON)
 	}
 	// Sweep only the target date (no prior).
-	if len(h.pusher.deleteCalls) != 1 || !strings.HasPrefix(h.pusher.deleteCalls[0], target+"\x00") {
-		t.Errorf("deleteCalls = %v, want target-date sweep", h.pusher.deleteCalls)
+	if len(h.pusher.deleteCalls) != 0 || len(h.pusher.checked) != 1 || h.pusher.checked[0] != target {
+		t.Errorf("unexpected deletes %v or target reads %v", h.pusher.deleteCalls, h.pusher.checked)
 	}
 }
 
@@ -453,21 +477,15 @@ func TestPushPlannedSessionRePushSupersedesPrior(t *testing.T) {
 	seedPushablePlan(h, userID, weekStart)
 	priorID := int64(7)
 	priorDate := "2026-08-09"
-	h.swstore.prior = &storage.ScheduledWorkout{
-		ID: priorID, Date: priorDate, Status: storage.ScheduledWorkoutStatusPushed,
-		Kind: "run", Name: "[STRIDE] Easy 10K",
-	}
-
-	// Re-push with a moved target date: prior pushed date + target date both
-	// swept, prior superseded.
+	watchID, providerName := "17", "coros"
+	h.swstore.prior = &storage.ScheduledWorkout{ID: priorID, Date: priorDate, Status: storage.ScheduledWorkoutStatusPushed, Kind: "run", Name: "[STRIDE] Easy 10K", Provider: &providerName, ProviderWorkoutID: &watchID}
 	target := "2026-08-12"
 	resp := h.post(t, userID, "/api/"+userID+"/plan/sessions/"+weekStart+"/0/push?target_date="+target, h.bearer(t, userID))
 	if resp.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
 	}
-	// Sweeps: target date + prior pushed date (deduped).
-	if len(h.pusher.deleteCalls) != 2 {
-		t.Errorf("deleteCalls = %v, want 2 sweeps (target + prior date)", h.pusher.deleteCalls)
+	if h.pusher.targetOnly || len(h.pusher.deleteCalls) != 1 || !strings.HasPrefix(h.pusher.deleteCalls[0], priorDate+"\x00") || len(h.pusher.checked) != 1 || h.pusher.checked[0] != target {
+		t.Errorf("unexpected deletes %v or checks %v", h.pusher.deleteCalls, h.pusher.checked)
 	}
 	rec := h.swstore.recorded[0]
 	if rec.PriorID == nil || *rec.PriorID != priorID {
@@ -595,4 +613,26 @@ func TestBuildPushableWorkoutRestampsEmbeddedDate(t *testing.T) {
 			t.Fatalf("dates = %q/%q, want both 2026-08-15", out.Date, out.Run.Date)
 		}
 	})
+}
+
+func (f *fakePusher) ClearCustomWorkout(ctx context.Context, user string, prior *storage.ScheduledWorkout) (bool, error) {
+	deleted, err := f.DeleteScheduledWorkout(ctx, user, prior.Date, prior.Name)
+	return deleted || f.emptyDay, err
+}
+
+func (f *fakePusher) WorkoutTargetAvailable(_ context.Context, _, date, name string, targetOnly bool) (bool, error) {
+	f.targetOnly = targetOnly
+	f.checked = append(f.checked, date)
+	return !f.occupied, f.deleteErr
+}
+
+func TestPlannedSessionCannotSweepSameName(t *testing.T) {
+	h := newPushHarness(t)
+	user := "user-plan-collision"
+	seedPushablePlan(h, user, "2026-08-10")
+	h.pusher.occupied = true
+	r := h.post(t, user, "/api/"+user+"/plan/sessions/2026-08-10/0/push", h.bearer(t, user))
+	if r.Code != http.StatusConflict || len(h.pusher.deleteCalls) != 0 || h.pusher.runCalls != 0 {
+		t.Fatalf("code=%d deletes=%d pushes=%d", r.Code, len(h.pusher.deleteCalls), h.pusher.runCalls)
+	}
 }

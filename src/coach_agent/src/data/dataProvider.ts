@@ -8,6 +8,8 @@ export interface DataProvider {
   getWeeklyFeedbackByDateRange(userId: string, startDay: string, endDay: string): Promise<WeeklyFeedback[]>;
   getMasterPlanMetadataForDate(userId: string, day: string): Promise<ActiveMasterPlanMetadata | null>;
   /** 区间内活动按 date 升序，不含 `laps`（列表/问答用；避免拉整段分段数据）。 */
+  getReservedWorkouts?(userId: string, day: string, end: string): Promise<ReservedWorkout[]>;
+  getFixedRuns?(userId: string, monday: string, end: string): Promise<FixedRun[]>;
   getActivitySummariesByDateRange(userId: string, startDay: string, endDay: string, options?: { excludeStrength?: boolean }): Promise<Activity[]>;
   /** 全量活动（含 `laps` 分段），供 master/weekly context 等需要完整数据的调用方。 */
   getActivitiesByDateRange(userId: string, startDay: string, endDay: string): Promise<Activity[]>;
@@ -129,6 +131,12 @@ export interface ManualStrengthRecord extends StrengthRecordSummary {
 
 /** One watch-synced activity. `date` is a UTC instant. */
 export interface Activity {
+  algorithmVersion?: number;
+  calibrationId?: string | null;
+  computedAt?: Date;
+  syncedAt?: Date;
+  excludedFromPmc?: boolean;
+  loadCoverage?: string;
   userId: string;
   labelId: string;
   name: string | null;
@@ -197,6 +205,9 @@ export interface ActivityLap {
 }
 
 export interface DailyTrainingLoad {
+  algorithmVersion?: number;
+  calibrationId?: string | null;
+  computedAt?: Date;
   date: string;
   trainingDose: number;
   acuteLoad: number | null;
@@ -293,6 +304,7 @@ export interface RaceTarget {
   weekly_training_days: number;
 }
 export interface ActiveMasterPlanMetadata {
+  createdAt?: Date;
   planId: string;
   revision: number;
   status: string;
@@ -439,4 +451,27 @@ export interface PerformanceBaseline {
   race_predictions: RacePredictionRow[];
   ability_l4: AbilityL4Baseline | null;
   running_calibration: RunningCalibration | null;
+}
+
+export interface ReservedWorkout {
+  id: string;
+  date: string;
+  kind: string;
+  spec: unknown;
+  meters: number | null;
+  dose: number | null;
+  watch?: boolean;
+  updatedAt?: Date;
+}
+
+export interface FixedRun {
+  monday: string;
+  planned: string;
+  date: string;
+  index: number;
+  status: string;
+  label: string | null;
+  spec: unknown;
+  pushedAt?: Date;
+  updatedAt?: Date;
 }

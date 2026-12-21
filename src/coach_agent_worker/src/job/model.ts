@@ -78,6 +78,8 @@ export interface JobTransition {
   to: PlanJobStatus;
   attemptsDelta?: number;
   attemptsLt?: number;
+  expectedStage?: string;
+  expectedUpdatedAt?: Date;
   stage?: string;
   progressPct?: number;
   errorCode?: string;

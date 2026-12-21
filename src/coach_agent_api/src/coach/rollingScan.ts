@@ -1,13 +1,6 @@
 /**
  * #858 PR-C 下半——夜检扫描（rolling-scan）判定与编排；#858 PR-D 增补伤病前置。
  *
- * 每个 active v3 master 计划用户两个纯读判定（零 LLM）：
- *   a. 边界/掉队滚动：lastGeneratedWeek = 快照有课周 ∪ Go list 周行（判定函数
- *      与 worker rolling handler 共享单源），computeRollingWindow 非空 →
- *      enqueue `generate_rolling_block`；
- *   b. 偏差检测：最近一个完整周（本周一−7）的 weekly 行 + 当周活动 →
- *      assessWeek 非 within_tolerance → enqueue `generate_adjustment`
- *      （create_pending=true，reason=检测 preselect）。
  *
  * #858 PR-D 伤病前置（judgeUserScan ⓪ 步）：active plan_injury_state 行存在时
  * 跳过 a/b——mode=reduced → enqueue `generate_maintenance`（当前周已有维持行
@@ -30,13 +23,15 @@ import {
   evaluateRollingWindow,
   fromStoredContent,
   isMaintenanceWeeklyDoc,
+  mondaySlotOpen,
   type RollingWindow,
   storedWeeklyDocOf,
   toScanActivityRefs,
 } from "@stride/coach-agent";
-import { type InjuryStateRow, rollingMasterIdOf, snapshotLastGeneratedWeek, type WeeklyPlanWeekRow, weeklyMaxWeek } from "@stride/coach-agent-worker";
+import { type InjuryStateRow, rollingMasterIdOf, type WeeklyPlanWeekRow, weeklyMaxWeek } from "@stride/coach-agent-worker";
 import { getLogger } from "@stride/common";
-import { addDays, mondayOnOrBefore, shanghaiDay, type WeeklyPlan } from "@stride/contract";
+import { addDays, mondayOnOrBefore, type RollingScope, RollingScopeSchema, shanghaiDay, type WeeklyPlan } from "@stride/contract";
+import { blockKeyOf, blockScopeOf, hasPublicationHole, type ScopePlanFacts } from "./rollingScope.js";
 
 const logger = getLogger("coachApi:rollingScan");
 
@@ -44,6 +39,7 @@ const logger = getLogger("coachApi:rollingScan");
 export interface ScanPlanRef {
   userId: string;
   planId: string;
+  revision: number;
   content: Record<string, unknown>;
 }
 
@@ -76,7 +72,7 @@ export type ScanAction =
       kind: "rolling";
       jobType: "generate_rolling_block";
       idempotencyKey: string;
-      input: { request_id: string; master_plan_id: string; as_of: string };
+      input: { request_id: string; master_plan_id: string; as_of: string; scope: RollingScope };
     }
   | {
       kind: "adjust";
@@ -135,12 +131,9 @@ export interface ScanDecision {
 export function judgeUserScan(args: { plan: ScanPlanRef; context: ScanUserContext; asOf: string }): ScanDecision {
   const { plan, context, asOf } = args;
   const masterId = rollingMasterIdOf(plan.content, plan.planId);
-  const lastGeneratedWeek = Math.max(
-    snapshotLastGeneratedWeek(plan.content),
-    weeklyMaxWeek(
-      plan.content,
-      context.weeklyRows.map((row) => row.week_start),
-    ),
+  const lastGeneratedWeek = weeklyMaxWeek(
+    plan.content,
+    context.weeklyRows.map((row) => row.week_start),
   );
   const master = fromStoredContent({ content: plan.content, masterPlanId: masterId, lastGeneratedWeek });
   const asOfDay = shanghaiDay(asOf);
@@ -190,17 +183,31 @@ export function judgeUserScan(args: { plan: ScanPlanRef; context: ScanUserContex
   });
   let rollingWindow: RollingWindow | null = null;
   let rollingNote = "";
-  if (windowDecision.kind === "window") {
-    rollingWindow = windowDecision.window;
+  const hole = hasPublicationHole(context.weeklyRows, master.planStartMonday, currentWeek + 1);
+  const openWindow =
+    !hole && windowDecision.kind === "window" && addDays(asOfDay, 1) <= addDays(addDays(master.planStartMonday, (windowDecision.window.endWeek - 1) * 7), 6)
+      ? windowDecision.window
+      : null;
+  if (openWindow !== null) {
+    rollingWindow = openWindow;
     actions.push({
       kind: "rolling",
       jobType: "generate_rolling_block",
-      idempotencyKey: `rolling:${plan.userId}:${masterId}:${rollingWindow.startWeek}:${scanDay}`,
-      input: { request_id: randomUUID(), master_plan_id: masterId, as_of: asOf },
+      idempotencyKey: blockKeyOf(plan.userId, masterId, openWindow.startWeek, asOfDay),
+      input: {
+        request_id: randomUUID(),
+        master_plan_id: masterId,
+        as_of: asOf,
+        scope: scanScopeOf(plan, masterId, master, openWindow, currentWeek, asOf),
+      },
     });
   } else {
     rollingWindow = null;
-    rollingNote = windowDecision.reason;
+    rollingNote = hole
+      ? "周课表中间存在缺口，请确认调整计划。"
+      : windowDecision.kind === "window"
+        ? `批窗第 ${windowDecision.window.startWeek}-${windowDecision.window.endWeek} 周的可排日期已全部过去，没有需要发布的课程`
+        : windowDecision.reason;
   }
 
   // b. 偏差检测：最近一个完整周（本周一−7，该周周日已过完）。
@@ -258,6 +265,27 @@ export function judgeUserScan(args: { plan: ScanPlanRef; context: ScanUserContex
 
 export { toScanActivityRefs } from "@stride/coach-agent";
 
+export function scanScopeOf(
+  plan: ScanPlanRef,
+  masterId: string,
+  master: ReturnType<typeof fromStoredContent>,
+  rollingWindow: RollingWindow,
+  currentWeek: number,
+  asOf: string,
+): RollingScope {
+  const asOfDay = shanghaiDay(asOf);
+
+  const facts: ScopePlanFacts = {
+    planStartMonday: master.planStartMonday,
+    masterPlanId: masterId,
+    revision: plan.revision,
+    masterRowId: plan.planId,
+  };
+  const scope = blockScopeOf({ facts, origin: "scan", day: asOfDay, window: rollingWindow });
+  if (rollingWindow.startWeek === currentWeek && mondaySlotOpen(master.availability.detail, asOf)) scope.earliest_date = asOfDay;
+  return RollingScopeSchema.parse(scope);
+}
+
 export interface RollingScanSummaryUser {
   user_id: string;
   master_plan_id: string;
@@ -288,6 +316,7 @@ export interface RollingScanRunner {
 
 export function createRollingScanRunner(deps: {
   store: RollingScanStore;
+  findByKey?: import("../routes/planJobs.js").PlanJobKeyLookup["findByKey"];
   weeklyPlans: Pick<import("@stride/coach-agent-worker").RollingWeeklyChannel, "listWeeklyPlanWeeks" | "getInjuryState">;
   enqueue: (input: {
     userId: string;
@@ -339,6 +368,13 @@ export function createRollingScanRunner(deps: {
           const enqueued: string[] = [];
           if (dispatch) {
             for (const action of decision.actions) {
+              if (action.kind === "rolling" && action.input.scope.start_week === decision.currentWeek + 1 && deps.findByKey) {
+                const prior = await deps.findByKey(plan.userId, blockKeyOf(plan.userId, masterId, decision.currentWeek, asOfDay));
+                if (prior) {
+                  summary.already_enqueued++;
+                  continue;
+                }
+              }
               enqueueing = action.jobType;
               const receipt = await deps.enqueue({
                 userId: plan.userId,
@@ -412,12 +448,9 @@ async function weekIsMaintenance(store: RollingScanStore, userId: string, curren
 /** 判定一致性断言入口（dry-run 脚本用）：判定输出 vs computeRollingWindow/assessWeek 直调。 */
 export function assertDecisionConsistent(decision: ScanDecision, args: { plan: ScanPlanRef; context: ScanUserContext; asOf: string }): boolean {
   const masterId = rollingMasterIdOf(args.plan.content, args.plan.planId);
-  const lastGeneratedWeek = Math.max(
-    snapshotLastGeneratedWeek(args.plan.content),
-    weeklyMaxWeek(
-      args.plan.content,
-      args.context.weeklyRows.map((row) => row.week_start),
-    ),
+  const lastGeneratedWeek = weeklyMaxWeek(
+    args.plan.content,
+    args.context.weeklyRows.map((row) => row.week_start),
   );
   const master = fromStoredContent({ content: args.plan.content, masterPlanId: masterId, lastGeneratedWeek });
   const window = computeRollingWindow({ skeleton: master.skeleton, planStartMonday: master.planStartMonday, asOf: args.asOf, lastGeneratedWeek });

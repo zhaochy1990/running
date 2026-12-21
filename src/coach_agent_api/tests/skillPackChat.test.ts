@@ -461,7 +461,9 @@ async function startStack(behaviour: ModelBehaviour, rolling?: Omit<Parameters<t
     toolGateway.skillReader(),
     toolGateway.packGateway(),
   );
-  await invoker.initialize(rolling ? (userId, day, target) => requestWeek({ ...rolling, gateway: toolGateway }, userId, day, target) : undefined);
+  await invoker.initialize(
+    rolling ? (userId, day, target, mode, binding) => requestWeek({ ...rolling, gateway: toolGateway }, userId, day, target, undefined, { mode, binding }) : undefined,
+  );
   const app = createApp({
     jwtVerifier: {
       async verify(header) {
@@ -1159,6 +1161,9 @@ test("本周和下周排课经 Gateway 读取已激活半马计划，和夜检�
       },
     },
     planJobs: {
+      async findByKey(user, key) {
+        return jobs.find((row) => row.idempotencyKey === key && row.userId === user) ?? null;
+      },
       async enqueue(input) {
         let job = jobs.find((row) => row.idempotencyKey === input.idempotencyKey);
         if (!job) {
@@ -1197,10 +1202,29 @@ test("本周和下周排课经 Gateway 读取已激活半马计划，和夜检�
   assert.deepEqual((await send("week2", "请帮我安排下周训练计划")).card, card);
   assert.equal(jobs.length, 1);
 
-  for (const question of ["本周怎么练？", "不要帮我生成本周的课表", "本周三改成休息", "下周课表生成了吗？", "不要生成下周的课表", "下周三改成休息"]) {
+  const readsBeforeStatus = stack.gateway.calls.length;
+  const llmBeforeStatus = stack.llmRequests.length;
+  const status = await send("status", "下周课表生成了吗？");
+  assert.match(String(status.message), /还在排课/);
+  assert.deepEqual(status.card, card);
+  assert.deepEqual((await send("carry", "嗯，目标没变，你给我生成")).card, card);
+  assert.equal(jobs.length, 1, "carry-over reads the bound job and never adds another");
+  assert.equal(stack.gateway.calls.length, readsBeforeStatus + 2, "each follow-up verifies the active plan");
+  assert.equal(stack.llmRequests.length, llmBeforeStatus, "a bound follow-up never reaches the intent model");
+  assert.deepEqual((await send("week3", "请帮我安排下周训练计划")).card, card);
+  assert.equal(jobs.length, 1);
+
+  for (const question of ["本周怎么练？", "不要帮我生成本周的课表", "本周三改成休息", "不要生成下周的课表", "下周三改成休息"]) {
     assert.equal((await send(`read-${stack.llmRequests.length}`, question)).message, "查看课表");
   }
-  assert.equal(stack.gateway.calls.length, 4);
+  const llmBeforeUnbound = stack.llmRequests.length;
+  assert.equal(
+    (await send("unbound", "目标没变，给我生成")).message,
+    "请直接告诉我要生成哪一周的课表，例如「帮我生成下周的课表」。",
+  );
+  assert.equal(stack.llmRequests.length, llmBeforeUnbound, "an unbound carry-over is answered without the intent model");
+  assert.equal(jobs.length, 1);
+  assert.equal(stack.gateway.calls.length, readsBeforeStatus + 4);
   stack.gateway.weeklyPlan = { sessions: [] };
   assert.match(String((await send("exists")).message), /已有课表/);
   stack.gateway.weeklyPlan = null;
@@ -1217,6 +1241,7 @@ test("本周和下周排课经 Gateway 读取已激活半马计划，和夜检�
   assert.equal(jobs.length, 1);
   stack.gateway.outages.clear();
   jobs[0]!.status = "failed";
+  jobs[0]!.errorCode = "publish_failed";
   assert.deepEqual((await send("retry")).card, { ...card, data: { ...card.data, job_id: "job-1" } });
   jobs[1]!.status = "done";
   assert.match(String((await send("noop")).message), /还没查到/);

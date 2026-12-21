@@ -2,6 +2,7 @@ import { getLogger } from "@stride/common";
 import { type Channel, type ChannelModel, type ConfirmChannel, connect, type Message } from "amqplib";
 import type { PlanJobMessage } from "../job/model.js";
 import type { QueuePublisher } from "../job/ports.js";
+import { PublishRejectedError } from "../job/ports.js";
 import { decodeMessage, encodeMessage } from "./codec.js";
 
 const logger = getLogger("plan-job/queue");
@@ -23,18 +24,59 @@ export interface QueueTopology {
 
 /** Owns the lifecycle of one RabbitMQ connection (mirrors Go `mq.Conn`). */
 export class PlanJobQueue {
-  private readonly conn: ChannelModel;
-  private closed = false;
-
-  private constructor(conn: ChannelModel) {
-    this.conn = conn;
-    conn.once("close", () => {
-      this.closed = true;
+  private readonly owners = new WeakMap<Channel, ChannelModel>();
+  private conn: ChannelModel | null = null;
+  private opening: Promise<ChannelModel> | undefined;
+  private stopped = false;
+  private topology?: QueueTopology;
+  private constructor(
+    conn: ChannelModel,
+    private readonly dial: () => Promise<ChannelModel>,
+  ) {
+    this.attach(conn);
+  }
+  private attach(conn: ChannelModel) {
+    const retire = () => {
+      if (this.conn === conn) this.conn = null;
+    };
+    conn.once("close", retire);
+    conn.on("error", () => {
+      if (this.conn !== conn) return;
+      retire();
+      logger.warn("plan-job broker connection failed");
+      void conn.close().catch(() => undefined);
     });
+    this.conn = conn;
+    return conn;
+  }
+  private async connection() {
+    if (this.stopped) throw new Error("mq: connection stopped");
+    if (this.opening) return this.opening;
+    if (this.conn) return this.conn;
+    this.opening = this.dial()
+      .then(async (conn) => {
+        if (this.stopped) {
+          await conn.close();
+          throw new Error("mq: connection stopped");
+        }
+        this.attach(conn);
+        try {
+          if (this.topology) await this.declare(conn, this.topology);
+          return conn;
+        } catch (error) {
+          if (this.conn === conn) this.conn = null;
+          await conn.close().catch(() => undefined);
+          throw error;
+        }
+      })
+      .finally(() => {
+        this.opening = undefined;
+      });
+    return this.opening;
   }
 
   static async connect(url: string): Promise<PlanJobQueue> {
-    return new PlanJobQueue(await connect(url));
+    return new PlanJobQueue(await connect(url), () => connect(url));
   }
 
   /**
@@ -51,7 +93,7 @@ export class PlanJobQueue {
     let lastError: unknown;
     for (let attempt = 1; attempt <= defaultConnectRetry.attempts; attempt++) {
       try {
-        return new PlanJobQueue(await dial(url));
+        return new PlanJobQueue(await dial(url), () => dial(url));
       } catch (error) {
         lastError = error;
         if (attempt === defaultConnectRetry.attempts) break;
@@ -66,18 +108,28 @@ export class PlanJobQueue {
   }
 
   isHealthy(): boolean {
-    return !this.closed;
+    return !this.stopped && !this.opening && this.conn !== null;
   }
-
-  async close(): Promise<void> {
-    if (!this.closed) {
-      await this.conn.close();
-    }
+  owns(channel: Channel) {
+    return this.isHealthy() && this.owners.get(channel) === this.conn;
+  }
+  async close() {
+    this.stopped = true;
+    const conn = this.conn;
+    this.conn = null;
+    await conn?.close();
+    await this.opening?.catch(() => undefined);
   }
 
   /** Idempotently declare work/retry/poison; retry dead-letters expiry back to work. */
   async declareTopology(topology: QueueTopology): Promise<void> {
-    const ch = await this.openChannel(false);
+    await this.declare(await this.connection(), topology);
+    this.topology = topology;
+  }
+
+  private async declare(conn: ChannelModel, topology: QueueTopology) {
+    const ch = await conn.createChannel();
+    ch.on("error", () => logger.warn("plan-job topology channel failed"));
     try {
       await ch.assertQueue(topology.work, { durable: true });
       await ch.assertQueue(topology.poison, { durable: true });
@@ -92,38 +144,72 @@ export class PlanJobQueue {
 
   /** Open a channel; `confirm = true` enables publisher confirms. */
   async openChannel(confirm: boolean): Promise<Channel> {
-    if (this.closed) throw new Error("mq: connection is closed");
-    if (confirm) return this.conn.createConfirmChannel();
-    return this.conn.createChannel();
+    const conn = await this.connection();
+    const ch = await (confirm ? conn.createConfirmChannel() : conn.createChannel());
+    ch.on("error", () => logger.warn("plan-job channel failed"));
+    this.owners.set(ch, conn);
+    if (!this.owns(ch)) {
+      await ch.close().catch(() => undefined);
+      throw new Error("mq: obsolete connection");
+    }
+    return ch;
   }
 }
 
 export class RabbitPublisher implements QueuePublisher {
   private ch: ConfirmChannel | null = null;
-  private closed = true;
-
-  private constructor(private readonly topology: QueueTopology) {}
+  private stopped = false;
+  private opening: Promise<ConfirmChannel> | undefined;
+  private constructor(
+    private readonly queue: PlanJobQueue,
+    private readonly topology: QueueTopology,
+  ) {}
 
   static async create(queue: PlanJobQueue, topology: QueueTopology): Promise<RabbitPublisher> {
-    const ch = (await queue.openChannel(true)) as ConfirmChannel;
-    const publisher = new RabbitPublisher(topology);
-    publisher.ch = ch;
-    publisher.closed = false;
-    ch.once("close", () => {
-      publisher.closed = true;
-      publisher.ch = null;
-    });
+    const publisher = new RabbitPublisher(queue, topology);
+    await publisher.channel();
     return publisher;
   }
 
+  private async channel() {
+    if (this.stopped) throw new PublishRejectedError("mq: publisher stopped");
+    if (this.opening) return this.opening;
+    if (this.ch && this.queue.owns(this.ch)) return this.ch;
+    this.opening = this.queue
+      .openChannel(true)
+      .then(async (channel) => {
+        const ch = channel as ConfirmChannel;
+        if (this.stopped) {
+          await ch.close();
+          throw new Error("publisher stopped");
+        }
+        const retire = () => {
+          if (this.ch === ch) this.ch = null;
+        };
+        ch.once("close", retire);
+        ch.once("error", retire);
+        this.ch = ch;
+        return ch;
+      })
+      .catch(() => {
+        throw new PublishRejectedError("mq: no publisher channel");
+      })
+      .finally(() => {
+        this.opening = undefined;
+      });
+    return this.opening;
+  }
+
   async close(): Promise<void> {
-    if (this.ch !== null) {
-      await this.ch.close();
-    }
+    this.stopped = true;
+    const ch = this.ch;
+    this.ch = null;
+    await ch?.close();
+    await this.opening?.catch(() => undefined);
   }
 
   isHealthy(): boolean {
-    return !this.closed && this.ch !== null;
+    return !this.stopped && this.ch !== null && this.queue.owns(this.ch);
   }
 
   async publishWork(message: PlanJobMessage): Promise<void> {
@@ -139,28 +225,36 @@ export class RabbitPublisher implements QueuePublisher {
   }
 
   private async publish(routingKey: string, message: PlanJobMessage, expiration?: string): Promise<void> {
-    const ch = this.requireChannel();
-    ch.publish("", routingKey, encodeMessage(message), {
-      contentType: "application/json",
-      deliveryMode: 2, // persistent
-      ...(expiration !== undefined ? { expiration } : {}),
+    const ch = await this.channel();
+    if (this.stopped || this.ch !== ch || !this.queue.owns(ch)) throw new PublishRejectedError("mq: publisher channel retired");
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.ch === ch) this.ch = null;
+        reject(new Error("mq: publish confirmation timed out"));
+        void ch.close().catch(() => undefined);
+      }, 30000);
+      timer.unref();
+      try {
+        ch.publish(
+          "",
+          routingKey,
+          encodeMessage(message),
+          { contentType: "application/json", deliveryMode: 2, ...(expiration !== undefined ? { expiration } : {}) },
+          (error: Error | null) => {
+            clearTimeout(timer);
+            if (!error) resolve();
+            else reject(error.message === "message nacked" ? new PublishRejectedError(error.message) : error);
+          },
+        );
+      } catch (error) {
+        clearTimeout(timer);
+        reject(error);
+      }
     });
-    try {
-      await ch.waitForConfirms();
-    } catch (error) {
-      throw new Error(`mq: broker nacked publish to ${routingKey}: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-
-  private requireChannel(): ConfirmChannel {
-    if (this.ch === null || this.closed) {
-      throw new Error("mq: publisher channel is closed");
-    }
-    return this.ch;
   }
 }
 
-export type DeliveryHandler = (message: PlanJobMessage) => Promise<void>;
+export type DeliveryHandler = (message: PlanJobMessage, redelivered: boolean) => Promise<void>;
 
 /** Consumes the work queue with manual acks (mirrors Go `mq.Consumer`). */
 export class RabbitConsumer {
@@ -177,21 +271,31 @@ export class RabbitConsumer {
    */
   async run(topology: QueueTopology, prefetch: number, handle: DeliveryHandler): Promise<never> {
     const ch = await this.queue.openChannel(false);
-    await ch.prefetch(prefetch);
-    await ch.assertQueue(topology.work, { durable: true });
-    await ch.consume(
-      topology.work,
-      (message) => {
-        if (message === null) return; // consumer cancelled
-        void this.handleDelivery(ch, message, handle);
-      },
-      { noAck: false },
-    );
-    logger.info({ queue: topology.work, prefetch }, "plan-job consumer started");
-    return await new Promise((_resolve, reject) => {
-      ch.on("close", () => reject(new Error("mq: consumer channel closed")));
-      ch.on("error", (error) => reject(new Error(`mq: consumer channel error: ${error instanceof Error ? error.message : String(error)}`)));
+    let cancel!: () => void;
+    const ended = new Promise<never>((_, reject) => {
+      cancel = () => reject(new Error("mq: consumer cancelled"));
+      ch.once("close", () => reject(new Error("mq: consumer channel closed")));
+      ch.once("error", (error) => reject(new Error("mq: consumer channel error", { cause: error })));
     });
+    const start = async () => {
+      await ch.prefetch(prefetch);
+      await ch.assertQueue(topology.work, { durable: true });
+      await ch.consume(
+        topology.work,
+        (message) => {
+          if (message === null) return cancel();
+          void this.handleDelivery(ch, message, handle).catch(() => logger.warn("plan-job delivery channel closed"));
+        },
+        { noAck: false },
+      );
+    };
+    try {
+      await Promise.race([ended, start()]);
+      logger.info({ queue: topology.work, prefetch }, "plan-job consumer started");
+      return await ended;
+    } finally {
+      await ch.close().catch(() => undefined);
+    }
   }
 
   private async handleDelivery(ch: Channel, raw: Message, handle: DeliveryHandler): Promise<void> {
@@ -205,7 +309,7 @@ export class RabbitConsumer {
     }
     logger.info({ jobId: message.jobId, userId: message.userId }, "plan-job message received");
     try {
-      await handle(message);
+      await handle(message, raw.fields.redelivered);
       void ch.ack(raw);
     } catch (error) {
       logger.warn({ jobId: message.jobId, error: String(error) }, "plan-job handler faulted, requeueing");

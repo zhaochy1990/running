@@ -226,17 +226,18 @@ export class MySqlDataProvider implements DataProvider {
    */
   async listActiveMasterPlans(
     onInvalidContent?: (plan: { userId: string; planId: string }) => void,
-  ): Promise<Array<{ userId: string; planId: string; content: Record<string, unknown> }>> {
+  ): Promise<Array<{ userId: string; planId: string; revision: number; content: Record<string, unknown> }>> {
     const [rows] = await this.pool.query<RowDataPacket[]>(
-      `SELECT user_id, plan_id, content
+      `SELECT user_id, plan_id, revision, content
          FROM master_plan
         WHERE content_version = 2 AND status = 'active'
         ORDER BY created_at ASC, plan_id ASC`,
     );
-    const active: Array<{ userId: string; planId: string; content: Record<string, unknown> }> = [];
+    const active: Array<{ userId: string; planId: string; revision: number; content: Record<string, unknown> }> = [];
     for (const row of rows) {
       const userId = row.user_id as string;
       const planId = row.plan_id as string;
+      const revision = Number(row.revision ?? 0);
       let content: Record<string, unknown>;
       try {
         content = parsePlanContent(row.content, "master_plan");
@@ -246,7 +247,7 @@ export class MySqlDataProvider implements DataProvider {
         continue;
       }
       if (content.policy === undefined || content.policy === null || typeof content.policy !== "object") continue;
-      active.push({ userId, planId, content });
+      active.push({ userId, planId, revision, content });
     }
     return active;
   }
@@ -266,7 +267,7 @@ export class MySqlDataProvider implements DataProvider {
   async getMasterPlanMetadataForDate(userId: string, day: string): Promise<ActiveMasterPlanMetadata | null> {
     assertDay(day);
     const [rows] = await this.pool.query<RowDataPacket[]>(
-      `SELECT plan_id, revision, status, content
+      `SELECT plan_id, revision, status, content, created_at
 	         FROM master_plan
 	        WHERE user_id = ?
 	          AND content_version = 2
@@ -277,6 +278,7 @@ export class MySqlDataProvider implements DataProvider {
     const matches = rows
       .map((row) => ({
         planId: row.plan_id as string,
+        ...(row.created_at instanceof Date ? { createdAt: row.created_at } : {}),
         revision: row.revision as number,
         status: row.status as string,
         content: parsePlanContent(row.content, "master_plan"),
@@ -302,6 +304,56 @@ export class MySqlDataProvider implements DataProvider {
   /**
    * 区间内活动按 date 升序，`laps` 恒为空（列表查询用，不碰 laps 表）。
    */
+  async getReservedWorkouts(userId: string, day: string, end: string) {
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      `SELECT w.workout_id,w.date,w.kind,w.spec_json,w.total_distance_m,w.estimated_dose,w.updated_at,
+        EXISTS(SELECT 1 FROM scheduled_workout s WHERE s.user_id=w.user_id AND s.workout_id=w.workout_id AND s.status IN ('pushed','completed')) AS linked
+       FROM workout w WHERE w.user_id=? AND w.source<>'weekly' AND w.status='active' AND w.date BETWEEN ? AND ?
+       AND NOT EXISTS(SELECT 1 FROM scheduled_workout s WHERE s.user_id=w.user_id AND s.status IN ('pushed','completed') AND s.date BETWEEN ? AND ?
+         AND (s.workout_id=w.workout_id OR (s.workout_id IS NOT NULL AND w.source='watch' AND w.provider=s.provider AND w.provider_entity_id=s.provider_workout_id AND w.date=s.date)))
+       UNION ALL
+       SELECT s.workout_id,s.date,s.kind,w.spec_json,w.total_distance_m,w.estimated_dose,
+          GREATEST(s.updated_at,COALESCE(w.updated_at,s.updated_at),COALESCE(s.pushed_at,s.updated_at)),w.workout_id IS NULL
+       FROM scheduled_workout s LEFT JOIN workout w ON w.user_id=s.user_id AND w.workout_id=s.workout_id
+         AND w.status='active' AND w.source='custom' AND w.kind='run' AND w.kind=s.kind AND s.status='pushed'
+         AND s.completed_label_id IS NULL AND s.date=w.date AND BINARY s.spec_json=BINARY w.spec_json
+         AND s.provider<>'' AND s.provider_workout_id<>'' AND s.pushed_at IS NOT NULL
+         AND NOT EXISTS(SELECT 1 FROM scheduled_workout t WHERE t.user_id=s.user_id AND t.workout_id=s.workout_id
+           AND t.id<>s.id AND t.status IN ('pushed','completed'))
+       WHERE s.user_id=? AND s.workout_id IS NOT NULL AND s.status IN ('pushed','completed') AND s.date BETWEEN ? AND ?
+       ORDER BY workout_id,date`,
+      [userId, day, end, day, end, userId, day, end],
+    );
+    return rows.map((r) => ({
+      id: String(r.workout_id),
+      date: String(r.date),
+      kind: String(r.kind),
+      spec: r.spec_json ? (JSON.parse(r.spec_json) as unknown) : null,
+      meters: r.total_distance_m as number | null,
+      dose: r.estimated_dose as number | null,
+      watch: !!r.linked,
+      updatedAt: r.updated_at as Date,
+    }));
+  }
+
+  async getFixedRuns(userId: string, monday: string, day: string) {
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      `SELECT week_folder,planned_date,date,session_index,status,completed_label_id,spec_json,pushed_at,updated_at FROM scheduled_workout WHERE user_id=? AND kind='run' AND workout_id IS NULL AND status IN ('pushed','completed') AND (planned_date BETWEEN ? AND ? OR date BETWEEN ? AND ?)`,
+      [userId, monday, day, monday, day],
+    );
+    return rows.map((r) => ({
+      monday: String(r.week_folder),
+      planned: String(r.planned_date),
+      date: String(r.date),
+      index: r.session_index == null ? -1 : Number(r.session_index),
+      ...(r.updated_at instanceof Date ? { updatedAt: r.updated_at } : {}),
+      ...(r.pushed_at ? { pushedAt: r.pushed_at as Date } : {}),
+      status: String(r.status),
+      label: r.completed_label_id as string | null,
+      spec: JSON.parse(r.spec_json) as unknown,
+    }));
+  }
+
   async getActivitySummariesByDateRange(userId: string, startDay: string, endDay: string, options?: { excludeStrength?: boolean }): Promise<Activity[]> {
     assertDay(startDay);
     assertDay(endDay);
@@ -313,7 +365,7 @@ export class MySqlDataProvider implements DataProvider {
               a.distance_m, a.duration_s, a.avg_pace_s_km, a.best_km_pace,
               a.max_pace, a.avg_hr, a.max_hr, a.avg_cadence, a.max_cadence,
               a.avg_power, a.max_power, a.avg_step_len_cm, a.ascent_m,
-              a.descent_m, t.training_dose AS stride_dose,
+              a.descent_m, t.training_dose AS stride_dose,t.algorithm_version,t.calibration_id, a.synced_at, t.computed_at, t.excluded_from_pmc, t.coverage_status AS load_coverage,
               t.session_class AS stride_session_class, a.temperature,
               a.humidity, a.feels_like, a.wind_speed, a.sport_note, a.sport,
               a.feel, a.feel_note, a.vertical_oscillation_mm, a.ground_contact_time_ms,
@@ -408,7 +460,7 @@ export class MySqlDataProvider implements DataProvider {
               a.distance_m, a.duration_s, a.avg_pace_s_km, a.best_km_pace,
               a.max_pace, a.avg_hr, a.max_hr, a.avg_cadence, a.max_cadence,
               a.avg_power, a.max_power, a.avg_step_len_cm, a.ascent_m,
-              a.descent_m, t.training_dose AS stride_dose,
+              a.descent_m, t.training_dose AS stride_dose,t.algorithm_version,t.calibration_id, a.synced_at, t.computed_at, t.excluded_from_pmc, t.coverage_status AS load_coverage,
               t.session_class AS stride_session_class, a.temperature,
               a.humidity, a.feels_like, a.wind_speed, a.sport_note, a.sport,
               a.feel, a.feel_note, a.vertical_oscillation_mm, a.ground_contact_time_ms,
@@ -502,7 +554,7 @@ export class MySqlDataProvider implements DataProvider {
     }
     const [rows] = await this.pool.query<RowDataPacket[]>(
       `SELECT date, training_dose, acute_load, chronic_load, form, load_ratio,
-              coverage_status
+              coverage_status, computed_at,algorithm_version,calibration_id
          FROM daily_training_load
         WHERE user_id = ? AND date BETWEEN ? AND ?
         ORDER BY date ASC`,
@@ -1224,6 +1276,16 @@ function rowToActivity(row: RowDataPacket): Activity {
     avgStepLenCm: (row.avg_step_len_cm ?? null) as number | null,
     ascentM: (row.ascent_m ?? null) as number | null,
     descentM: (row.descent_m ?? null) as number | null,
+    ...(row.synced_at ? { syncedAt: row.synced_at as Date } : {}),
+    ...(row.computed_at
+      ? {
+          algorithmVersion: Number(row.algorithm_version),
+          calibrationId: row.calibration_id == null ? null : String(row.calibration_id),
+          computedAt: row.computed_at as Date,
+          excludedFromPmc: Boolean(row.excluded_from_pmc),
+          loadCoverage: String(row.load_coverage),
+        }
+      : {}),
     strideDose: (row.stride_dose ?? null) as number | null,
     strideSessionClass: (row.stride_session_class ?? null) as string | null,
     temperature: (row.temperature ?? null) as number | null,
@@ -1286,7 +1348,14 @@ function hasDistanceSplits(laps: ActivityLap[]): boolean {
 function rowToDailyTrainingLoad(row: RowDataPacket): DailyTrainingLoad {
   return {
     date: row.date as string,
-    trainingDose: (row.training_dose ?? 0) as number,
+    ...(row.computed_at
+      ? {
+          algorithmVersion: Number(row.algorithm_version),
+          calibrationId: row.calibration_id == null ? null : String(row.calibration_id),
+          computedAt: row.computed_at as Date,
+        }
+      : {}),
+    trainingDose: row.training_dose as number,
     acuteLoad: (row.acute_load ?? null) as number | null,
     chronicLoad: (row.chronic_load ?? null) as number | null,
     form: (row.form ?? null) as number | null,

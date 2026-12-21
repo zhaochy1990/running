@@ -171,7 +171,7 @@ test("redelivered pointer for a running job resumes it (worker crash recovery)",
   assert.equal(reclaim.change.from, "running");
   assert.equal(reclaim.change.to, "running");
   assert.equal(reclaim.change.attemptsDelta, 1);
-  assert.equal(reclaim.change.attemptsLt, POLICY.maxAttempts);
+  assert.equal(reclaim.change.attemptsLt, 2);
   const done = store.rows.get("job-1")!;
   assert.equal(done.status, "done");
   assert.equal(done.attempts, 2);
@@ -216,4 +216,29 @@ test("reconcile fails stale running jobs with the heartbeat code", async () => {
   assert.equal(store.rows.get("stale")!.status, "failed");
   assert.equal(store.rows.get("stale")!.errorCode, ERROR_CODES.HEARTBEAT_TIMEOUT);
   assert.equal(store.rows.get("fresh")!.status, "running");
+});
+
+test("a duplicate broker pointer cannot reclaim a live delivery", async () => {
+  const store = new FakePlanJobStore();
+  await store.create(FakePlanJobStore.fixture({ status: "running", attempts: 1 }));
+  await dispatcher(store, new FakePublisher(), new Map()).dispatch(msg("job-1"), false);
+  assert.deepEqual(store.transitions, []);
+});
+
+test("lost terminal ownership drops the stale pointer without a retry or poison", async () => {
+  for (const result of ["ok", "permanent", "retry"]) {
+    const store = new FakePlanJobStore(),
+      publisher = new FakePublisher(),
+      job = FakePlanJobStore.fixture({ jobType: "generate_rolling_block" });
+    await store.create(job);
+    const handler: Handler = async () => {
+      await store.transition(job.jobId, { from: "running", to: "failed", errorCode: "heartbeat_timeout" });
+      if (result === "permanent") throw newPermanentError("invalid_input", new Error("invalid"));
+      if (result === "retry") throw new Error("late");
+      return { result: "{}" };
+    };
+    await dispatcher(store, publisher, new Map([[job.jobType, handler]])).dispatch(msg(job.jobId));
+    assert.equal((await store.get(job.jobId))!.errorCode, "heartbeat_timeout");
+    assert.equal(publisher.retries.length + publisher.poisons.length, 0);
+  }
 });

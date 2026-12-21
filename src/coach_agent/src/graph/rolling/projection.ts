@@ -29,12 +29,16 @@ import type { MasterPlanContextProvider } from "../master_plan/context.js";
 import type { MasterPlanLlmModels } from "../master_plan/llm/models.js";
 import { logger } from "../master_plan/nodes/shared.js";
 import { danielsAudit } from "../master_plan/phasing/content/danielsAudit.js";
+import { easyMidOfZones, hasQualitySegment } from "../master_plan/phasing/content/derive.js";
 import { buildProvenSessions, type ContentGeneratorInput, type ContentWeekRow, QUALITY_FAMILY_OF } from "../master_plan/phasing/content/doctrine.js";
-import { generateWeekContent, type ScheduledOutcome } from "../master_plan/phasing/content/generate.js";
+import { generateWeekContent, type ScheduledOutcome, WeekCapacityError } from "../master_plan/phasing/content/generate.js";
 import { projectZones } from "../master_plan/phasing/content/project.js";
-import { schedulingAvailabilityOf } from "../master_plan/phasing/content/schedule/availability.js";
-import { boundaryBefore, publishedWeekFacts } from "../master_plan/phasing/content/schedule/boundary.js";
+import { doubleSessionAllowed, schedulingAvailabilityOf } from "../master_plan/phasing/content/schedule/availability.js";
+import { actualFact, boundaryBefore, publishedWeekFacts } from "../master_plan/phasing/content/schedule/boundary.js";
 import { contextMetrics, type DayFact } from "../master_plan/phasing/content/schedule/distribution.js";
+import { courseDose, DEFAULT_DOSE_COEFFICIENTS } from "../master_plan/phasing/content/schedule/dose.js";
+import { DOUBLE_ADMISSION_KM, longRunCalendarOk, RATIO_CAP, RATIO_CAP_EPS, scheduleGates } from "../master_plan/phasing/content/schedule/gates.js";
+import { advancePmc, type CalendarDay, DAY_LABELS, type LoadSeriesPoint } from "../master_plan/phasing/content/schedule/scheduler.js";
 import { buildPhaseEvidence, type PhaseEvidence, type PhasingActivityInput } from "../master_plan/phasing/evidence.js";
 import { buildWeeklySeries, habitualBaseline, type WeeklySeries } from "../master_plan/phasing/load/baseline.js";
 import { buildLoadPlan } from "../master_plan/phasing/load/expand.js";
@@ -42,6 +46,20 @@ import { halfMarathonTrainingPace, runwayWeeks as raceRunwayWeeks } from "../mas
 import { longRunMaxKmOfZone } from "../master_plan/phasing/sessionCaps.js";
 import type { AdjustRecipe } from "./adjust/recipes.js";
 import { type ExistingWeekRef, evaluateAdjustWindow } from "./adjust/window.js";
+import {
+  cannotCompleteWeek,
+  checkFixedWeek,
+  completedWork,
+  knownRollingClass,
+  longRunResidual,
+  pendingRuns,
+  reservedCalendar,
+  seasonPeak,
+  verifiedReservedRun,
+  verifyRollingFacts,
+} from "./facts.js";
+import { loadChecks, measuredWeeks, reducedCourses, repairLoad, reviewLoad } from "./recheck.js";
+import { mondaySlotOpen, type RollingProjectionScope, residualDays, scopedPublishableDocs, scopedRollingWindow } from "./scope.js";
 import { buildWeeklyDocs, freezePastSessions, mergeAdjustedWeekDocs } from "./weeklyDocs.js";
 import { currentWeekOf, evaluateRollingWindow, type RollingWindow } from "./window.js";
 
@@ -80,15 +98,18 @@ export type RollingOutcome =
       deviation: Array<{ week: number; newKm: number; baseKm: number; pct: number }>;
       scheduled: ScheduledOutcome;
       weeklyDocs: WeeklyPlan[];
+      omittedWeeks?: string[];
+      fixedWorkoutIds?: string[];
       /** 丹尼尔斯符合性审计原样返回（fail>0 不改 decision——由调用方判定，PR-C 再接偏差通知）。 */
       audit: DanielsAudit;
       evidence: PhaseEvidence;
     }
-  | { decision: "no_op"; reason: string }
+  | { decision: "no_op"; reason: string; omittedWeeks?: string[] }
   | { decision: "infeasible"; reason: string; failedChecks: Array<{ id: string; detail: string }> };
 
 /** 共享内核的 completed 产物（rolling completed + 调整投影的 diff 扩展）。 */
 export interface CoreCompleted {
+  fixedWorkoutIds?: string[];
   decision: "completed";
   window: RollingWindow;
   skeletonNew: LoadPlan;
@@ -103,7 +124,7 @@ export interface CoreCompleted {
 
 export type CoreOutcome =
   | CoreCompleted
-  | { decision: "no_op"; reason: string }
+  | { decision: "no_op"; reason: string; omittedWeeks?: string[] }
   | { decision: "infeasible"; reason: string; failedChecks: Array<{ id: string; detail: string }> };
 
 /**
@@ -144,6 +165,34 @@ export interface RollingProjectionInput {
   asOf: string;
   /** 测试钩子：series 周里程缩放（默认 1）——adaptive 验证用，不进生产。 */
   actualKmScale?: number;
+  scope?: RollingProjectionScope;
+}
+
+export function prePlanSeedKm(series: WeeklySeries, planStartMonday: string): number[] | null {
+  const kmOfMonday = new Map(series.weeks.map((week) => [week.weekStart, week.km]));
+  const seed: number[] = [];
+  for (let offset = -4; offset < 0; offset += 1) {
+    const km = kmOfMonday.get(addDays(planStartMonday, offset * 7));
+    if (km === undefined) return null;
+    seed.push(km);
+  }
+  return seed;
+}
+
+function raceWeekOf(skeleton: LoadPlan): number {
+  return skeleton.weeks.find((week) => week.role === "race")?.week ?? skeleton.weeks.at(-1)?.week ?? 0;
+}
+
+function nextBlockOf(skeleton: LoadPlan, week: number, raceWeek: number): { startWeek: number; endWeek: number } | null {
+  const row = skeleton.weeks.find((candidate) => candidate.week === week);
+  if (row === undefined) return null;
+  const block = skeleton.blocks.find((candidate) => week >= candidate.start_week && week <= candidate.end_week);
+  const endWeek = row.canonical === "final_quality" ? raceWeek : Math.min(block?.end_week ?? week, raceWeek);
+  return { startWeek: week, endWeek };
+}
+
+function scopedInfeasible(id: string, detail: string): CoreOutcome {
+  return { decision: "infeasible", reason: `${id}：${detail}`, failedChecks: [{ id, detail }] };
 }
 
 /**
@@ -165,6 +214,8 @@ export async function runRollingProjection(deps: RollingDeps, input: RollingProj
 export async function runProjectionCore(deps: RollingDeps, input: RollingProjectionInput, adjust?: ProjectionAdjustOverrides): Promise<CoreOutcome> {
   const { master, userId } = input;
   const asOfDay = shanghaiDay(input.asOf);
+  const scope = input.scope;
+  if (scope !== undefined && scope.day !== asOfDay) return scopedInfeasible("rolling_day_changed", `任务冻结于 ${scope.day}，当前服务日为 ${asOfDay}`);
   const targetSec = parseHms(master.race.targetTime);
   if (targetSec === null)
     return {
@@ -176,12 +227,30 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
   // ① 新鲜 L1（对齐 master initialize/l1_evidence 的取数）：快照 + 逐条活动并行。
   let snapshot: Awaited<ReturnType<MasterPlanContextProvider["loadSnapshot"]>>;
   let activities: PhasingActivityInput[];
+  let facts: Extract<ReturnType<typeof verifyRollingFacts>, { pmc: unknown }> | undefined;
   try {
     const windowStart = addDays(planningStartDate(asOfDay), -ACTIVITY_LOOKBACK_DAYS);
-    [snapshot, activities] = await Promise.all([
-      deps.contextProvider.loadSnapshot(userId, asOfDay),
-      deps.contextProvider.loadActivities(userId, windowStart, asOfDay),
-    ]);
+    if (scope) {
+      const read = async () =>
+        verifyRollingFacts(
+          await deps.contextProvider.loadRollingFacts?.(userId, windowStart, asOfDay, addDays(scope.weekStarts.at(-1) ?? asOfDay, 6)),
+          input.asOf,
+        );
+      let checked = await read();
+      if (!checked.pmc) checked = await read();
+      if (!checked.pmc)
+        return scopedInfeasible(
+          "rolling_evidence_missing",
+          checked.missing + (checked.watch ? " 手表记录时点待核实" : " 训练负荷或同步覆盖待核实，请核对分析状态。"),
+        );
+      facts = checked;
+      activities = checked.activities;
+      snapshot = await deps.contextProvider.loadSnapshot(userId, input.asOf);
+    } else
+      [snapshot, activities] = await Promise.all([
+        deps.contextProvider.loadSnapshot(userId, asOfDay),
+        deps.contextProvider.loadActivities(userId, windowStart, asOfDay),
+      ]);
   } catch (error) {
     return {
       decision: "infeasible",
@@ -231,35 +300,293 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
           avg4_km: r1(baselineRaw.avg4_km * scale),
           pre_peak_km: r1(baselineRaw.pre_peak_km * scale),
         };
-  const recentWeeksKm = series.weeks.slice(-4).map((week) => r1(week.km * scale));
+  const prePlanSeed = scope === undefined && !adjust ? null : prePlanSeedKm(series, master.planStartMonday);
+  const recentWeeksKm = prePlanSeed ?? series.weeks.slice(-4).map((week) => r1(week.km * scale));
 
   // ②b 历史实际周（#858 自适应链路）：已完成整周（1..currentWeek−1，不含进行中
   // 的当前周）的实际 km 喂给展开器——否则 W1..Wn 的 km 是展开器自建的重建计划
   // 值，到第 5 周 prev4 已被重建值占据、actual4 被完全稀释，批窗周量不随实际
   // 完成度变化。gap 周=0；actualKmScale 同步作用（测试钩子一致性）。
   const currentWeek = currentWeekOf(master.planStartMonday, asOfDay);
+  if (scope && currentWeek > series.weeks.length + 1 && currentWeek <= master.totalWeeks)
+    return scopedInfeasible("rolling_evidence_missing", "赛季训练历史超出可核实范围，请重新评估目标。");
   const historyRaw = historyKmOf(series, master.planStartMonday, Math.min(currentWeek - 1, master.totalWeeks));
-  const historyKm = historyRaw.length > 0 ? historyRaw.map((km) => r1(km * scale)) : undefined;
-
-  // ③ L3 重展开（存量 policy + 新鲜基线 + 历史实际周）→ 全跑道新骨架；六门挂 = infeasible。
-  const raceEasyBand = projectZones(vdot, targetSec, RACE_DISTANCES_M[master.race.distance ?? "FM"], master.totalWeeks).weeks.at(-1)!.zones.easy!;
-  const raceEasyPaceSKm = (raceEasyBand[0]! + raceEasyBand[1]!) / 2;
-  // 能力投影带（批行与长跑上限同源）：调整投影按 recipe.vdotShift 偏移——配速放缓一档
-  // =VDOT −1；长跑上限取投影第 1 周（计划起点能力）的 E 带（devops#1054）
-  const vdotShift = adjust?.recipe.vdotShift ?? 0;
-  const projection = projectZones(vdot + vdotShift, targetSec, RACE_DISTANCES_M[master.race.distance ?? "FM"], master.totalWeeks);
-  const skeletonNew = buildLoadPlan({
+  if (currentWeek > master.totalWeeks) return { decision: "no_op", reason: "计划已结束" };
+  const availability = schedulingAvailabilityOf(master.availability.detail);
+  const todayOpen =
+    scope?.scan &&
+    scope.earliestDate === asOfDay &&
+    facts?.dayStart &&
+    scope.targets.includes(asOfDay) &&
+    !scope.fixedWeeks.includes(asOfDay) &&
+    mondaySlotOpen(master.availability.detail, input.asOf);
+  const settledThrough = todayOpen ? addDays(asOfDay, -1) : asOfDay;
+  const remainingDays = facts ? residualDays(facts.monday, settledThrough, availability.availableWeekdays) : [];
+  const runDays = new Set(facts?.runs.map((a) => a.shanghaiDay)).size;
+  const remainingMax = Math.min(remainingDays.length, master.availability.weeklyRunDaysMax - runDays);
+  const anchorWeek = scope || adjust ? Math.max(1, currentWeek) : 1;
+  const projection = projectZones(
+    vdot + (adjust?.recipe.vdotShift ?? 0),
+    targetSec,
+    RACE_DISTANCES_M[master.race.distance ?? "FM"],
+    master.totalWeeks - anchorWeek + 1,
+  );
+  const projectedZones = (week: number) => (week >= anchorWeek ? projection.weeks[week - anchorWeek] : undefined);
+  const raceEasyBand = projection.weeks.at(-1)!.zones.easy!;
+  const historyKm = historyRaw.map((km) => r1(km * scale));
+  const loadInput = {
     intent: master.policy,
     distance: master.race.distance ?? "FM",
     raceDate: master.race.date,
-    raceEasyPaceSKm,
+    raceEasyPaceSKm: (raceEasyBand[0]! + raceEasyBand[1]!) / 2,
     longRunMaxKm: longRunMaxKmOfZone(projection.weeks[0]!.zones.easy),
     weeklyRunDaysMax: master.availability.weeklyRunDaysMax,
     runwayWeeks: master.totalWeeks,
     baseline,
     recentWeeksKm,
-    ...(historyKm != null ? { historyKm } : {}),
-  });
+    historyKm,
+    rolling: !!scope,
+    confirmedLongRunKm: 0,
+    returnSeed: !!scope && baseline.scenario === "detrain_return",
+  };
+  if (scope && baseline.scenario === "fallback_avg4" && baseline.avg4_km <= 0)
+    return scopedInfeasible("rolling_evidence_missing", "缺少可确认的近期训练基线，请重新评估赛季目标。");
+  let skeletonNew = buildLoadPlan(loadInput);
+  let omitted: string | undefined;
+  let pending: WeeklyPlan["sessions"] = [];
+  let work = { quality: 0, intensity: 0 };
+  let completedLongKm: number | undefined;
+  const todayQuality =
+    !!facts &&
+    actualFact(
+      asOfDay,
+      facts.runs.filter((a) => a.shanghaiDay === asOfDay),
+    ).quality === true;
+  let replayedThrough = settledThrough;
+  const fixedDocs = new Map<string, Pick<WeeklyPlan, "sessions">>();
+  let fixedDoc: WeeklyPlan | null | undefined;
+  let pmc = todayOpen ? facts?.dayStart : facts?.pmc;
+  if (facts && scope && currentWeek >= 0) {
+    const beforeStart = currentWeek === 0;
+    const current = skeletonNew.weeks[anchorWeek - 1]!;
+    const open = scope.targets.filter((d) => !scope.fixedWeeks.includes(d));
+    if (!open.length) return { decision: "no_op", reason: "冻结范围已生效" };
+    if (beforeStart && (!deps.existingWeeklyDoc || !facts.calendarRead))
+      return scopedInfeasible("rolling_evidence_missing", facts.monday + " 赛季前安排待核实 [calendar]");
+    const requested = open.includes(facts.monday);
+    const unknown = facts.runs.find((a) => !knownRollingClass(a));
+    if (unknown) return scopedInfeasible("rolling_evidence_missing", unknown.shanghaiDay + " 分类待核实");
+    const needsCredit = !beforeStart && remainingMax > 0 && (requested || !scope.currentPublished);
+    const hasLong = facts.runs.find((a) => a.strideSessionClass?.startsWith("long_"));
+    const residual =
+      needsCredit && hasLong && current.role !== "race"
+        ? {
+            since: scope.activeSince,
+            remaining: remainingDays,
+            daysMax: remainingMax,
+            double: doubleSessionAllowed(current.km, DOUBLE_ADMISSION_KM, availability),
+            quality: current.q,
+            target: current.km,
+            lr: current.lr,
+            easy: easyMidOfZones(projectedZones(currentWeek)!.zones) ?? 0,
+            easyFast: projectedZones(currentWeek)!.zones.easy?.[0] ?? 0,
+            capMinutes: current.role === "taper" || current.canonical === "recovery" ? 60 : 90,
+            windows: availability.windowMinutes,
+          }
+        : null;
+    const long = residual && longRunResidual({ ...residual, runs: facts.runs, monday: facts.monday, km: facts.km });
+    if (needsCredit && hasLong && !long) {
+      const key = residual?.since == null ? "" : ` [long:${encodeURIComponent(hasLong.labelId)}:${JSON.stringify(residual)}]`;
+      return scopedInfeasible("rolling_evidence_missing", hasLong.shanghaiDay + " 已跑长跑的归属、强度或距离无法核实。" + key);
+    }
+    const impossible =
+      current.role !== "race" &&
+      (long
+        ? long.impossible
+        : cannotCompleteWeek(facts.runs, remainingDays, master.availability.weeklyRunDaysMax, current, availability, asOfDay) ||
+          (!hasLong &&
+            remainingDays.every((d) => d >= 5) &&
+            !doubleSessionAllowed(current.km, DOUBLE_ADMISSION_KM, availability) &&
+            facts.km + (current.lr ?? 0) + 1.5 + (remainingDays.includes(5) ? 8.1 : 0) < current.km - Math.max(3, current.km * 0.03)));
+    if (requested && impossible) {
+      if (!scope.omittable.includes(facts.monday) || !open.some((d) => d > facts!.monday))
+        return scopedInfeasible("rolling_schedule_conflict", "第 " + currentWeek + " 周没有足够可排日期或剩余额度");
+      omitted = facts.monday;
+    }
+    const firstOpen = open.find((d) => d !== omitted);
+    const reserved: WeeklyPlan["sessions"] = [];
+    const { ordered, conflict } = reservedCalendar(facts.reserved, firstOpen);
+    if (conflict)
+      return scopedInfeasible(
+        "rolling_fixed_session_conflict",
+        `${conflict.date} 保留的自建或手表课与排课安排冲突。 [reserved:${encodeURIComponent(conflict.id)}:${firstOpen}]`,
+      );
+    for (const r of ordered) {
+      const checked = firstOpen && verifiedReservedRun(r, snapshot.running_calibration, input.asOf, firstOpen, !!facts.dayStart);
+      if (!checked)
+        return scopedInfeasible(
+          "rolling_evidence_missing",
+          `${r.date} 保留的自建或手表课缺少可核实的剂量和身份。 [reserved:${encodeURIComponent(r.id)}:${firstOpen}]`,
+        );
+      reserved.push({
+        schema: "plan-session/v1",
+        kind: "run",
+        date: r.date,
+        session_index: reserved.length,
+        estimated_dose: checked.dose,
+        total_distance_m: checked.meters,
+        total_duration_s: null,
+        summary: checked.spec.name,
+        notes_md: null,
+        spec: checked.spec,
+      });
+    }
+    const overlap = firstOpen && facts.fixed.find((r) => r.date >= firstOpen || r.planned >= firstOpen || (r.date >= asOfDay && r.monday < facts!.monday));
+    if (overlap)
+      return scopedInfeasible("rolling_evidence_missing", `${overlap.date} 手表课程与待排日期重叠，请核实推送安排。 [${overlap.planned}/${overlap.index}]`);
+    if (!requested || omitted) {
+      try {
+        fixedDoc = (await deps.existingWeeklyDoc?.(facts.monday)) ?? null;
+      } catch {
+        return scopedInfeasible("context_unavailable", "已排周读取失败");
+      }
+      if (
+        !fixedDoc &&
+        (scope.currentPublished || scope.fixedWeeks.includes(facts.monday) || (!beforeStart && !impossible && open.includes(addDays(facts.monday, 7))))
+      )
+        return scopedInfeasible("rolling_dependency_pending", "本周仍需核实已有安排，请先完成本周排课。");
+      let priorQuality: boolean | null = todayQuality;
+      replayedThrough = asOfDay;
+      for (let monday = facts.monday; monday < (firstOpen ?? facts.monday); monday = addDays(monday, 7)) {
+        const current = monday === facts.monday;
+        let doc = fixedDoc;
+        if (!current) {
+          if (!scope.fixedWeeks.includes(monday)) return scopedInfeasible("rolling_scope_violation", "缺少固定前缀周");
+          try {
+            doc = (await deps.existingWeeklyDoc?.(monday)) ?? null;
+          } catch {
+            return scopedInfeasible("context_unavailable", "固定周读取失败");
+          }
+          if (!doc || !doc.sessions.some((s) => s.kind === "run")) return scopedInfeasible("rolling_evidence_missing", monday + " 前缀周未物化");
+        }
+        const week = currentWeek + (Date.parse(monday) - Date.parse(facts.monday)) / 604800000;
+        if (doc) {
+          if (
+            doc.week_name.slice(0, 10) !== monday ||
+            (week > 0 && doc.week_index != null && doc.week_index !== week) ||
+            doc.sessions.some((s) => s.date < monday || s.date > addDays(monday, 6))
+          )
+            return scopedInfeasible("rolling_evidence_missing", monday + " 固定周身份不一致");
+          const checked = checkFixedWeek(doc, monday, facts.fixed);
+          if (!checked.doc)
+            return scopedInfeasible(
+              "rolling_evidence_missing",
+              `${checked.missing.date} 手表推送日期或身份待核实 [${checked.missing.planned}/${checked.missing.index}]`,
+            );
+          doc = checked.doc;
+          fixedDocs.set(monday, doc);
+        } else {
+          const orphan = facts.fixed.find((r) => r.monday === monday || (r.date >= monday && r.date <= addDays(monday, 6)));
+          if (orphan) return scopedInfeasible("rolling_evidence_missing", orphan.date + " 手表课缺少有效周");
+        }
+        let km = current ? facts.km : 0;
+        const extra = reserved.filter((s) => s.date >= monday && s.date <= addDays(monday, 6));
+        if (current) {
+          const remaining = pendingRuns(doc?.sessions.filter((s) => s.kind === "run" && s.date === asOfDay) ?? [], facts.fixed, facts.runs);
+          if (!remaining || !facts.initial) return scopedInfeasible("rolling_evidence_missing", asOfDay + " 手表或当日活动与课程的完成关联待核实");
+          pending = [...remaining, ...extra.filter((s) => s.date === asOfDay)];
+          if (pending.length) {
+            pmc = facts.initial;
+            replayedThrough = addDays(asOfDay, -1);
+            const previous = facts.activities.filter((a) => a.shanghaiDay === replayedThrough);
+            priorQuality = actualFact(replayedThrough, previous).quality;
+          }
+        }
+        if (extra.length) fixedDocs.set(monday, { sessions: [...(doc?.sessions ?? []), ...extra] });
+        const future = [
+          ...extra.filter((s) => s.date > asOfDay),
+          ...(current ? pending : []),
+          ...(doc?.sessions.filter((s) => s.kind === "run" && s.date > asOfDay) ?? []),
+        ];
+        const zones = projectedZones(Math.max(1, week))?.zones;
+        const longRuns = future.filter((s) => s.spec && "blocks" in s.spec && s.spec.type === "LR");
+        if (longRuns.length) {
+          const sat = addDays(monday, 5);
+          const actual = facts.runs.filter((a) => a.shanghaiDay === sat);
+          const planned = future.filter((s) => s.date === sat);
+          const easyOnly =
+            actual.every((a) => ["easy", "recovery"].includes(a.strideSessionClass ?? "")) &&
+            planned.every((s) => s.spec && "blocks" in s.spec && s.spec.type === "E" && zones && !hasQualitySegment(s.spec, zones));
+          const distance = actual.reduce((n, a) => n + a.distanceM!, 0) + planned.reduce((n, s) => n + (s.total_distance_m ?? NaN), 0);
+          if (!longRunCalendarOk(longRuns.length === 1 && longRuns[0]!.date === addDays(monday, 6) ? 6 : null, easyOnly, distance / 1000))
+            return scopedInfeasible("rolling_schedule_conflict", sat + " 固定长跑与前日安排冲突（P3），请调整已有课程。");
+        }
+        for (let date = addDays(replayedThrough, 1); date <= addDays(monday, 6); date = addDays(date, 1)) {
+          let dose = date === asOfDay ? facts.todayDose : 0;
+          let quality = false;
+          const sessions = future.filter((s) => s.date === date);
+          if (sessions.length > 1 && (week === 0 || !doubleSessionAllowed(skeletonNew.weeks[week - 1]!.km, DOUBLE_ADMISSION_KM, availability)))
+            return scopedInfeasible("rolling_schedule_conflict", date + " 固定课重叠");
+          for (const session of sessions) {
+            if (
+              !zones ||
+              !session.spec ||
+              session.spec.date !== date ||
+              !("blocks" in session.spec) ||
+              !session.spec.blocks.length ||
+              !(
+                session.total_distance_m != null &&
+                session.total_distance_m > 0 &&
+                session.estimated_dose != null &&
+                session.estimated_dose > 0 &&
+                Number.isFinite(session.total_distance_m + session.estimated_dose)
+              )
+            )
+              return scopedInfeasible("rolling_evidence_missing", date + " 的固定课缺少剂量");
+            quality ||= hasQualitySegment(session.spec, zones);
+            km += session.total_distance_m / 1000;
+            dose += session.estimated_dose;
+          }
+          quality ||= date === asOfDay && todayQuality;
+          if (quality && priorQuality === null) return scopedInfeasible("rolling_evidence_missing", replayedThrough + " 分类待核实");
+          if (quality && priorQuality) return scopedInfeasible("rolling_schedule_conflict", date + " 固定质量课相邻");
+          priorQuality = quality;
+          pmc = advancePmc(pmc!, dose);
+          if (!(pmc.chronic > 0) || Math.round((100 * pmc.acute) / pmc.chronic) / 100 > RATIO_CAP + RATIO_CAP_EPS)
+            return scopedInfeasible("rolling_schedule_conflict", date + " 固定安排负荷超限");
+          replayedThrough = date;
+        }
+        if (week > 0) historyKm.push(km);
+        else loadInput.recentWeeksKm = [...series.weeks.slice(-3).map((w) => r1(w.km * scale)), r1(km)];
+      }
+      skeletonNew = buildLoadPlan(loadInput);
+    } else {
+      completedLongKm = long?.distance;
+      const runs = long ? facts.runs.filter((a) => a.strideSessionClass !== "long_easy") : facts.runs;
+      const easy = projectedZones(currentWeek)?.zones.easy?.[0] ?? 0;
+      const completed = completedWork(runs, easy);
+      if (!completed) {
+        const missing = runs.find((a) => !completedWork([a], easy))!;
+        const credit = long && hasLong ? ` [long:${encodeURIComponent(hasLong.labelId)}:${JSON.stringify(residual)}]` : "";
+        return scopedInfeasible(
+          "rolling_evidence_missing",
+          `${missing.shanghaiDay} 训练分段待核实 [work:${encodeURIComponent(missing.labelId)}:${easy}]${credit}`,
+        );
+      }
+      if (completed.quality > current.q || current.km <= facts.km)
+        return scopedInfeasible("rolling_schedule_conflict", "本周实绩无法核实完整课包，不能重复补课。");
+      work = completed;
+    }
+  }
+  if (facts && scope?.historicalWeeks && loadInput.distance === "FM") {
+    loadInput.confirmedLongRunKm = seasonPeak(facts.activities, skeletonNew.weeks, scope.historicalWeeks, master.planStartMonday, historyKm.length);
+    skeletonNew.checks = loadChecks(loadInput, skeletonNew.weeks);
+  }
+  let repaired = false;
+  if (scope && skeletonNew.checks.some((c) => !c.pass)) {
+    repaired = true;
+    skeletonNew.checks = repairLoad(loadInput, skeletonNew.weeks);
+  }
   const failed = skeletonNew.checks.filter((check) => !check.pass);
   if (failed.length > 0)
     return {
@@ -282,6 +609,21 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
     });
     if (adjustDecision.kind === "no_op") return { decision: "no_op", reason: adjustDecision.reason };
     window = adjustDecision.window;
+  } else if (scope !== undefined) {
+    const scoped = scopedRollingWindow({
+      scope: omitted ? { ...scope, fixedWeeks: [...scope.fixedWeeks, omitted] } : scope,
+      planStartMonday: master.planStartMonday,
+      totalWeeks: master.totalWeeks,
+      raceWeek: raceWeekOf(skeletonNew),
+      currentWeek,
+      nextBlockOf: (week) => nextBlockOf(skeletonNew, week, raceWeekOf(skeletonNew)),
+    });
+    if (scoped.kind === "invalid") return scopedInfeasible(scoped.id, scoped.reason);
+    if (scoped.kind === "no_op") return { decision: "no_op", reason: scoped.reason };
+    window = scoped.window;
+    if (omitted) window = { ...window, mode: "catch_up" };
+    if (scope.fixedWeeks.some((d) => d >= addDays(master.planStartMonday, (window.startWeek - 1) * 7)))
+      return scopedInfeasible("rolling_schedule_conflict", "已有后续周，请确认调整计划。");
   } else {
     const windowDecision = evaluateRollingWindow({
       skeleton: skeletonNew,
@@ -307,15 +649,27 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
     const qualityCap = adjust?.recipe.qualityCap;
     const batchWeeks = skeletonForBatch.weeks.filter((week) => week.week >= window.startWeek && week.week <= window.endWeek);
     const rows: ContentWeekRow[] = batchWeeks.map((week) => {
-      const projected = projection.weeks[week.week - 1];
+      const projected = projectedZones(week.week);
       if (projected === undefined) throw new Error(`projectZones 缺第 ${week.week} 周带`);
       return {
         week: week.week,
         phase: week.canonical,
         role: week.role,
-        totalKm: week.km,
-        longRunKm: week.lr,
-        qualitySessions: qualityCap != null ? Math.min(week.q, qualityCap) : week.q,
+        totalKm: week.km - (facts && week.week === currentWeek ? facts.km : 0),
+        ...(scope ? { rolling: true } : {}),
+        ...(facts && week.week === currentWeek
+          ? {
+              completedKm: facts.km,
+              completedIntensity: work.intensity,
+              previousQuality: todayQuality,
+              settledThrough,
+              remainingDays,
+              remainingMax,
+            }
+          : {}),
+        longRunKm: week.week === currentWeek && completedLongKm ? null : week.lr,
+        ...(week.week === currentWeek && completedLongKm ? { completedLongKm } : {}),
+        qualitySessions: qualityCap != null ? Math.min(week.q, qualityCap) : week.q - (week.week === currentWeek ? work.quality : 0),
         qualityFamily: master.race.distance === "HM" && week.canonical === "final_quality" ? "T 巡航与半马配速分段" : (QUALITY_FAMILY_OF[week.canonical] ?? ""),
         zones: projected.zones,
         ...(master.race.distance === "HM"
@@ -331,14 +685,39 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
     const batchStartMonday = addDays(master.planStartMonday, (window.startWeek - 1) * 7);
     const previousMonday = addDays(batchStartMonday, -7);
     const existingDoc =
-      adjust?.existingDocs.find((doc) => doc.week_name.slice(0, 10) === previousMonday) ?? (await deps.existingWeeklyDoc?.(previousMonday)) ?? null;
+      fixedDocs.has(previousMonday) || (previousMonday === facts?.monday && fixedDoc !== undefined)
+        ? (fixedDocs.get(previousMonday) ?? null)
+        : (adjust?.existingDocs.find((doc) => doc.week_name.slice(0, 10) === previousMonday) ?? (await deps.existingWeeklyDoc?.(previousMonday)) ?? null);
     const boundary = boundaryBefore({
       startMonday: batchStartMonday,
       asOfDay,
       activities,
       existingDoc,
-      zones: projection.weeks[window.startWeek - 2]?.zones ?? null,
+      zones: projectedZones(Math.max(1, window.startWeek - 1))?.zones ?? null,
     });
+    if (facts)
+      for (const fact of boundary) {
+        if (fact.date === asOfDay && pending.length && facts.runs.some((a) => a.shanghaiDay === asOfDay)) {
+          const zones = projectedZones(anchorWeek)?.zones;
+          if (!zones || fact.quality == null) return scopedInfeasible("rolling_evidence_missing", asOfDay + " 质量课状态未知");
+          const planned = publishedWeekFacts({
+            weekMonday: facts.monday,
+            asOfDay: addDays(asOfDay, -1),
+            activities: [],
+            doc: { ...fixedDoc!, sessions: pending },
+            zones,
+          }).find((d) => d.date === asOfDay)!;
+          fact.quality = planned.quality || fact.quality;
+          fact.key = planned.key || fact.key;
+          fact.loadPt = fact.loadPt == null || planned.loadPt == null ? null : fact.loadPt + planned.loadPt;
+          fact.runMinutes = fact.runMinutes == null || planned.runMinutes == null ? null : fact.runMinutes + planned.runMinutes;
+        }
+        if (
+          fact.run == null &&
+          ((fact.date === asOfDay && facts.dayStart) || (currentWeek === 0 && fact.date > asOfDay && fact.date < master.planStartMonday && fixedDoc === null))
+        )
+          Object.assign(fact, { run: false, runMinutes: 0, loadPt: 0, key: false, quality: false });
+      }
     const batchInput: ContentGeneratorInput = {
       rows,
       athlete: {
@@ -360,9 +739,28 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
     };
 
     // ⑦ L4 批生成：外层重试 ≤3 同 master（fallback 时 warn 日志保留批产物）。
-    const pmcSeed = { acute: evidence.fitness.atl, chronic: evidence.fitness.ctl };
-    let scheduled = await generateWeekContent(batchInput, deps.models.contentModel, { pmcSeed });
+    const pmcSeed = pmc ?? { acute: evidence.fitness.atl, chronic: evidence.fitness.ctl };
+    let scheduled: ScheduledOutcome;
+    try {
+      scheduled = await generateWeekContent(batchInput, deps.models.contentModel, { pmcSeed });
+    } catch (error) {
+      if (!scope || repaired || !(error instanceof WeekCapacityError)) throw error;
+      repaired = true;
+      for (const row of rows) {
+        const ceiling = error.ceilings.get(row.week);
+        if (ceiling == null) continue;
+        row.totalKm = Math.min(row.totalKm, ceiling);
+        const w = skeletonNew.weeks[row.week - 1]!;
+        w.km = row.totalKm + (row.completedKm ?? 0);
+        if (row.completedLongKm) return scopedInfeasible("rolling_schedule_conflict", "已完成长跑不能参与容量修正");
+        if (w.lr != null) row.longRunKm = w.lr = Math.min(w.lr, Math.floor(w.km * (w.km < 60 ? 0.42 : 0.36) * 10) / 10);
+      }
+      skeletonNew.checks = loadChecks(loadInput, skeletonNew.weeks);
+      if (skeletonNew.checks.some((c) => !c.pass)) return scopedInfeasible("rolling_schedule_conflict", "课包容量不足，降载后无法衔接后续周。");
+      scheduled = await generateWeekContent(batchInput, deps.models.contentModel, { pmcSeed });
+    }
     for (let outer = 2; outer <= MAX_OUTER_CONTENT_TRIES && scheduled.source === "fallback"; outer++) {
+      if (scope && scheduled.attemptsDetail.every((a) => a.parseError)) break;
       logger.warn(
         {
           batch: `${window.startWeek}-${window.endWeek}`,
@@ -378,12 +776,38 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
     if (scheduled.source === "fallback")
       logger.warn(
         { batch: `${window.startWeek}-${window.endWeek}`, weeks: rows.map((row) => row.week), attempts: scheduled.attempts },
-        `rolling content fell back to the template after ${MAX_OUTER_CONTENT_TRIES} outer tries`,
+        "rolling content fell back to the template",
       );
 
     // ⑧ 偏差 + 周课文档；⑨ 过去日期处理区分两条路径：调整已有课表=按日合并
     // （旧文档截至今天逐字段保留、明天起才替换）；首次追赶出课=删除明天前的
     // 排课（该周尚无存量课表，没有可保留的旧安排）。
+    if (scope) {
+      const measured = measuredWeeks(scheduled, rows);
+      const verdict = reviewLoad(loadInput, skeletonNew.weeks, rows, measured, !repaired);
+      if (verdict === "repair") {
+        scheduled = await generateWeekContent(batchInput, deps.models.contentModel, { pmcSeed });
+        const after = measuredWeeks(scheduled, rows);
+        if (
+          after.some((w, i) => {
+            const before = measured[i]!;
+            return (
+              w.week !== before.week ||
+              w.km > before.km + 1e-6 ||
+              w.lr > before.lr ||
+              w.dose > before.dose + 1e-6 ||
+              w.intensity > before.intensity + 1e-6 ||
+              w.q > before.q ||
+              w.structure !== before.structure ||
+              !reducedCourses(before.courses, w.courses) ||
+              w.lr > (rows[i]!.lrLimit ?? Infinity) + 1e-6
+            );
+          }) ||
+          reviewLoad(loadInput, skeletonNew.weeks, rows, after, false) !== "pass"
+        )
+          return scopedInfeasible("rolling_schedule_conflict", "降载后负荷或课包结构未通过复验。");
+      } else if (verdict === "failed") return scopedInfeasible("rolling_schedule_conflict", "成课后周量、长跑或后续负荷不符合限制。");
+    }
     const deviation = batchWeeks.map((week) => {
       const baseKm = master.skeleton.weeks.find((stored) => stored.week === week.week)?.km ?? 0;
       return { week: week.week, newKm: week.km, baseKm, pct: baseKm > 0 ? r1(((week.km - baseKm) / baseKm) * 100) : 0 };
@@ -401,22 +825,101 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
       // 只出跑课并在批内首周提示补选）。
       strength: master.availability.strength ?? null,
     });
-    if (adjust !== undefined) {
+    let omittedWeeks: string[] | undefined;
+    if (scope !== undefined) {
+      const cutoff = scope.earliestDate > settledThrough ? scope.earliestDate : addDays(settledThrough, 1);
+      if (weeklyDocs.some((doc) => doc.sessions.some((s) => s.kind === "run" && s.date < cutoff)))
+        return scopedInfeasible("rolling_schedule_conflict", "排课结果包含已过时段。");
+      weeklyDocs = freezePastSessions(weeklyDocs, addDays(cutoff, -1));
+      const publishable = scopedPublishableDocs(weeklyDocs, scope, master.planStartMonday);
+      if (publishable.kind === "conflict") {
+        return scopedInfeasible(
+          "rolling_schedule_conflict",
+          `必须交付的周没有可安全发布的课程：${publishable.missingWeeks.map((missing) => `第 ${missing.week} 周（${missing.monday}）`).join("、")}`,
+        );
+      }
+      weeklyDocs = publishable.docs;
+      if (currentWeek > 0 && scope.kind === "target_only" && !fixedDoc && facts && omitted === undefined) omittedWeeks = [facts.monday];
+      if (publishable.omittedWeeks.length > 0) omittedWeeks = publishable.omittedWeeks;
+    } else if (adjust !== undefined) {
       weeklyDocs = mergeAdjustedWeekDocs(weeklyDocs, adjust.existingDocs, asOfDay);
     } else if (window.mode === "catch_up" && window.startWeek === currentWeek) {
       weeklyDocs = freezePastSessions(weeklyDocs, asOfDay);
     }
     // 无可安全发布的周（未来无 run / 周日 / 跨周）→ 显式 no-op，绝不回退成
     // 未冻结的新文档重写过去安排。
-    if (weeklyDocs.length === 0) return { decision: "no_op", reason: "批窗内没有可安全发布的未来课程（已过日期不重写）" };
+    if (weeklyDocs.length === 0)
+      return { decision: "no_op", reason: "批窗内没有可安全发布的未来课程（已过日期不重写）", ...(omittedWeeks !== undefined ? { omittedWeeks } : {}) };
 
     // ⑩ 审计基于最终可发布日历（devops#1054）：追赶冻结、调整合并之后再审——已过日期
     // 的课不审、不聚合，周文档与审计描述的是同一份课表。fail>0 照录 warn、decision
     // 仍 completed，调用方判定。
-    const items = danielsAudit(
-      publishedAuditInputOf(scheduled, weeklyDocs, { rows, planStartMonday: master.planStartMonday, asOfDay, activities }),
-      batchInput,
-    );
+    const publishedWeeks = new Set(weeklyDocs.map((doc) => doc.week_index ?? 0));
+    const auditScope = scopedAuditScope(scheduled, rows, publishedWeeks, scope);
+    const finalSchedule = publishedAuditInputOf(auditScope.scheduled, weeklyDocs, {
+      rows: auditScope.rows,
+      planStartMonday: master.planStartMonday,
+      asOfDay,
+      activities,
+    });
+    if (
+      scope &&
+      reviewLoad(
+        loadInput,
+        skeletonNew.weeks,
+        auditScope.rows,
+        measuredWeeks(finalSchedule, auditScope.rows),
+        false,
+        scope.kind === "target_only" ? publishedWeeks : undefined,
+      ) !== "pass"
+    )
+      return scopedInfeasible("rolling_schedule_conflict", "实际发布周缺少可核实的长跑峰值或负荷超限。");
+    if (scope) {
+      let state = pmcSeed;
+      let previousQuality = boundary.at(-1)?.quality ?? null;
+      let last = replayedThrough;
+      for (const w of finalSchedule.weeks) {
+        const row = rows.find((r) => r.week === w.week)!;
+        const monday = addDays(master.planStartMonday, (w.week - 1) * 7);
+        const calendar: CalendarDay[] = [],
+          loadSeries: LoadSeriesPoint[] = [];
+        for (let i = 0; i < 7; i++) {
+          const date = addDays(monday, i);
+          const sessions = w.sessions.filter((s) => s.date === date);
+          calendar.push({ date, day: DAY_LABELS[i]!, week: w.week, sessions });
+          if (date <= settledThrough) continue;
+          if (date !== addDays(last, 1)) return scopedInfeasible("rolling_evidence_missing", date + " 前序安排未知");
+          last = date;
+          const dose = sessions.reduce((sum, s) => sum + courseDose(s, row.zones, DEFAULT_DOSE_COEFFICIENTS, true).loadPt, 0);
+          state = advancePmc(state, dose);
+          if (!(state.chronic > 0) || !Number.isFinite(state.acute)) return scopedInfeasible("rolling_schedule_conflict", date + " 发布日负荷不可核实");
+          loadSeries.push({
+            date,
+            week: w.week,
+            loadPt: dose,
+            atl: state.acute,
+            ctl: state.chronic,
+            ratio: Math.round((100 * state.acute) / state.chronic) / 100,
+            sessions: sessions.map((s) => s.name),
+          });
+        }
+        const checked = scheduleGates({
+          calendar,
+          loadSeries,
+          row,
+          previousDayQuality: previousQuality,
+          availability: row.remainingDays ? { ...availability, availableWeekdays: row.remainingDays } : availability,
+          daysMax: row.remainingMax ?? master.availability.weeklyRunDaysMax,
+          raceDate: row.role === "race" ? master.race.date : null,
+          coefficients: DEFAULT_DOSE_COEFFICIENTS,
+          weeksToRace: master.totalWeeks - row.week + 1,
+        });
+        const failed = checked.find((c) => !c.pass);
+        if (failed) return scopedInfeasible("rolling_schedule_conflict", monday + " " + failed.id + " " + failed.detail);
+        previousQuality = calendar[6]!.sessions.some((s) => hasQualitySegment(s, row.zones));
+      }
+    }
+    const items = danielsAudit(finalSchedule, { ...batchInput, rows: auditScope.rows });
     const audit: DanielsAudit = {
       items,
       summary: {
@@ -425,12 +928,17 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
         fail: items.filter((item) => item.verdict === "fail").length,
       },
     };
-    if (master.race.distance === "HM" && audit.summary.fail > 0)
+    const auditFailures = items.filter((item) => item.verdict === "fail");
+    if (scope !== undefined && audit.summary.fail > 0) {
+      return scopedInfeasible("rolling_schedule_conflict", `课表硬校验失败：${auditFailures.map((item) => `${item.item}（${item.actual}）`).join("；")}`);
+    }
+    if (master.race.distance === "HM" && audit.summary.fail > 0) {
       return {
         decision: "infeasible",
         reason: "半马课表硬校验失败",
-        failedChecks: items.filter((item) => item.verdict === "fail").map((item) => ({ id: item.item, detail: item.actual })),
+        failedChecks: auditFailures.map((item) => ({ id: item.item, detail: item.actual })),
       };
+    }
     if (audit.summary.fail > 0)
       logger.warn(
         { fail: audit.summary.fail, items: items.filter((item) => item.verdict === "fail").map((item) => item.item) },
@@ -445,6 +953,8 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
       ...(adjust !== undefined ? { diff: diffOfWeeks(weeklyDocs, adjust.existingWeeks) } : {}),
       scheduled,
       weeklyDocs,
+      ...(facts?.reserved.length ? { fixedWorkoutIds: facts.reserved.map((r) => r.id).sort() } : {}),
+      ...(omittedWeeks !== undefined ? { omittedWeeks } : {}),
       audit,
       evidence,
     };
@@ -455,6 +965,33 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
       failedChecks: [{ id: "rolling_generation_failed", detail: error instanceof Error ? error.message : String(error) }],
     };
   }
+}
+
+function scopedAuditScope(
+  scheduled: ScheduledOutcome,
+  rows: ContentWeekRow[],
+  publishedWeeks: Set<number>,
+  scope: RollingProjectionScope | undefined,
+): { scheduled: ScheduledOutcome; rows: ContentWeekRow[] } {
+  if (scope?.kind !== "target_only") return { scheduled, rows };
+  const indexes = scheduled.weeks.flatMap((week, index) => (publishedWeeks.has(week.week) ? [index] : []));
+  const at =
+    <T>(entries: T[][]) =>
+    (index: number): T[] =>
+      entries[index] ?? [];
+  return {
+    scheduled: {
+      ...scheduled,
+      weeks: indexes.flatMap((index) => {
+        const week = scheduled.weeks[index];
+        return week === undefined ? [] : [week];
+      }),
+      checks: indexes.map(at(scheduled.checks)),
+      scheduleChecks: indexes.map(at(scheduled.scheduleChecks)),
+      distribution: scheduled.distribution.filter((entry) => publishedWeeks.has(entry.week)),
+    },
+    rows: rows.filter((row) => publishedWeeks.has(row.week)),
+  };
 }
 
 /**
@@ -476,7 +1013,11 @@ function publishedAuditInputOf(
     sessions: (docOf.get(week)?.sessions ?? []).flatMap((session) => (session.kind === "run" && session.spec != null ? [session.spec] : [])),
   }));
   // 没有周被裁短（冻结/合并只换掉了同日的课）：分布留痕照旧
-  if (published.every(({ sessions }, index) => sessions.length === scheduled.weeks[index]!.sessions.length)) return { ...scheduled, weeks: published };
+  if (
+    !scheduled.distribution.some((d) => d.suffix && !docOf.has(d.week + 1)) &&
+    published.every(({ sessions }, index) => sessions.length === scheduled.weeks[index]!.sessions.length)
+  )
+    return { ...scheduled, weeks: published };
   const factsOf = (index: number): DayFact[] => {
     const { week } = scheduled.weeks[index]!;
     const row = rows.find((candidate) => candidate.week === week)!;

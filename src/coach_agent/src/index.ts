@@ -31,6 +31,7 @@ export type { SkillCatalogEntry, SkillSelectionInput } from "./agents/qa/skillSe
 export { assertWeeksLinkedToPhases, masterPlanToContent } from "./agents/training/content.js";
 export type { CoachTurnScopeValue } from "./agents/turnScope.js";
 export { CoachTurnScope } from "./agents/turnScope.js";
+export type { WeekJobCard, WeekRequestBinding, WeekRequestIntent, WeekRequestMode, WeekRequestReply, WeekTarget } from "./agents/weekRequest.js";
 export type { CoachAgentConfig, ModelConfig } from "./config/config.js";
 export { getAgentConfig, loadConfig } from "./config/config.js";
 export { isQualityRunningActivity, isRunningActivity } from "./data/activityClassification.js";
@@ -74,6 +75,19 @@ export type {
   WeekMatchResult,
 } from "./graph/rolling/detect/index.js";
 export { assessWeek, assessWeeks, matchWeekSessions, plannedFamilyOf, qualityBandMidpointSPerKm, toScanActivityRefs } from "./graph/rolling/detect/index.js";
+export type { RollingFacts } from "./graph/rolling/facts.js";
+export {
+  cannotCompleteWeek,
+  completedWork,
+  effectiveFixedWeek,
+  knownRollingClass,
+  longRunResidual,
+  pendingRuns,
+  reservedCalendar,
+  rollingMasterForDay,
+  verifiedReservedRun,
+  verifyRollingFacts,
+} from "./graph/rolling/facts.js";
 // #858 PR-C 调整提案层（滚动内核共享投影链的配方覆写入口）。
 // currentWeekOf/evaluateRollingWindow #858 PR-C 起供夜检扫描复用（批窗判定的可观测内核）；
 // buildMaintenanceWeek/isMaintenanceWeeklyDoc #858 PR-D 起供伤病维持课（夜检+worker 复用）。
@@ -86,7 +100,12 @@ export type {
   MaintenanceInput,
   RollingDeps,
   RollingOutcome,
+  RollingProjectionInput,
+  RollingProjectionScope,
   RollingWindow,
+  ScopedPublishDecision,
+  ScopedWindow,
+  ScopedWindowDecision,
 } from "./graph/rolling/index.js";
 export {
   buildMaintenanceWeek,
@@ -102,10 +121,18 @@ export {
   isMaintenanceWeeklyDoc,
   MAINTENANCE_COACH_NOTE_PREFIX,
   mergeAdjustedWeekDocs,
+  mondayOfWeek,
+  mondaySlotOpen,
   recipeFor,
+  residualDays,
   runAdjustProjection,
   runRollingProjection,
+  schedulingAvailabilityOf,
+  scopedPublishableDocs,
+  scopedRollingWindow,
   storedWeeklyDocOf,
+  weekIndexAt,
+  weekRange,
 } from "./graph/rolling/index.js";
 export type { ActiveSkill, SkillBinding, SkillPackCall, SkillPackCallOutcome, SkillPackReader } from "./skills-runtime/activePack.js";
 export { ActiveSkillPack, currentSkillPack, gatewayIdSchema, runWithSkillPack, skillBindingSchema } from "./skills-runtime/activePack.js";

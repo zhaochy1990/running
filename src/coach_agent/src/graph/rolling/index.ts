@@ -7,6 +7,7 @@
  * `@stride/contract`（weekly_plan/rolling.ts + schema.ts）。
  */
 
+export { schedulingAvailabilityOf } from "../master_plan/phasing/content/schedule/availability.js";
 export * from "./adjust/index.js";
 export type { MaintenanceInput } from "./maintenance.js";
 export { buildMaintenanceWeek, isMaintenanceWeeklyDoc, MAINTENANCE_COACH_NOTE_PREFIX } from "./maintenance.js";
@@ -19,7 +20,9 @@ export type {
   RollingOutcome,
   RollingProjectionInput,
 } from "./projection.js";
-export { diffOfWeeks, fromMasterArtifact, runProjectionCore, runRollingProjection } from "./projection.js";
+export { diffOfWeeks, fromMasterArtifact, prePlanSeedKm, runProjectionCore, runRollingProjection } from "./projection.js";
+export type { RollingProjectionScope, ScopedPublishDecision, ScopedWindow, ScopedWindowDecision } from "./scope.js";
+export { mondayOfWeek, mondaySlotOpen, residualDays, scopedPublishableDocs, scopedRollingWindow, weekIndexAt, weekRange } from "./scope.js";
 export { fromStoredContent, storedWeeklyDocOf } from "./storedContent.js";
 export type { WeeklyDocsInput } from "./weeklyDocs.js";
 export { buildWeeklyDocs, freezePastSessions, mergeAdjustedWeekDocs } from "./weeklyDocs.js";

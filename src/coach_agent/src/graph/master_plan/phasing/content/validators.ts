@@ -23,6 +23,7 @@ import { goalMPaceBand } from "./project.js";
  */
 
 export interface ContentValidation {
+  capacityKm?: number;
   id: string;
   pass: boolean;
   detail: string;
@@ -240,6 +241,7 @@ export function validateWeekContent(input: WeekContentInput): ContentValidation[
     checks.push({
       id: "C1 周量守恒",
       pass: feasible,
+      ...(sumKm != null && c1Target - tol > structured + hiKm ? { capacityKm: structured + hiKm } : {}),
       detail: unknown.length
         ? `里程不可知:${unknown.join(",")}`
         : `结构${structured.toFixed(1)}+E带[${(structured + loKm).toFixed(1)},${(structured + hiKm).toFixed(1)}] vs ${c1Label}（±${tol.toFixed(1)}）`,

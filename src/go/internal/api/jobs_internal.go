@@ -150,19 +150,21 @@ func (s *Service) getInternalJob(c *gin.Context) {
 }
 
 type jobTransitionRequest struct {
-	From          *string    `json:"from,omitempty"`
-	To            string     `json:"to" binding:"required"`
-	Attempts      *int       `json:"attempts,omitempty"`
-	AttemptsDelta *int       `json:"attempts_delta,omitempty"`
-	AttemptsLT    *int       `json:"attempts_lt,omitempty"`
-	Stage         *string    `json:"stage,omitempty"`
-	ProgressPct   *int       `json:"progress_pct,omitempty"`
-	ErrorCode     *string    `json:"error_code,omitempty"`
-	ErrorMessage  *string    `json:"error_message,omitempty"`
-	ClearError    bool       `json:"clear_error,omitempty"`
-	ResultJSON    *string    `json:"result_json,omitempty"`
-	HeartbeatAt   *time.Time `json:"heartbeat_at,omitempty"`
-	CompletedAt   *time.Time `json:"completed_at,omitempty"`
+	From              *string    `json:"from,omitempty"`
+	To                string     `json:"to" binding:"required"`
+	Attempts          *int       `json:"attempts,omitempty"`
+	AttemptsDelta     *int       `json:"attempts_delta,omitempty"`
+	ExpectedStage     *string    `json:"expected_stage,omitempty"`
+	ExpectedUpdatedAt *time.Time `json:"expected_updated_at,omitempty"`
+	AttemptsLT        *int       `json:"attempts_lt,omitempty"`
+	Stage             *string    `json:"stage,omitempty"`
+	ProgressPct       *int       `json:"progress_pct,omitempty"`
+	ErrorCode         *string    `json:"error_code,omitempty"`
+	ErrorMessage      *string    `json:"error_message,omitempty"`
+	ClearError        bool       `json:"clear_error,omitempty"`
+	ResultJSON        *string    `json:"result_json,omitempty"`
+	HeartbeatAt       *time.Time `json:"heartbeat_at,omitempty"`
+	CompletedAt       *time.Time `json:"completed_at,omitempty"`
 }
 
 // transitionJob applies a compare-and-set state change to a job row (ADR 0033).
@@ -203,6 +205,8 @@ func (s *Service) transitionJob(c *gin.Context) {
 	}
 	tr.Attempts = body.Attempts
 	tr.AttemptsDelta = body.AttemptsDelta
+	tr.ExpectedStage = body.ExpectedStage
+	tr.ExpectedUpdatedAt = body.ExpectedUpdatedAt
 	tr.AttemptsLT = body.AttemptsLT
 	tr.Stage = body.Stage
 	tr.ProgressPct = body.ProgressPct

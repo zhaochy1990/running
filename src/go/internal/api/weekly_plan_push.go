@@ -37,20 +37,20 @@ const pushDateWindowDays = 7
 // provider binding (registry) and constructs the concrete adapter — the api
 // package stays free of provider/registry imports (ADR 0013/0018).
 type WorkoutPusher interface {
+	ClearCustomWorkout(ctx context.Context, user string, prior *storage.ScheduledWorkout) (bool, error)
 	// Info returns the user's bound provider static info (name + capabilities).
 	Info(ctx context.Context, user string) (provider.ProviderInfo, error)
 	// PushRunWorkout pushes a normalized run workout, returning the watch-side id.
 	PushRunWorkout(ctx context.Context, user string, w provider.RunWorkout) (string, error)
 	// PushStrengthWorkout pushes a normalized strength workout.
 	PushStrengthWorkout(ctx context.Context, user string, w provider.StrengthWorkout) (string, error)
-	// DeleteScheduledWorkout clears prior [STRIDE]-prefixed watch entries on a
-	// date, optionally name-filtered. Returns whether anything was deleted.
-	DeleteScheduledWorkout(ctx context.Context, user, date, name string) (bool, error)
+	WorkoutTargetAvailable(ctx context.Context, user, date, name string, targetOnly bool) (bool, error)
 }
 
 // ScheduledWorkoutStore reads/writes scheduled_workout execution rows. Satisfied
 // by *storage.Store.
 type ScheduledWorkoutStore interface {
+	ConfirmScheduledWorkoutRemoval(ctx context.Context, userID, workoutID string, id int64) (bool, error)
 	GetLatestScheduledWorkoutForPlanSession(ctx context.Context, userID, weekFolder, plannedDate string, sessionIndex int) (*storage.ScheduledWorkout, error)
 	GetLatestScheduledWorkoutForWorkout(ctx context.Context, userID, workoutID string) (*storage.ScheduledWorkout, error)
 	RecordPushedScheduledWorkout(ctx context.Context, userID string, in storage.RecordPushedWorkoutInput) (int64, error)
@@ -189,42 +189,9 @@ func (w *weeklyPlanRoutes) pushPlannedSession(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, errorResponse{Error: "internal error"})
 		return
 	}
-	var priorID *int64
-	priorWasPushed := false
-	priorPushedDate := ""
-	if prior != nil {
-		id := prior.ID
-		priorID = &id
-		if prior.Status == storage.ScheduledWorkoutStatusPushed {
-			priorWasPushed = true
-			priorPushedDate = prior.Date
-		}
-	}
-
-	// Delete sweep: clear the new target date (any stale STRIDE entry) AND the
-	// prior pushed date when the user moved the session — otherwise the old
-	// watch entry is left as garbage. The adapter filters to [STRIDE]-prefixed
-	// entries + exact name so user-authored workouts are never touched.
-	if info.Capabilities.Has(provider.CapDeleteWorkout) {
-		sweepDates := map[string]bool{workout.Date: true}
-		if priorPushedDate != "" && priorPushedDate != workout.Date {
-			sweepDates[priorPushedDate] = true
-		}
-		for sweepDate := range sweepDates {
-			if _, err := w.pusher.DeleteScheduledWorkout(ctx, user, sweepDate, workout.Name); err != nil {
-				// Best-effort: log and continue. Prefer "push succeeds with a
-				// possible duplicate watch entry" over "push fails because the
-				// cleanup leg failed".
-				w.log.Warn("best-effort delete prior STRIDE workouts failed; continuing push",
-					zapErr(err), zap.String("user", user), zap.String("date", sweepDate))
-			}
-		}
-	} else if priorWasPushed {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"detail": fmt.Sprintf(
-				"Provider %q does not support deletion; remove the prior workout from the watch manually before re-pushing",
-				info.Name),
-		})
+	priorID, problem := prepareWatchPush(ctx, w.pusher, w.swstore, user, "", info, workout, prior)
+	if problem != nil {
+		c.JSON(problem.status, problem.response())
 		return
 	}
 
@@ -242,12 +209,6 @@ func (w *weeklyPlanRoutes) pushPlannedSession(c *gin.Context) {
 		return
 	}
 
-	// Push succeeded — atomically record the new scheduled_workout row and
-	// supersede the prior pushed row. The canonical plan remains unchanged.
-	priorToSupersede := priorID
-	if !priorWasPushed {
-		priorToSupersede = nil
-	}
 	newID, err := w.swstore.RecordPushedScheduledWorkout(ctx, user, storage.RecordPushedWorkoutInput{
 		WeekFolder:        weekStart,
 		PlannedDate:       date,
@@ -258,7 +219,7 @@ func (w *weeklyPlanRoutes) pushPlannedSession(c *gin.Context) {
 		SpecJSON:          workout.SpecJSON,
 		Provider:          info.Name,
 		ProviderWorkoutID: providerWorkoutID,
-		PriorID:           priorToSupersede,
+		PriorID:           priorID,
 	})
 	if err != nil {
 		w.log.Error("record pushed scheduled workout failed", zapErr(err), zap.String("user", user))
@@ -465,4 +426,48 @@ func sessionAPIID(folder, date string, sessionIndex int) int64 {
 	raw := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d", folder, date, sessionIndex)))
 	// First 6 bytes big-endian, like Python's int.from_bytes(..., "big").
 	return int64(binary.BigEndian.Uint64(append([]byte{0, 0}, raw[:6]...)))
+}
+
+func prepareWatchPush(ctx context.Context, pusher WorkoutPusher, store ScheduledWorkoutStore, user, workoutID string, info provider.ProviderInfo, workout *pushableWorkout, prior *storage.ScheduledWorkout) (*int64, *customWatchSyncError) {
+	pushed := prior != nil && prior.Status == storage.ScheduledWorkoutStatusPushed
+	if !info.Capabilities.Has(provider.CapDeleteWorkout) {
+		if pushed {
+			return nil, &customWatchSyncError{status: http.StatusBadRequest, detail: fmt.Sprintf("Provider %q does not support deletion; remove the prior workout from the watch manually before re-pushing", info.Name)}
+		}
+		return nil, nil
+	}
+	if prior != nil && !pushed {
+		switch prior.Status {
+		case storage.ScheduledWorkoutStatusCompleted, storage.ScheduledWorkoutStatusSkipped, storage.ScheduledWorkoutStatusSuperseded, storage.ScheduledWorkoutStatusDraft:
+		default:
+			return nil, &customWatchSyncError{status: http.StatusConflict, detail: "原课状态不明，请核对手表日程"}
+		}
+	}
+	if !pushed || prior.Date != workout.Date {
+		available, err := pusher.WorkoutTargetAvailable(ctx, user, workout.Date, workout.Name, !pushed)
+		if err != nil {
+			return nil, &customWatchSyncError{status: http.StatusConflict, detail: "手表日程读取失败，请稍后再试"}
+		}
+		if !available {
+			return nil, &customWatchSyncError{status: http.StatusConflict, detail: "请核对手表日程及同名课"}
+		}
+	}
+	if !pushed {
+		return nil, nil
+	}
+	if prior.Provider == nil || *prior.Provider != info.Name || prior.Name == "" || prior.ProviderWorkoutID == nil || *prior.ProviderWorkoutID == "" {
+		return nil, &customWatchSyncError{status: http.StatusConflict, detail: "原课身份不明，请核对手表日程"}
+	}
+	cleared, err := pusher.ClearCustomWorkout(ctx, user, prior)
+	if err != nil || !cleared {
+		return nil, &customWatchSyncError{status: http.StatusConflict, detail: "请核对手表原课是否已移除"}
+	}
+	removed, err := store.ConfirmScheduledWorkoutRemoval(ctx, user, workoutID, prior.ID)
+	if err != nil {
+		return nil, &customWatchSyncError{status: http.StatusInternalServerError, detail: "Could not record watch removal"}
+	}
+	if !removed {
+		return nil, &customWatchSyncError{status: http.StatusConflict, detail: "原课已变化，请刷新后再试"}
+	}
+	return &prior.ID, nil
 }

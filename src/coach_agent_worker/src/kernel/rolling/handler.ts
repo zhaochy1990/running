@@ -1,6 +1,5 @@
 import {
   type ActiveMasterPlanMetadata,
-  fromStoredContent,
   type MasterPlanContextProvider,
   type MasterPlanLlmModels,
   type RollingDeps,
@@ -10,10 +9,12 @@ import {
 } from "@stride/coach-agent";
 import { getLogger } from "@stride/common";
 import { RollingJobRequest, type RollingMasterInput, shanghaiDay, type WeeklyPlan } from "@stride/contract";
-import type { RollingWeeklyChannel, WeeklyPlanAppliedWeek } from "../../goClient/weeklyPlanClient.js";
+import type { RollingPublishChannel, RollingWeeklyChannel, WeeklyPlanAppliedWeek } from "../../goClient/weeklyPlanClient.js";
 import { ERROR_CODES, type Handler, newPermanentError } from "../../job/errors.js";
 import type { PlanJob } from "../../job/model.js";
 import type { Heartbeat } from "../../job/ports.js";
+import { observedRollingDeps, rollingRunOf, storedRollingMaster } from "./runtime.js";
+import { type RollingJobOwnership, runScopedRollingJob } from "./scoped.js";
 
 const logger = getLogger("plan-job/rolling");
 
@@ -42,10 +43,12 @@ export interface RollingHandlerDeps {
   weeklyDocs: RollingWeeklyDocSource;
   /** 测试缝：缺省=runRollingProjection（生产装配不传）。 */
   projection?: RollingProjection;
+  publish?: RollingPublishChannel;
+  jobs?: RollingJobOwnership;
 }
 
 /** 存量周文档 → 边界日历来源；缺行/坏行按未知日处理（边界是尽力而为的上下文，不拖垮滚动）。 */
-async function boundaryDocOf(source: RollingWeeklyDocSource, userId: string, weekStart: string): Promise<WeeklyPlan | null> {
+export async function boundaryDocOf(source: RollingWeeklyDocSource, userId: string, weekStart: string): Promise<WeeklyPlan | null> {
   try {
     const raw = await source.getWeeklyPlan(userId, weekStart);
     return raw === null ? null : storedWeeklyDocOf(raw, weekStart);
@@ -56,17 +59,17 @@ async function boundaryDocOf(source: RollingWeeklyDocSource, userId: string, wee
 }
 
 /** 滚动阶段心跳锚点（沿用 legacy 五值 stage 枚举；L1 取数起点→L1 完成→L4 生成→落库）。 */
-const STAGE_READING = { stage: "reading_history", progressPct: 10 };
-const STAGE_L1_START = { stage: "evaluating", progressPct: 25 };
-const STAGE_L3 = { stage: "planning_phases", progressPct: 45 };
-const STAGE_L4 = { stage: "planning_phases", progressPct: 75 };
-const STAGE_OUTPUT = { stage: "outputting", progressPct: 95 };
+export const STAGE_READING = { stage: "reading_history", progressPct: 10 };
+export const STAGE_L1_START = { stage: "evaluating", progressPct: 25 };
+export const STAGE_L3 = { stage: "planning_phases", progressPct: 45 };
+export const STAGE_L4 = { stage: "planning_phases", progressPct: 75 };
+export const STAGE_OUTPUT = { stage: "outputting", progressPct: 95 };
 
 /**
  * 单调心跳护栏：滚动内核是整函数（L1→L4 一次调用），阶段边界靠包 provider/
  * contentModel 观测——L3 展开无注入缝，45 锚点由「L1 数据就绪」承接到 L4 之前。
  */
-class StageHeartbeats {
+export class StageHeartbeats {
   private pct = 0;
   constructor(private readonly hb: Heartbeat) {}
   async report(anchor: { stage: string; progressPct: number }): Promise<void> {
@@ -92,6 +95,7 @@ export function createRollingJobHandler(deps: RollingHandlerDeps, now: () => Dat
       throw newPermanentError(ERROR_CODES.CONTRACT_VIOLATION, error);
     }
     const startedAt = now().toISOString();
+    if (request.scope !== undefined) return runScopedRollingJob(deps, { ...request, scope: request.scope }, job, hb, now);
     const asOf = request.as_of === undefined || shanghaiDay(request.as_of) < shanghaiDay(startedAt) ? startedAt : request.as_of;
     return runRollingJob(deps, { ...request, as_of: asOf }, job.userId, hb, () => shanghaiDay(now().toISOString()));
   };
@@ -128,50 +132,22 @@ export async function runRollingJob(deps: RollingHandlerDeps, request: RollingJo
   // ② 组装存量输入：lastGeneratedWeek = 快照有课周 ∪ 已落库 weekly 行的最大周号。
   let master: RollingMasterInput;
   try {
-    master = fromStoredContent({
-      content: active.content,
-      masterPlanId: rollingMasterId,
-      lastGeneratedWeek: Math.max(
-        snapshotLastGeneratedWeek(active.content),
-        weeklyMaxWeek(
-          active.content,
-          weekRows.map((row) => row.week_start),
-        ),
-      ),
-    });
+    master = storedRollingMaster(
+      active,
+      rollingMasterId,
+      weekRows.map((row) => row.week_start),
+    );
   } catch (error) {
     throw newPermanentError("kernel_rolling_content_invalid", error);
   }
 
   // ③ 滚动投影：provider 包一层观测 L1（开始=evaluating、就绪=进 L3 planning），
   // contentModel 包一层观测 L4；内核逻辑零改动。
-  const observedProvider: MasterPlanContextProvider = {
-    loadSnapshot: async (userId, asOf) => {
-      await stages.report(STAGE_L1_START);
-      const snapshot = await deps.contextProvider.loadSnapshot(userId, asOf);
-      await stages.report(STAGE_L3);
-      return snapshot;
-    },
-    loadActivities: async (userId, startDay, endDay) => {
-      await stages.report(STAGE_L1_START);
-      const activities = await deps.contextProvider.loadActivities(userId, startDay, endDay);
-      await stages.report(STAGE_L3);
-      return activities;
-    },
-  };
-  const observedModels: Pick<MasterPlanLlmModels, "phasingModel" | "contentModel"> = {
-    phasingModel: deps.models.phasingModel,
-    contentModel: {
-      invoke: async (input, retry) => {
-        await stages.report(STAGE_L4);
-        return deps.models.contentModel.invoke(input, retry);
-      },
-    },
-  };
-  const outcome = await (deps.projection ?? runRollingProjection)(
-    { contextProvider: observedProvider, models: observedModels, existingWeeklyDoc: (weekStart) => boundaryDocOf(deps.weeklyDocs, userId, weekStart) },
-    { userId: userId, master, asOf: request.as_of ?? new Date().toISOString() },
-  );
+  const outcome = await rollingRunOf(deps)(observedRollingDeps(deps, stages, userId), {
+    userId,
+    master,
+    asOf: request.as_of ?? new Date().toISOString(),
+  });
 
   if (outcome.decision === "infeasible") {
     throw newPermanentError("kernel_rolling_infeasible", new Error(`${outcome.reason}；failedChecks=${JSON.stringify(outcome.failedChecks)}`));

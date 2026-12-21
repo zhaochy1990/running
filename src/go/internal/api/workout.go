@@ -396,7 +396,7 @@ func (w *workoutRoutes) deleteWatchCopy(ctx context.Context, uid string, row *st
 	if w.pusher == nil || w.swstore == nil {
 		return
 	}
-	sw := w.latestPushedForWorkout(ctx, uid, row.WorkoutID)
+	sw, _ := w.latestPushedForWorkout(ctx, uid, row.WorkoutID)
 	if sw == nil {
 		return
 	}
@@ -404,9 +404,21 @@ func (w *workoutRoutes) deleteWatchCopy(ctx context.Context, uid string, row *st
 	if sw.Provider != nil {
 		providerName = *sw.Provider
 	}
+	info, err := w.pusher.Info(ctx, uid)
+	if err != nil || providerName == "" || info.Name != providerName {
+		return
+	}
+	confirmed := func() {
+		if _, err := w.swstore.ConfirmScheduledWorkoutRemoval(ctx, uid, row.WorkoutID, sw.ID); err != nil {
+			w.log.Warn("watch removal could not be recorded", zapErr(err))
+		}
+	}
 	if byID, ok := w.pusher.(workoutDeleterByID); ok && sw.ProviderWorkoutID != nil && *sw.ProviderWorkoutID != "" {
-		_, err := byID.DeleteWorkoutByID(ctx, uid, *sw.ProviderWorkoutID)
+		deleted, err := byID.DeleteWorkoutByID(ctx, uid, *sw.ProviderWorkoutID)
 		if err == nil {
+			if deleted || providerName == "garmin" {
+				confirmed()
+			}
 			return
 		}
 		var fns *provider.FeatureNotSupported
@@ -420,16 +432,16 @@ func (w *workoutRoutes) deleteWatchCopy(ctx context.Context, uid string, row *st
 		// Bound provider has no by-ID delete (COROS): fall through to the
 		// date+name sweep below.
 	}
-	info, err := w.pusher.Info(ctx, uid)
-	if err != nil {
-		w.log.Warn("resolve watch provider failed", zapErr(err), zap.String("user", uid))
-		return
-	}
 	if !info.Capabilities.Has(provider.CapDeleteWorkout) {
 		return
 	}
-	if _, err := w.pusher.DeleteScheduledWorkout(ctx, uid, sw.Date, row.Name); err != nil {
+	if sw.Name == "" {
+		return
+	}
+	if cleared, err := w.pusher.ClearCustomWorkout(ctx, uid, sw); err != nil {
 		w.log.Warn("best-effort watch workout delete failed", zapErr(err),
 			zap.String("user", uid), zap.String("provider", providerName), zap.String("date", sw.Date))
+	} else if cleared {
+		confirmed()
 	}
 }

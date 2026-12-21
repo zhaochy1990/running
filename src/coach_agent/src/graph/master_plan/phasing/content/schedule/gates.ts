@@ -1,4 +1,5 @@
 import type { RunWorkout } from "@stride/contract";
+import { addDays } from "@stride/contract";
 import { LONG_RUN_MAX_KM, LONG_RUN_MAX_MIN, longRunMaxKm } from "../../sessionCaps.js";
 import { easyMidOfZones, hasQualitySegment, type PaceZones } from "../derive.js";
 import type { ContentWeekRow } from "../doctrine.js";
@@ -29,7 +30,7 @@ export interface GateInput {
   /** 离赛周数（本周=1，赛前一周=2；final_quality P7 动态下限用）。 */
   weeksToRace?: number | null;
   /** 上周日（批界前的已知边界日）是否含质量课——P2 跨周判定（devops#1043）。 */
-  previousDayQuality?: boolean;
+  previousDayQuality?: boolean | null;
   /**
    * 用户可用度（devops#1043 可跑日 → P8；devops#1054 双练许可 → P5、日内时窗 →
    * P9）；缺省=未声明（可跑日未知时 P8 不判、不受时窗限制）。
@@ -63,6 +64,10 @@ const AEROBIC_FLOOR_ROLE_CUT: Record<string, number> = { progress: 0, absorb: 0.
 /** P2 相邻判定容差（无——相邻=周内位差恰 1）。 */
 const LR_EVE_KM_TOL = 0.1;
 
+export function longRunCalendarOk(lrWd: number | null, easyOnly: boolean, saturdayKm: number) {
+  return lrWd === 6 && easyOnly && saturdayKm <= LR_EVE_MAX_KM + LR_EVE_KM_TOL;
+}
+
 /** P6 比值 cap（越界=调度无解上浮；scheduler 修复与门判定共用单源）。 */
 export const RATIO_CAP = 1.3;
 /** P6 舍入容差（ratio 取整 2 位的粒度）。 */
@@ -94,7 +99,9 @@ export function scheduleGates(input: GateInput): ScheduleCheck[] {
     .map((d) => (new Date(`${d.date}T00:00:00Z`).getUTCDay() + 6) % 7)
     .sort((a, b) => a - b);
   const adjacent = qualityWds.filter((wd, i) => i > 0 && wd - qualityWds[i - 1]! === 1);
-  const crossWeekAdjacent = input.previousDayQuality === true && raceDate == null && qualityWds.includes(0);
+  const crossWeekAdjacent =
+    !!(row.previousQuality && row.settledThrough && calendar.some((d) => d.date === addDays(row.settledThrough!, 1) && d.sessions.some(quality))) ||
+    ((input.previousDayQuality === null || (input.previousDayQuality === true && raceDate == null)) && qualityWds.includes(0));
   checks.push({
     id: "P2 质量课不相邻",
     pass: adjacent.length === 0 && !crossWeekAdjacent,
@@ -109,8 +116,14 @@ export function scheduleGates(input: GateInput): ScheduleCheck[] {
   // E 带中点：周六课 recovery time 步折算锚（sessionKm 同源；E 带缺失传 null）
   const eMid = easyMidOfZones(zones);
   const satKm = sat.sessions.reduce((s, w) => s + (sessionKm(w, eMid) ?? 0), 0);
-  const satLight = sat.sessions.every((w) => w.type === "E") && (sat.sessions.length === 0 || satKm <= LR_EVE_MAX_KM + LR_EVE_KM_TOL);
-  const p3Ok = row.longRunKm == null ? lrs.length === 0 : lrWd === 6 && satLight;
+  const p3Ok =
+    row.longRunKm == null
+      ? lrs.length === 0
+      : longRunCalendarOk(
+          lrWd,
+          sat.sessions.every((w) => w.type === "E"),
+          satKm,
+        );
   checks.push({
     id: "P3 LR周日+前日轻量",
     pass: p3Ok,
@@ -175,8 +188,8 @@ export function scheduleGates(input: GateInput): ScheduleCheck[] {
     floor = floor - (AEROBIC_FLOOR_ROLE_CUT[row.role] ?? 0);
     // 绝对下限
     floor = Math.max(floor, AEROBIC_ABS_FLOOR);
-    let aero = 0;
-    let total = 0;
+    let total = row.completedKm ?? 0;
+    let aero = total - (row.completedIntensity ?? 0);
     let unknown = false;
     for (const w of sessions) {
       const d = courseDose(w, zones, coefficients);

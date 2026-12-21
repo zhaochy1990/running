@@ -1,4 +1,4 @@
-import { type CoachAgentConfig, createSkillTrialRunner, getAgentConfig } from "@stride/coach-agent";
+import { type CoachAgentConfig, createSkillTrialRunner, DataProviderMasterPlanContextProvider, getAgentConfig } from "@stride/coach-agent";
 import {
   createStridePool,
   GoJobClient,
@@ -17,13 +17,14 @@ import { CoachInvokerImpl } from "./coach/coachInvoker.js";
 import { createAuthOpenidResolver } from "./coach/lotteryOpenid.js";
 import { createLotterySyncTrigger } from "./coach/lotterySyncTrigger.js";
 import { requestWeek } from "./coach/requestWeek.js";
+import type { RollingAttributionDeps } from "./coach/rollingAttribution.js";
 import { createRollingScanRunner } from "./coach/rollingScan.js";
 import { CoachToolGateway } from "./coach/toolGateway.js";
 import type { ApiConfig } from "./dto/config.js";
 import { MySqlCoachDataDeleter } from "./persistence/deletion.js";
 import { createPersistence, type Persistence } from "./persistence/index.js";
 import { MySqlWatchCredentialReader } from "./persistence/watchCredentials.js";
-import type { PlanJobsService } from "./routes/planJobs.js";
+import type { PlanJobKeyLookup, PlanJobsService } from "./routes/planJobs.js";
 import { AuthWxacodeClient } from "./routes/shares.js";
 import { buildSkillTrialModel } from "./routes/skillTrials.js";
 
@@ -55,6 +56,13 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
   // is the user-facing coach API, unavailable means coach chat is down.
   const planJobQueue = await PlanJobQueue.connectWithRetry(apiConfig.planJobs.amqpUrl);
   let planJobPublisher: RabbitPublisher | undefined;
+  const closeQueue = async () => {
+    try {
+      await planJobPublisher?.close();
+    } finally {
+      await planJobQueue.close();
+    }
+  };
   try {
     const qaSkills = apiConfig.qaSkills;
     persistence = await createPersistence(apiConfig.persistenceDatabase, {
@@ -95,7 +103,7 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
         },
         PLAN_JOB_ESTIMATED_DURATIONS_SECONDS[jobType as PlanJobType],
       );
-    const planJobs: PlanJobsService = {
+    const planJobs: PlanJobsService & PlanJobKeyLookup = {
       enqueue: enqueuePlanJob,
       // The row is Go's, so the ownership check is ours: a job id alone must not
       // let one athlete read another's job through this route.
@@ -103,10 +111,35 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
         const job = await planJobStore.get(jobId);
         return job !== null && job.userId === userId ? job : null;
       },
+      findByKey: async (userId, idempotencyKey) => {
+        const job = await planJobStore.getByIdempotencyKey(userId, idempotencyKey);
+        return job !== null && job.userId === userId ? job : null;
+      },
     };
 
+    const factsProvider = new DataProviderMasterPlanContextProvider(dataProvider);
     const weeklyPlans = new GoWeeklyPlanClient(apiConfig.goApi.baseUrl, apiConfig.goApi.internalToken);
-    await coachInvoker.initialize(gateway ? (userId, day, target) => requestWeek({ gateway, weeklyPlans, planJobs }, userId, day, target) : undefined);
+    const rollingAttribution: RollingAttributionDeps | undefined = gateway === undefined ? undefined : { gateway: coachData, weeklyPlans };
+    await coachInvoker.initialize(
+      gateway
+        ? (userId, day, target, mode, binding) =>
+            requestWeek(
+              {
+                gateway,
+                weeklyPlans,
+                planJobs,
+                latestCompute: planJobStore.latestCompute.bind(planJobStore),
+                loadFacts: factsProvider.loadRollingFacts.bind(factsProvider),
+                loadSnapshot: factsProvider.loadSnapshot.bind(factsProvider),
+              },
+              userId,
+              day,
+              target,
+              undefined,
+              { mode, binding },
+            )
+        : undefined,
+    );
 
     const jwtVerifier = createJwtVerifier({
       publicKeyPem: await resolvePublicKeyPem(apiConfig.auth),
@@ -122,6 +155,7 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
         ? {
             scan: createRollingScanRunner({
               store: dataProvider,
+              findByKey: planJobs.findByKey,
               weeklyPlans,
               enqueue: async (input) => {
                 const receipt = await enqueuePlanJob(input);
@@ -152,6 +186,7 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
         // #891 聊天内绑赛：续轮从线程持久层回填 race target。
         threadRaceTargets: persistence.threadRaceTargets,
         planJobs,
+        ...(rollingAttribution !== undefined ? { rollingAttribution } : {}),
         ...(rollingScan ? { rollingScan } : {}),
         coachDataDeleter: new MySqlCoachDataDeleter(persistence.pool),
         // #863 抽奖活动配置域：admin CRUD + 落地页公开读取。
@@ -194,17 +229,10 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
             : {}),
         },
       }),
-      close: () =>
-        Promise.all([dataProvider.close(), watchPool.end(), persistence?.close(), planJobPublisher?.close(), planJobQueue.close()]).then(() => undefined),
+      close: () => Promise.all([dataProvider.close(), watchPool.end(), persistence?.close(), closeQueue()]).then(() => undefined),
     };
   } catch (error) {
-    await Promise.allSettled([
-      dataProvider.close(),
-      watchPool.end(),
-      ...(persistence ? [persistence.close()] : []),
-      planJobPublisher?.close(),
-      planJobQueue.close(),
-    ]);
+    await Promise.allSettled([dataProvider.close(), watchPool.end(), ...(persistence ? [persistence.close()] : []), closeQueue()]);
     throw error;
   }
 }

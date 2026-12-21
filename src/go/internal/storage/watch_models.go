@@ -21,12 +21,12 @@ import "time"
 // computed at query time by readers — to avoid a GORM generated-column migration
 // the shadow store does not need (reconcile aligns by label_id).
 type Activity struct {
-	UserID    string    `gorm:"column:user_id;type:char(36);primaryKey"`
+	UserID    string    `gorm:"column:user_id;type:char(36);primaryKey;index:idx_rolling_activity_day,priority:1"`
 	LabelID   string    `gorm:"column:label_id;type:varchar(191);primaryKey"`
 	Name      *string   `gorm:"column:name;type:text"`
 	SportType int       `gorm:"column:sport_type;not null"`
 	SportName *string   `gorm:"column:sport_name;type:varchar(191)"`
-	Date      time.Time `gorm:"column:date;type:datetime(6);not null;index:idx_activities_user_date,priority:2"`
+	Date      time.Time `gorm:"column:date;type:datetime(6);not null;index:idx_activities_user_date,priority:2;index:idx_rolling_activity_day,priority:2"`
 
 	DistanceM    *float64 `gorm:"column:distance_m"`
 	DurationS    *float64 `gorm:"column:duration_s"`

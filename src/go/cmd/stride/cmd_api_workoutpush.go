@@ -54,12 +54,18 @@ func (a workoutPushAdapter) PushStrengthWorkout(ctx context.Context, user string
 	return p.PushStrengthWorkout(ctx, user, w)
 }
 
-func (a workoutPushAdapter) DeleteScheduledWorkout(ctx context.Context, user, date, name string) (bool, error) {
+func (a workoutPushAdapter) WorkoutTargetAvailable(ctx context.Context, user, date, name string, targetOnly bool) (bool, error) {
 	p, _, err := a.build(ctx, user)
 	if err != nil {
 		return false, err
 	}
-	return p.DeleteScheduledWorkout(ctx, user, date, name)
+	reader, ok := p.(interface {
+		WorkoutTargetAvailable(context.Context, string, string, string, bool) (bool, error)
+	})
+	if !ok {
+		return false, nil
+	}
+	return reader.WorkoutTargetAvailable(ctx, user, date, name, targetOnly)
 }
 
 // DeleteWorkoutByID forwards the precise by-id deletion (Garmin) when the
@@ -79,3 +85,27 @@ func (a workoutPushAdapter) DeleteWorkoutByID(ctx context.Context, user, provide
 }
 
 var _ api.WorkoutPusher = workoutPushAdapter{}
+
+func (a workoutPushAdapter) ClearCustomWorkout(ctx context.Context, user string, prior *storage.ScheduledWorkout) (bool, error) {
+	p, info, err := a.build(ctx, user)
+	if err != nil {
+		return false, err
+	}
+	if prior.Provider == nil || *prior.Provider != info.Name || prior.Name == "" {
+		return false, nil
+	}
+	if info.Name != "coros" {
+		return false, nil
+	}
+	cleaner, ok := p.(interface {
+		ClearCustomWorkout(context.Context, string, string, string, string) (bool, error)
+	})
+	if !ok {
+		return false, nil
+	}
+	watchID := ""
+	if prior.ProviderWorkoutID != nil {
+		watchID = *prior.ProviderWorkoutID
+	}
+	return cleaner.ClearCustomWorkout(ctx, user, prior.Date, prior.Name, watchID)
+}

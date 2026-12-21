@@ -5,6 +5,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -83,8 +84,7 @@ func TestPushCustomWorkoutIdempotentReplaySupersedesPrior(t *testing.T) {
 	h, _, pusher, swstore := newCustomPushHarness(t)
 	pushed := int64(11)
 	pushDate := "2026-08-12"
-	swstore.prior = &storage.ScheduledWorkout{ID: pushed, Date: pushDate, Status: storage.ScheduledWorkoutStatusPushed}
-	swstore.priorWorkoutID = "w-custom"
+	pushedPriorFor(swstore, pushDate)
 
 	resp := h.postCustomPush(t, "u1", "w-custom", "")
 	if resp.Code != http.StatusOK {
@@ -168,5 +168,166 @@ func TestPushCustomWorkoutStrengthKindRoutesToStrengthPusher(t *testing.T) {
 	}
 	if pusher.strCalls != 1 {
 		t.Fatalf("strCalls = %d, want 1", pusher.strCalls)
+	}
+}
+
+func TestRePushAfterUnconfirmedRemovalDoesNotSupersede(t *testing.T) {
+	h, _, pusher, swstore := newCustomPushHarness(t)
+	pushedPriorFor(swstore, "2026-08-11")
+	pusher.deleteErr = errors.New("offline")
+	response := h.postCustomPush(t, "u1", "w-custom", "")
+	if response.Code != http.StatusConflict || pusher.runCalls != 0 || len(swstore.recorded) != 0 || swstore.prior.Status != storage.ScheduledWorkoutStatusPushed {
+		t.Fatalf("failed prior removal was treated as superseded: %d", response.Code)
+	}
+}
+
+func TestRePushRecoversAfterConfirmedRemoval(t *testing.T) {
+	for _, move := range []bool{false, true} {
+		h, _, device, rows := newCustomPushHarness(t)
+		pushedPriorFor(rows, "2026-08-12")
+		device.pushErr = errors.New("push failed")
+		if move {
+			r := h.postCustomMove(t, "u1", "w-custom", `{"date":"2026-08-15"}`)
+			got := decodeMoveBody(t, r)
+			if got.WatchSynced || got.Pushed {
+				t.Errorf("move claims obsolete push after failure")
+			}
+		} else if r := h.postCustomPush(t, "u1", "w-custom", ""); r.Code != http.StatusBadGateway {
+			t.Fatal(r.Code)
+		}
+		if rows.prior.Status != "skipped" {
+			t.Errorf("confirmed removal left %s", rows.prior.Status)
+		}
+		if move {
+			got := decodeMoveBody(t, h.postCustomMove(t, "u1", "w-custom", `{"date":"2026-08-15"}`))
+			if got.WatchSynced || got.Pushed || device.runCalls != 1 {
+				t.Error("repeated move misreported sync or duplicated a push")
+			}
+		}
+		device.absent = true
+		device.pushErr = nil
+		r := h.postCustomPush(t, "u1", "w-custom", "")
+		if r.Code != http.StatusOK || device.runCalls != 2 || len(rows.recorded) != 1 || rows.recorded[0].PriorID != nil {
+			t.Fatalf("retry %d calls %d records %d", r.Code, device.runCalls, len(rows.recorded))
+		}
+	}
+}
+
+func TestRePushLosingThePriorRowCannotSend(t *testing.T) {
+	h, _, device, rows := newCustomPushHarness(t)
+	pushedPriorFor(rows, "2026-08-12")
+	device.onDelete = func() { rows.prior = &storage.ScheduledWorkout{ID: 12, Date: "2026-08-12", Status: "pushed"} }
+	r := h.postCustomPush(t, "u1", "w-custom", "")
+	if r.Code != http.StatusConflict || device.runCalls != 0 || rows.prior.Status != "pushed" {
+		t.Fatal("stale removal published another pointer")
+	}
+}
+
+func TestCustomMoveUnknownPushStateIsNotSynced(t *testing.T) {
+	h, _, device, rows := newCustomPushHarness(t)
+	rows.lookupErr = errors.New("unavailable")
+	for _, date := range []string{"2026-08-12", "2026-08-15"} {
+		got := decodeMoveBody(t, h.postCustomMove(t, "u1", "w-custom", `{"date":"`+date+`"}`))
+		if got.WatchSynced || device.runCalls != 0 || got.Date != date {
+			t.Errorf("unknown watch state on %s", date)
+		}
+	}
+}
+
+func TestCustomWatchRemovalRequiresConfirmation(t *testing.T) {
+	for _, remove := range []bool{false, true} {
+		for _, confirmed := range []bool{false, true} {
+			h, _, device, rows := newCustomPushHarness(t)
+			rows.prior = pushedSwRow("w-custom", "coros", "17", "2026-08-12")
+			rows.priorWorkoutID = "w-custom"
+			device.absent = true
+			device.emptyDay = confirmed
+			if remove {
+				r := h.do(http.MethodDelete, "/api/users/me/custom-workouts/w-custom", h.bearer(t, "u1"))
+				if r.Code != http.StatusNoContent || device.runCalls != 0 {
+					t.Fatal(r.Code)
+				}
+			} else {
+				r := h.postCustomPush(t, "u1", "w-custom", "")
+				if confirmed && (r.Code != http.StatusOK || device.runCalls != 1 || len(rows.recorded) != 1) || !confirmed && (r.Code != http.StatusConflict || device.runCalls != 0) {
+					t.Errorf("empty=%v code=%d sends=%d", confirmed, r.Code, device.runCalls)
+				}
+			}
+			if (rows.prior.Status == storage.ScheduledWorkoutStatusSkipped) != confirmed {
+				t.Errorf("delete=%v empty=%v status=%s", remove, confirmed, rows.prior.Status)
+			}
+		}
+	}
+}
+
+func TestRePushRejectsUnidentifiedPrior(t *testing.T) {
+	h, _, device, rows := newCustomPushHarness(t)
+	pushedPriorFor(rows, "2026-08-12")
+	rows.prior.Name = ""
+	r := h.postCustomPush(t, "u1", "w-custom", "")
+	if r.Code != http.StatusConflict || device.runCalls != 0 || len(device.deleteCalls) != 0 {
+		t.Fatal("unknown prior was sent or deleted")
+	}
+}
+
+func TestCustomTargetNameNeverAuthorizesDeletion(t *testing.T) {
+	for _, mode := range []string{"first", "moved", "retry", "unknown"} {
+		t.Run(mode, func(t *testing.T) {
+			h, _, device, rows := newCustomPushHarness(t)
+			sends, deletes := 0, 0
+			if mode == "retry" {
+				pushedPriorFor(rows, "2026-08-12")
+				device.pushErr = errors.New("failed")
+				r := h.postCustomPush(t, "u1", "w-custom", "")
+				if r.Code != http.StatusBadGateway || rows.prior.Status != "skipped" || len(device.deleteCalls) != 1 {
+					t.Fatal("first attempt did not retire only the prior")
+				}
+				device.pushErr = nil
+				sends, deletes = 1, 1
+			}
+			if mode == "moved" {
+				pushedPriorFor(rows, "2026-08-11")
+			}
+			device.occupied = true
+			if mode == "unknown" {
+				device.deleteErr = errors.New("schedule unavailable")
+			}
+			r := h.postCustomPush(t, "u1", "w-custom", "")
+			if device.targetOnly != (mode != "moved") {
+				t.Errorf("unexpected target-only mode %t", device.targetOnly)
+			}
+			if r.Code != http.StatusConflict || device.runCalls != sends || len(device.deleteCalls) != deletes || len(rows.recorded) != 0 {
+				t.Errorf("status=%d sends=%d deletes=%v", r.Code, device.runCalls, device.deleteCalls)
+			}
+			if mode == "retry" {
+				device.occupied = false
+				next := h.postCustomPush(t, "u1", "w-custom", "")
+				if next.Code != http.StatusOK || len(device.deleteCalls) != 1 || device.runCalls != 2 || len(rows.recorded) != 1 {
+					t.Fatal("retry did not recover after resolving collision")
+				}
+			}
+			if mode == "moved" && rows.prior.Status != "pushed" {
+				t.Error("moved prior lost before target verified")
+			}
+		})
+	}
+}
+
+func TestCustomPushHistoryWithoutPendingDeletion(t *testing.T) {
+	for _, status := range []string{"completed", "skipped", "draft", "superseded", "unknown"} {
+		h, _, device, rows := newCustomPushHarness(t)
+		pushedPriorFor(rows, "2026-08-11")
+		rows.prior.Status = status
+		r := h.postCustomPush(t, "u1", "w-custom", "")
+		if len(device.deleteCalls) != 0 || rows.prior.Status != status {
+			t.Fatalf("%s: changed history", status)
+		}
+		if status == "unknown" {
+			if r.Code != http.StatusConflict || device.runCalls != 0 {
+				t.Fatal("unknown status allowed")
+			}
+		} else if r.Code != http.StatusOK || !device.targetOnly || device.runCalls != 1 || len(rows.recorded) != 1 || rows.recorded[0].PriorID != nil {
+			t.Fatalf("%s: expected read-only target check and one push", status)
+		}
 	}
 }

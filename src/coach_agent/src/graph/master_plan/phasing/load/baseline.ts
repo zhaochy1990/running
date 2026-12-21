@@ -74,7 +74,7 @@ export function buildWeeklySeries(activities: PhasingActivityInput[], asOf: stri
   const races: Array<{ date: string; km: number }> = [];
   for (const a of activities.filter(isRunLikeActivity)) {
     const km = (a.distanceM ?? 0) / 1000;
-    if (km < 0.5) continue;
+    if (km < 0.5 && !("labelId" in a && km > 0)) continue;
     const day = a.shanghaiDay;
     if (day >= asOf) continue;
     const wk = mondayOf(day);

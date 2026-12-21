@@ -28,8 +28,8 @@ const sumOf = (values: ReadonlyArray<number | null | undefined>): number | null 
 const restFact = (date: string): DayFact => ({ date, run: false, runMinutes: 0, loadPt: 0, key: false, quality: false });
 
 /** 实绩日：≥0.5km 的跑步活动算跑步，同日多条合计。 */
-function actualFact(date: string, activities: readonly PhasingActivityInput[]): DayFact {
-  const runs = activities.filter((activity) => isRunLikeActivity(activity) && (activity.distanceM ?? 0) / 1000 >= RUN_DAY_MIN_KM);
+export function actualFact(date: string, activities: readonly PhasingActivityInput[]): DayFact {
+  const runs = activities.filter((activity) => isRunLikeActivity(activity) && ((activity.distanceM ?? 0) / 1000 >= RUN_DAY_MIN_KM || "labelId" in activity));
   if (runs.length === 0) return restFact(date);
   return {
     date,
@@ -37,7 +37,11 @@ function actualFact(date: string, activities: readonly PhasingActivityInput[]): 
     runMinutes: sumOf(runs.map((activity) => (activity.durationS == null ? null : activity.durationS / 60))),
     loadPt: sumOf(runs.map((activity) => activity.strideDose)),
     key: runs.some((activity) => hasClass(activity, KEY_CLASSES)),
-    quality: runs.some((activity) => hasClass(activity, QUALITY_SESSION_CLASSES)),
+    quality: runs.some((activity) => hasClass(activity, QUALITY_SESSION_CLASSES))
+      ? true
+      : runs.some((a) => !["easy", "strides", "recovery", "long_easy"].includes(classOf(a) ?? ""))
+        ? null
+        : false,
   };
 }
 
@@ -88,7 +92,7 @@ export function boundaryBefore(args: {
   /** 截至 asOfDay 的活动（Provider 已按 shanghaiDay 归日）；缺省=实绩未知。 */
   activities?: readonly PhasingActivityInput[];
   /** 首周之前一周的存量周文档；无=null（未来日=未知）。 */
-  existingDoc?: WeeklyPlan | null;
+  existingDoc?: Pick<WeeklyPlan, "sessions"> | null;
   /** 存量周所处周的训练带（质量课判定用）；缺省=质量课属性未知。 */
   zones?: PaceZones | null;
 }): DayFact[] {
@@ -125,6 +129,6 @@ export function publishedWeekFacts(args: {
   return Array.from({ length: 7 }, (_, offset): DayFact => {
     const date = addDays(args.weekMonday, offset);
     const onDate = sessions.filter((session) => session.date === date);
-    return onDate.length > 0 ? plannedFact(date, onDate, args.zones ?? null) : (elapsedFact(date, args.asOfDay, activities) ?? unknownDay(date));
+    return elapsedFact(date, args.asOfDay, activities) ?? (onDate.length > 0 ? plannedFact(date, onDate, args.zones ?? null) : unknownDay(date));
   });
 }
