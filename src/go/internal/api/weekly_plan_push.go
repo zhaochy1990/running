@@ -44,7 +44,7 @@ type WorkoutPusher interface {
 	PushRunWorkout(ctx context.Context, user string, w provider.RunWorkout) (string, error)
 	// PushStrengthWorkout pushes a normalized strength workout.
 	PushStrengthWorkout(ctx context.Context, user string, w provider.StrengthWorkout) (string, error)
-	WorkoutTargetAvailable(ctx context.Context, user, date, name string) (bool, error)
+	WorkoutTargetAvailable(ctx context.Context, user, date, name string, firstPush bool) (bool, error)
 }
 
 // ScheduledWorkoutStore reads/writes scheduled_workout execution rows. Satisfied
@@ -437,12 +437,12 @@ func prepareWatchPush(ctx context.Context, pusher WorkoutPusher, store Scheduled
 		return nil, nil
 	}
 	if !pushed || prior.Date != workout.Date {
-		available, err := pusher.WorkoutTargetAvailable(ctx, user, workout.Date, workout.Name)
+		available, err := pusher.WorkoutTargetAvailable(ctx, user, workout.Date, workout.Name, prior == nil)
 		if err != nil {
 			return nil, &customWatchSyncError{status: http.StatusConflict, detail: "手表日程读取失败，请稍后再试"}
 		}
 		if !available {
-			return nil, &customWatchSyncError{status: http.StatusConflict, detail: "请核对手表同名课或改期"}
+			return nil, &customWatchSyncError{status: http.StatusConflict, detail: "请核对手表日程及同名课"}
 		}
 	}
 	if !pushed {

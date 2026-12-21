@@ -537,13 +537,127 @@ func TestWorkoutTargetIsReadOnlyAfterDeleting17(t *testing.T) {
 		if cleared != c.available || (cleared && err != nil) {
 			t.Errorf("unrelated programs=%s cleared=%v err=%v", programs, cleared, err)
 		}
-		ok, e := p.WorkoutTargetAvailable(context.Background(), testUID, "2026-05-04", "Easy")
+		ok, e := p.WorkoutTargetAvailable(context.Background(), testUID, "2026-05-04", "Easy", false)
 		if ok != c.available || (ok && e != nil) {
 			t.Fatalf("programs=%s available=%v err=%v", programs, ok, e)
 		}
 	}
 	entities, programs = "[]", "[]"
-	if ok, e := p.WorkoutTargetAvailable(context.Background(), testUID, "2026-05-04", "Easy"); !ok || e != nil || writes != 1 {
+	if ok, e := p.WorkoutTargetAvailable(context.Background(), testUID, "2026-05-04", "Easy", false); !ok || e != nil || writes != 1 {
 		t.Fatalf("empty=%v err=%v writes=%d", ok, e, writes)
+	}
+}
+
+func TestPushWorkoutCannotInferSuccessFromNextID(t *testing.T) {
+	for _, body := range []string{"null", "{}", `{"message":"unexpected"}`, `{"data":{"programs":[{"idInPlan":20}]}}`, `{"result":"0000","data":{"programs":[{"idInPlan":false}]}}`, `{"result":"0000","data":{"programs":"invalid"}}`} {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/training/exercise/query", func(w http.ResponseWriter, r *http.Request) {
+			writeEnvelope(w, resultSuccess, `[{"id":5001,"name":"T1262","sportType":4,"targetType":3,"targetValue":12,"userId":0}]`)
+		})
+		mux.HandleFunc("/training/schedule/query", func(w http.ResponseWriter, r *http.Request) {
+			writeEnvelope(w, resultSuccess, `{"id":"P","maxIdInPlan":19,"pbVersion":2}`)
+		})
+		mux.HandleFunc("/training/program/calculate", func(w http.ResponseWriter, r *http.Request) { writeEnvelope(w, resultSuccess, `{}`) })
+		mux.HandleFunc("/training/schedule/update", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) })
+		p := newTestProvider(t, mux, newFakeWriter())
+		if id, err := p.PushRunWorkout(context.Background(), testUID, easyRun10km()); err == nil || id != "" {
+			t.Errorf("run ack=%s returned id=%q", body, id)
+		}
+		if id, err := p.PushStrengthWorkout(context.Background(), testUID, strengthWorkout()); err == nil || id != "" {
+			t.Errorf("strength ack=%s returned id=%q", body, id)
+		}
+	}
+}
+
+func TestUnknownRemovalNeedsFreshMatchingSchedule(t *testing.T) {
+	const original = `{"id":"P","entities":[{"id":"A","idInPlan":17,"happenDay":"20260504"}],"programs":[{"idInPlan":17,"name":"[STRIDE] Easy"}]}`
+	const other = `{"id":"P","entities":[{"id":"B","idInPlan":19,"happenDay":"20260504"}],"programs":[{"idInPlan":19,"name":"[STRIDE] Easy"}]}`
+	const empty = `{"id":"P","entities":[],"programs":[]}`
+	queries, writes := 0, 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/training/schedule/query", func(w http.ResponseWriter, r *http.Request) {
+		queries++
+		switch queries {
+		case 1:
+			writeEnvelope(w, resultSuccess, original)
+		case 2:
+			_, _ = w.Write([]byte(`{"data":` + empty + `}`))
+		case 3:
+			writeEnvelope(w, resultSuccess, other)
+		case 4:
+			writeEnvelope(w, resultSuccess, empty)
+		default:
+			t.Error("extra read")
+		}
+	})
+	mux.HandleFunc("/training/schedule/update", func(w http.ResponseWriter, r *http.Request) { writes++; _, _ = w.Write([]byte("null")) })
+	p := newTestProvider(t, mux, newFakeWriter())
+	for i := 1; i <= 4; i++ {
+		cleared, err := p.ClearCustomWorkout(context.Background(), testUID, "2026-05-04", "Easy", "17")
+		if cleared != (i == 4) || queries != i || writes != 1 || (i <= 2 && err == nil) || (i == 4 && err != nil) {
+			t.Fatalf("step=%d cleared=%t queries=%d writes=%d err=%v", i, cleared, queries, writes, err)
+		}
+	}
+}
+
+func TestPushRequiresScheduleCounter(t *testing.T) {
+	for _, data := range []string{`{}`, `{"id":"P","entities":[],"programs":[]}`, `{"entities":[],"programs":[],"maxIdInPlan":null}`, `{"entities":[{}],"programs":[]}`, `{"maxIdInPlan":-1}`, `{"maxIdInPlan":"bad"}`, `{"maxIdInPlan":1.5}`} {
+		p := newTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/training/schedule/query" {
+				t.Errorf("invalid counter reached %s", r.URL.Path)
+			}
+			writeEnvelope(w, resultSuccess, data)
+		}), newFakeWriter())
+		if id, err := p.PushRunWorkout(context.Background(), testUID, easyRun10km()); err == nil || id != "" {
+			t.Errorf("invalid counter produced %q", id)
+		}
+	}
+}
+
+func TestFirstPushChecksOnlyTheTargetDay(t *testing.T) {
+	for _, tc := range []struct {
+		name, data string
+		available  bool
+	}{
+		{"empty", `{"entities":[],"programs":[]}`, true},
+		{"personal", `{"entities":[{"idInPlan":"7","happenDay":"20260504"}],"programs":[{"idInPlan":7,"name":"Easy"}]}`, true},
+		{"strength", `{"entities":[{"idInPlan":7,"happenDay":20260504}],"programs":[{"idInPlan":7,"name":"[STRIDE] Strength","sportType":4}]}`, true},
+		{"unused", `{"id":"P","entities":[],"programs":[{"idInPlan":7,"name":"Other"}]}`, true},
+		{"otherDay", `{"id":"P","entities":[{"idInPlan":7,"happenDay":"20260505"}],"programs":[{"idInPlan":7,"name":"[STRIDE] Easy"}]}`, true},
+		{"pullFixtureOtherDay", scheduleFixture, true},
+		{"conflict", `{"entities":[{"idInPlan":7,"happenDay":"20260504"}],"programs":[{"idInPlan":7,"name":"[STRIDE] Easy · HR ≤155"}]}`, false},
+		{"orphan", `{"entities":[{"idInPlan":7,"happenDay":"20260504"}],"programs":[]}`, false},
+		{"unknownDay", `{"entities":[{"idInPlan":7,"happenDay":"?"}],"programs":[{"idInPlan":7,"name":"Other"}]}`, false},
+		{"missingArrays", `{}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/training/schedule/query", func(w http.ResponseWriter, r *http.Request) { writeEnvelope(w, resultSuccess, tc.data) })
+			mux.HandleFunc("/training/schedule/update", func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected mutation") })
+			p := newTestProvider(t, mux, newFakeWriter())
+			ok, err := p.WorkoutTargetAvailable(context.Background(), testUID, "2026-05-04", "Easy", true)
+			if ok != tc.available || ok && err != nil {
+				t.Errorf("available=%t err=%v", ok, err)
+			}
+			if retry, _ := p.WorkoutTargetAvailable(context.Background(), testUID, "2026-05-04", "Easy", false); retry {
+				t.Error("retry accepted incomplete schedule")
+			}
+			if clear, _ := p.ClearCustomWorkout(context.Background(), testUID, "2026-05-04", "Easy", "17"); clear {
+				t.Error("incomplete query allowed prior removal")
+			}
+		})
+	}
+}
+
+func TestNewEmptyCalendarWithoutPlanID(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/training/schedule/query", func(w http.ResponseWriter, r *http.Request) {
+		writeEnvelope(w, resultSuccess, `{"entities":[],"programs":[]}`)
+	})
+	mux.HandleFunc("/training/program/calculate", func(w http.ResponseWriter, r *http.Request) { writeEnvelope(w, resultSuccess, `{}`) })
+	mux.HandleFunc("/training/schedule/update", func(w http.ResponseWriter, r *http.Request) { writeEnvelope(w, resultSuccess, `{}`) })
+	p := newTestProvider(t, mux, newFakeWriter())
+	if id, err := p.PushRunWorkout(context.Background(), testUID, easyRun10km()); err != nil || id != "1" {
+		t.Fatalf("id=%q err=%v", id, err)
 	}
 }

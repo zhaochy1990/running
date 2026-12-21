@@ -183,3 +183,61 @@ func TestDeleteScheduledWorkoutBody(t *testing.T) {
 		t.Errorf("pbVersion = %v", gotBody["pbVersion"])
 	}
 }
+
+func TestScheduleRequiresExplicitAcknowledgement(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		ok         bool
+	}{
+		{"empty", "", false}, {"null", "null", false}, {"emptyObject", "{}", false}, {"message", `{"message":"unexpected"}`, false},
+		{"missingCode", `{"data":{"id":"P","entities":[],"programs":[]}}`, false},
+		{"failure", `{"result":"9999","data":{}}`, false}, {"conflict", `{"result":"0000","apiCode":"9999","data":{}}`, false},
+		{"noData", `{"result":"0000"}`, false}, {"invalidData", `{"result":"0000","data":[]}`, false}, {"nullData", `{"result":"0000","data":null}`, false},
+		{"badCode", `{"result":0,"data":{}}`, false}, {"result", `{"result":"0000","data":{}}`, true}, {"apiCode", `{"apiCode":"0000","data":{}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var writes atomic.Int32
+			c := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/training/schedule/update" {
+					writes.Add(1)
+				}
+				_, _ = w.Write([]byte(tc.body))
+			}), credsWithToken("local"), nil)
+			ctx := context.Background()
+			_, query := c.QuerySchedule(ctx, "20261221", "20261221")
+			_, remove := c.DeleteScheduledWorkout(ctx, map[string]any{"idInPlan": 17}, "P")
+			_, add := c.UpdateSchedule(ctx, nil, nil, nil, 2)
+			for op, err := range map[string]error{"query": query, "delete": remove, "add": add} {
+				if (err == nil) != tc.ok {
+					t.Errorf("%s confirmed=%v", op, err == nil)
+				}
+			}
+			if writes.Load() != 2 {
+				t.Errorf("writes=%d", writes.Load())
+			}
+		})
+	}
+}
+
+func TestScheduleWriteDoesNotReplayAmbiguousResponse(t *testing.T) {
+	for _, status := range []int{200, 307, 429, 502} {
+		var calls atomic.Int32
+		c := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				if status == 307 {
+					w.Header().Set("Location", "/redirect")
+				}
+				if status == 200 {
+					w.Header().Set("Content-Length", "300")
+				}
+				w.WriteHeader(status)
+				return
+			}
+			writeEnvelope(w, resultSuccess, `{}`)
+		}), credsWithToken("local"), nil)
+		_, err := c.UpdateSchedule(context.Background(), nil, nil, nil, 2)
+		if err == nil || calls.Load() != 1 {
+			t.Errorf("status=%d attempts=%d confirmed=%v", status, calls.Load(), err == nil)
+		}
+	}
+}

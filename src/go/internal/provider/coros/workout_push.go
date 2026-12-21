@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/zhaochy1990/stride/internal/provider"
 )
@@ -162,7 +163,7 @@ func (p *Provider) ClearCustomWorkout(ctx context.Context, user, date, name, wat
 	if err != nil {
 		return false, err
 	}
-	entity, confirmed := sched.match(day, name, watchID)
+	entity, confirmed := sched.match(day, name, watchID, false)
 	if entity == nil {
 		return confirmed, nil
 	}
@@ -170,7 +171,7 @@ func (p *Provider) ClearCustomWorkout(ctx context.Context, user, date, name, wat
 	return err == nil, err
 }
 
-func (p *Provider) WorkoutTargetAvailable(ctx context.Context, user, date, name string) (bool, error) {
+func (p *Provider) WorkoutTargetAvailable(ctx context.Context, user, date, name string, firstPush bool) (bool, error) {
 	client, err := p.clientFor(ctx, user)
 	if err != nil {
 		return false, err
@@ -180,7 +181,7 @@ func (p *Provider) WorkoutTargetAvailable(ctx context.Context, user, date, name 
 	if err != nil {
 		return false, err
 	}
-	_, available := sched.match(day, name, "")
+	_, available := sched.match(day, name, "", firstPush)
 	return available, nil
 }
 
@@ -195,8 +196,8 @@ func scheduleID(raw any) string {
 	}
 }
 
-func (s workoutDay) match(day, name, watchID string) (map[string]any, bool) {
-	if s.Entities == nil || s.Programs == nil || scheduleID(s.PlanID) == "" || strings.TrimSpace(name) == "" {
+func (s workoutDay) match(day, name, watchID string, firstPush bool) (map[string]any, bool) {
+	if s.Entities == nil || s.Programs == nil || (!firstPush && scheduleID(s.PlanID) == "") || strings.TrimSpace(name) == "" {
 		return nil, false
 	}
 	name = provider.ApplyStrideWorkoutPrefix(name)
@@ -212,9 +213,18 @@ func (s workoutDay) match(day, name, watchID string) (map[string]any, bool) {
 	var match map[string]any
 	sameName := false
 	for _, entity := range s.Entities {
+		if firstPush {
+			date, err := time.Parse(time.DateOnly, corosDateToISO(scheduleID(entity["happenDay"])))
+			if err != nil {
+				return nil, false
+			}
+			if date.Format("20060102") != day {
+				continue
+			}
+		}
 		id := scheduleID(entity["idInPlan"])
 		title, known := names[id]
-		if !known || scheduleID(entity["happenDay"]) != day || (watchID != "" && id != watchID && scheduleID(entity["planProgramId"]) == watchID) {
+		if !known || (!firstPush && scheduleID(entity["happenDay"]) != day) || (watchID != "" && id != watchID && scheduleID(entity["planProgramId"]) == watchID) {
 			return nil, false
 		}
 		delete(names, id)
@@ -227,7 +237,7 @@ func (s workoutDay) match(day, name, watchID string) (map[string]any, bool) {
 		}
 		sameName = sameName || same
 	}
-	if len(names) != 0 {
+	if !firstPush && len(names) != 0 {
 		return nil, false
 	}
 	return match, match != nil || !sameName

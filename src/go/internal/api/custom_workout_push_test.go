@@ -293,6 +293,9 @@ func TestCustomTargetNameNeverAuthorizesDeletion(t *testing.T) {
 				device.deleteErr = errors.New("schedule unavailable")
 			}
 			r := h.postCustomPush(t, "u1", "w-custom", "")
+			if device.firstPush != (rows.prior == nil) {
+				t.Errorf("unexpected first push mode %t", device.firstPush)
+			}
 			if r.Code != http.StatusConflict || device.runCalls != sends || len(device.deleteCalls) != deletes || len(rows.recorded) != 0 {
 				t.Errorf("status=%d sends=%d deletes=%v", r.Code, device.runCalls, device.deleteCalls)
 			}
