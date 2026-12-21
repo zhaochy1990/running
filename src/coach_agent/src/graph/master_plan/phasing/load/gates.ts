@@ -34,6 +34,7 @@ export function validateLoad(
   distance: "FM" | "HM" = "FM",
   /** 按能力换算的长跑公里上限（devops#1054）；缺省=只受距离封顶。 */
   longRunMaxKm?: number,
+  returnSeed = false,
 ): LoadCheck[] {
   const hm = distance === "HM";
   const checks: LoadCheck[] = [];
@@ -49,7 +50,7 @@ export function validateLoad(
   const factNote = historyWeeks > 0 ? `；历史${historyWeeks}周为事实只作上下文` : "";
 
   // 门 1a/1b：ACWR ≤1.3 与单周尖峰 ≤1.5×4 周均值（滚动含赛前实际周）
-  const roll4 = (i: number) => [...actual4, ...km.slice(0, i)].slice(-4);
+  const roll4 = (i: number) => [...actual4, ...km.slice(returnSeed ? historyWeeks : 0, i)].slice(-4);
   const acwrBad: number[] = [];
   const spikeBad: number[] = [];
   for (let i = 0; i < km.length; i++) {
@@ -97,7 +98,7 @@ export function validateLoad(
     const phase = phaseAt(w.week);
     const band = bandOf(intent, phase);
     if (!band) continue;
-    const rollMean = mean([...actual4, ...km.slice(0, i)].slice(-4));
+    const rollMean = mean([...actual4, ...km.slice(returnSeed ? historyWeeks : 0, i)].slice(-4));
     const capSuppressed = w.km <= 1.3 * rollMean + TOLERANCE_KM;
     const rampingIn = i > 0 && w.km >= km[i - 1]! - TOLERANCE_KM;
     if (w.km > band.weekly_km_max + 2 || (w.km < band.weekly_km_min - 2 && !rampingIn && !capSuppressed)) {

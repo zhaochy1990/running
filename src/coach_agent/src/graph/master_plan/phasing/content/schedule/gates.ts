@@ -29,7 +29,7 @@ export interface GateInput {
   /** 离赛周数（本周=1，赛前一周=2；final_quality P7 动态下限用）。 */
   weeksToRace?: number | null;
   /** 上周日（批界前的已知边界日）是否含质量课——P2 跨周判定（devops#1043）。 */
-  previousDayQuality?: boolean;
+  previousDayQuality?: boolean | null;
   /**
    * 用户可用度（devops#1043 可跑日 → P8；devops#1054 双练许可 → P5、日内时窗 →
    * P9）；缺省=未声明（可跑日未知时 P8 不判、不受时窗限制）。
@@ -94,7 +94,7 @@ export function scheduleGates(input: GateInput): ScheduleCheck[] {
     .map((d) => (new Date(`${d.date}T00:00:00Z`).getUTCDay() + 6) % 7)
     .sort((a, b) => a - b);
   const adjacent = qualityWds.filter((wd, i) => i > 0 && wd - qualityWds[i - 1]! === 1);
-  const crossWeekAdjacent = input.previousDayQuality === true && raceDate == null && qualityWds.includes(0);
+  const crossWeekAdjacent = (input.previousDayQuality === null || (input.previousDayQuality === true && raceDate == null)) && qualityWds.includes(0);
   checks.push({
     id: "P2 质量课不相邻",
     pass: adjacent.length === 0 && !crossWeekAdjacent,

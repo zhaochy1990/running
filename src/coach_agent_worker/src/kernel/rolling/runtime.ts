@@ -7,6 +7,7 @@ import {
   type RollingOutcome,
   type RollingProjectionInput,
   runRollingProjection,
+  storedWeeklyDocOf,
 } from "@stride/coach-agent";
 import type { RollingMasterInput, WeeklyPlan } from "@stride/contract";
 import {
@@ -23,8 +24,9 @@ import {
 
 export type RollingRun = (deps: RollingDeps, input: RollingProjectionInput) => Promise<RollingOutcome>;
 
-export function observedRollingDeps(deps: RollingHandlerDeps, stages: StageHeartbeats, userId: string): RollingDeps {
+export function observedRollingDeps(deps: RollingHandlerDeps, stages: StageHeartbeats, userId: string, strictBoundary = false): RollingDeps {
   const observedProvider: MasterPlanContextProvider = {
+    ...(deps.contextProvider.loadRollingFacts ? { loadRollingFacts: deps.contextProvider.loadRollingFacts.bind(deps.contextProvider) } : {}),
     loadSnapshot: async (providerUserId, asOf) => {
       await stages.report(STAGE_L1_START);
       const snapshot = await deps.contextProvider.loadSnapshot(providerUserId, asOf);
@@ -50,7 +52,11 @@ export function observedRollingDeps(deps: RollingHandlerDeps, stages: StageHeart
   return {
     contextProvider: observedProvider,
     models: observedModels,
-    existingWeeklyDoc: (weekStart) => boundaryDocOf(deps.weeklyDocs, userId, weekStart),
+    existingWeeklyDoc: async (weekStart) => {
+      if (!strictBoundary) return boundaryDocOf(deps.weeklyDocs, userId, weekStart);
+      const raw = await deps.weeklyDocs.getWeeklyPlan(userId, weekStart);
+      return raw === null ? null : storedWeeklyDocOf(raw, weekStart);
+    },
   };
 }
 

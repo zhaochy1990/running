@@ -36,7 +36,7 @@ export function isRunningActivity(activity: ActivityClassificationInput): boolea
  */
 export function isRunLikeActivity(activity: { name?: string | null; sport?: string | null; sportName?: string | null; distanceM?: number | null }): boolean {
   return activity.sport != null || activity.sportName != null
-    ? activity.sport!.toLowerCase().startsWith("run") === true || activity.sportName!.toLowerCase().includes("run") === true
+    ? activity.sport?.toLowerCase().startsWith("run") === true || activity.sportName?.toLowerCase().includes("run") === true
     : (activity.distanceM ?? 0) > 2000;
 }
 

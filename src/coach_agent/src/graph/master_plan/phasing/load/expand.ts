@@ -76,6 +76,8 @@ export type {
 } from "@stride/contract";
 
 export interface LoadInput {
+  returnSeed?: boolean;
+  rolling?: boolean;
   distance?: "FM" | "HM";
   raceDate?: string;
   raceEasyPaceSKm?: number;
@@ -217,7 +219,7 @@ export function expandLoad(input: LoadInput): { weeks: LoadWeek[]; blocks: LoadB
       blockId++;
       blockPendingCut = false;
     }
-    const prev4 = [...actual4, ...weeks.map((x) => x.km)].slice(-4);
+    const prev4 = [...actual4, ...weeks.slice(input.returnSeed ? historyKm?.length : 0).map((x) => x.km)].slice(-4);
     const rollMean = prev4.reduce((s, x) => s + x, 0) / Math.max(1, prev4.length);
 
     let km: number;
@@ -298,6 +300,7 @@ export function expandLoad(input: LoadInput): { weeks: LoadWeek[]; blocks: LoadB
               : km >= Q_BUILD_KM
                 ? 2
                 : 1;
+    if (input.rolling && historyKm && w <= historyKm.length) lr = null;
     weeks.push({ week: w, canonical: p.canonical, block: blockId, role, km: r1(km), lr, q });
     if (absorb) blockPendingCut = true;
   }
@@ -377,6 +380,7 @@ export function buildLoadPlan(input: LoadInput): LoadPlan {
     input.historyKm?.length ?? 0,
     input.distance,
     input.longRunMaxKm,
+    input.returnSeed,
   );
   return {
     weeks,

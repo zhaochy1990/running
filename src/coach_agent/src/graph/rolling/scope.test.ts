@@ -5,6 +5,7 @@ import { masterPlanToContent } from "../../agents/training/content.js";
 import { FrozenMasterPlanContextProvider } from "../master_plan/context.js";
 import { projectZones } from "../master_plan/phasing/content/project.js";
 import { createAssessmentSnapshot, createTestCompletedOutcomeV3, createTestWeeklyPlanDoc } from "../master_plan/testFixtures.js";
+import { type RollingFacts, verifyRollingFacts } from "./facts.js";
 import { prePlanSeedKm, runRollingProjection } from "./projection.js";
 import { mondayOfWeek, type RollingProjectionScope, scopedPublishableDocs, scopedRollingWindow, weekIndexAt } from "./scope.js";
 import { fromStoredContent } from "./storedContent.js";
@@ -98,7 +99,27 @@ function deterministicDeps(existingWeeklyDoc?: (weekStart: string) => Promise<We
   return {
     modelCalls,
     deps: {
-      contextProvider: new FrozenMasterPlanContextProvider(createAssessmentSnapshot(), stableActivities()),
+      contextProvider: Object.assign(new FrozenMasterPlanContextProvider(createAssessmentSnapshot(), stableActivities()), {
+        async loadRollingFacts(_id: string, start: string, end: string): Promise<RollingFacts> {
+          const activities = stableActivities()
+            .filter((a) => a.shanghaiDay >= start && a.shanghaiDay <= end)
+            .map((a) => ({ ...a, labelId: a.shanghaiDay, date: new Date(a.shanghaiDay), strideDose: 66 }));
+          const loads = Array.from({ length: 35 }, (_, i) => {
+            const date = addDays(end, -i);
+            const run = activities.some((a) => a.shanghaiDay === date);
+            return {
+              date,
+              trainingDose: run ? 66 : 0,
+              coverageStatus: run ? "complete" : "rest_confirmed",
+              acuteLoad: 74,
+              chronicLoad: 68,
+              form: -6,
+              loadRatio: 1.09,
+            };
+          });
+          return { activities, loads };
+        },
+      }),
       models: {
         phasingModel: {
           invoke: async () => {
@@ -193,7 +214,7 @@ test("a target-only scope solves the next block for verification but opens only 
   const args = { planStartMonday: START_DATE, totalWeeks: TOTAL_WEEKS, ...blockOf(skeleton) };
   const target: RollingProjectionScope = {
     kind: "target_only",
-    day: "2026-10-28",
+    day: "2026-11-01",
     earliestDate: "2026-11-02",
     weekStarts: ["2026-11-02"],
     targets: ["2026-11-02"],
@@ -408,7 +429,7 @@ test("an omittable residual week is left out when nothing publishable remains in
   assert.match(conflict.failedChecks[0]?.detail ?? "", /第 13 周/);
 });
 
-test("a residual week that keeps a publishable session is delivered even when omittable", async () => {
+test("an isolated Sunday LR cannot satisfy the remaining weekly volume and quality quota", async () => {
   const { master } = storedPlan(["thursday", "saturday"]);
   const run = deterministicDeps();
   const scope = scopeOf({
@@ -423,10 +444,9 @@ test("a residual week that keeps a publishable session is delivered even when om
   if (outcome.decision !== "completed") return;
   assert.deepEqual(
     outcome.weeklyDocs.map((doc) => doc.week_index),
-    [13, 14],
+    [14],
   );
-  assert.equal(outcome.omittedWeeks, undefined);
-  assert.deepEqual(runDates(must(outcome.weeklyDocs[0], "residual week doc")), ["2026-11-08"]);
+  assert.deepEqual(outcome.omittedWeeks, ["2026-11-02"]);
 });
 
 test("a target-only request verifies the next block and publishes exactly the requested week", async () => {
@@ -434,7 +454,7 @@ test("a target-only request verifies the next block and publishes exactly the re
   const run = deterministicDeps();
   const target: RollingProjectionScope = {
     kind: "target_only",
-    day: "2026-10-28",
+    day: "2026-11-01",
     earliestDate: "2026-11-02",
     weekStarts: ["2026-11-02"],
     targets: ["2026-11-02"],
@@ -459,7 +479,7 @@ test("a target-only request verifies the next block and publishes exactly the re
   );
   assert.equal(outcome.audit.summary.fail, 0);
 
-  const block = await runScoped(master, deterministicDeps().deps, scopeOf());
+  const block = await runScoped(master, deterministicDeps().deps, scopeOf({ day: target.day, earliestDate: target.earliestDate }));
   if (block.decision !== "completed") {
     assert.fail(JSON.stringify(block));
     return;
@@ -473,7 +493,7 @@ test("a target-only request whose week is already effective has nothing to publi
   const run = deterministicDeps();
   const outcome = await runScoped(master, run.deps, {
     kind: "target_only",
-    day: "2026-10-28",
+    day: "2026-11-01",
     earliestDate: "2026-11-02",
     weekStarts: ["2026-11-02"],
     targets: ["2026-11-02"],
@@ -511,4 +531,64 @@ test("the boundary before a frozen week reads the published previous week once",
     outcome.weeklyDocs.map((doc) => doc.week_index),
     [13],
   );
+});
+
+test("D03a missing, assumed or stale daily evidence stops before generation", async () => {
+  for (const status of ["unknown", "partial", "rest_assumed", "stale"]) {
+    const { master } = storedPlan();
+    const { deps, modelCalls } = deterministicDeps();
+    const provider = deps.contextProvider;
+    const read = provider.loadRollingFacts;
+    provider.loadRollingFacts = async (...args) => {
+      const f = await read(...args);
+      if (status === "stale") f.loads = f.loads.slice(-1);
+      else f.loads[0]!.coverageStatus = status;
+      return f;
+    };
+    const outcome = await runScoped(master, deps, scopeOf());
+    assert.ok(outcome.decision === "infeasible" && outcome.failedChecks[0]?.id === "rolling_evidence_missing");
+    assert.deepEqual(modelCalls, []);
+  }
+});
+test("D03b a Saturday quality run excludes Sunday LR and delivers the verified next week", async () => {
+  const { master } = storedPlan();
+  const { deps } = deterministicDeps();
+  const read = deps.contextProvider.loadRollingFacts;
+  deps.contextProvider.loadRollingFacts = async (...args) => {
+    const f = await read(...args);
+    f.activities.at(-1)!.strideSessionClass = "quality";
+    return f;
+  };
+  const outcome = await runScoped(
+    master,
+    deps,
+    scopeOf({
+      day: "2026-11-07",
+      earliestDate: "2026-11-08",
+      weekStarts: ["2026-11-02", "2026-11-09"],
+      targets: ["2026-11-02", "2026-11-09"],
+      omittable: ["2026-11-02"],
+    }),
+  );
+  assert.equal(outcome.decision, "completed", JSON.stringify(outcome).slice(0, 500));
+  if (outcome.decision === "completed")
+    assert.deepEqual(
+      outcome.weeklyDocs.map((d) => d.week_index),
+      [14],
+    );
+});
+test("D19 late second run replays the entire day once and duplicates do not count", async () => {
+  const day = "2026-10-28";
+  const facts = await deterministicDeps().deps.contextProvider.loadRollingFacts("u", "2026-09-01", day);
+  const a = facts.activities.at(-1)!;
+  a.strideDose = 40;
+  a.loadCoverage = "complete";
+  facts.loads[0]!.trainingDose = 40;
+  facts.loads[1]!.acuteLoad = 60;
+  facts.loads[1]!.chronicLoad = 50;
+  facts.activities.push(a, { ...a, labelId: "second", strideDose: 100 });
+  const result = verifyRollingFacts(facts, day + "T10:00:00+08:00");
+  assert.ok(result.pmc);
+  assert.equal(Math.round((result.pmc.acute / result.pmc.chronic) * 100), 136);
+  assert.equal(result.runs.length, 4);
 });

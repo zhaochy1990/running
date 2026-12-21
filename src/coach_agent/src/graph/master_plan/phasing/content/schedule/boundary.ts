@@ -29,7 +29,7 @@ const restFact = (date: string): DayFact => ({ date, run: false, runMinutes: 0, 
 
 /** 实绩日：≥0.5km 的跑步活动算跑步，同日多条合计。 */
 function actualFact(date: string, activities: readonly PhasingActivityInput[]): DayFact {
-  const runs = activities.filter((activity) => isRunLikeActivity(activity) && (activity.distanceM ?? 0) / 1000 >= RUN_DAY_MIN_KM);
+  const runs = activities.filter((activity) => isRunLikeActivity(activity) && ((activity.distanceM ?? 0) / 1000 >= RUN_DAY_MIN_KM || "labelId" in activity));
   if (runs.length === 0) return restFact(date);
   return {
     date,
@@ -37,7 +37,11 @@ function actualFact(date: string, activities: readonly PhasingActivityInput[]): 
     runMinutes: sumOf(runs.map((activity) => (activity.durationS == null ? null : activity.durationS / 60))),
     loadPt: sumOf(runs.map((activity) => activity.strideDose)),
     key: runs.some((activity) => hasClass(activity, KEY_CLASSES)),
-    quality: runs.some((activity) => hasClass(activity, QUALITY_SESSION_CLASSES)),
+    quality: runs.some((activity) => hasClass(activity, QUALITY_SESSION_CLASSES))
+      ? true
+      : runs.some((a) => !["easy", "strides", "recovery", "long_easy"].includes(classOf(a) ?? ""))
+        ? null
+        : false,
   };
 }
 
@@ -125,6 +129,6 @@ export function publishedWeekFacts(args: {
   return Array.from({ length: 7 }, (_, offset): DayFact => {
     const date = addDays(args.weekMonday, offset);
     const onDate = sessions.filter((session) => session.date === date);
-    return onDate.length > 0 ? plannedFact(date, onDate, args.zones ?? null) : (elapsedFact(date, args.asOfDay, activities) ?? unknownDay(date));
+    return elapsedFact(date, args.asOfDay, activities) ?? (onDate.length > 0 ? plannedFact(date, onDate, args.zones ?? null) : unknownDay(date));
   });
 }

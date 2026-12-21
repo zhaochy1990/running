@@ -176,6 +176,13 @@ function bagValidationInput(bag: WeekBag, row: ContentWeekRow, input: ContentGen
       // 常规周取落位带全并集 [30,90]min（最终带按位置定——声明带只是落位倾向，
       // 可行性取两带并集防课包阶段与排位实际容量劈叉；终值由排位后终检钉）
       if (row.role === "race") return [0, kmOfMin(E_DURATION_INTERVAL_BAND[1])] as [number, number];
+      if (row.rolling) {
+        const windows = input.availability?.windowMinutes;
+        const available = row.remainingDays ?? input.availability?.availableWeekdays ?? [0, 1, 2, 3, 4, 5, 6];
+        const cap = row.role === "taper" || isRegeneration(row) ? E_DURATION_INTERVAL_BAND[1] : E_DURATION_NORMAL_BAND[1];
+        const time = windows ? Math.max(0, ...available.map((d) => windows[d] ?? 0)) : cap;
+        return [kmOfMin(E_DURATION_INTERVAL_BAND[0]), kmOfMin(Math.min(time, cap))] as [number, number];
+      }
       return [kmOfMin(E_DURATION_INTERVAL_BAND[0]), kmOfMin(E_DURATION_NORMAL_BAND[1])] as [number, number];
     });
   return {
@@ -274,8 +281,7 @@ function runSchedule(
   });
   const bagViolations = bagChecks.flatMap((weekChecks, i) => weekChecks.filter((c) => !c.pass).map((c) => `第${bags[i]!.week}周 ${c.id}：${c.detail}`));
   const scheduled = scheduleWeeks(bags, scheduleContextOf(input, coefficients, pmcSeed, templatePath));
-  if (!scheduled.ok)
-    return { violations: [...bagViolations, ...scheduled.failures], scheduleFailures: scheduled.failures, conflicts: scheduled.conflicts };
+  if (!scheduled.ok) return { violations: [...bagViolations, ...scheduled.failures], scheduleFailures: scheduled.failures, conflicts: scheduled.conflicts };
 
   const weeks = scheduled.weeks.map(({ week, sessions }) => ({ week, sessions }));
   const finalChecks = finalValidation(weeks, input, templatePath);
@@ -333,6 +339,15 @@ function assertInput(input: ContentGeneratorInput): void {
  * 课包校验+排位门+落位终检；重试耗尽或调用异常落模板兜底（source 供调用方
  * 观测兜底率）。
  */
+export class WeekCapacityError extends Error {
+  constructor(
+    readonly ceilings: Map<number, number>,
+    detail: string,
+  ) {
+    super(detail);
+  }
+}
+
 export async function generateWeekContent(
   input: ContentGeneratorInput,
   model: ContentModel,
@@ -381,13 +396,20 @@ export async function generateWeekContent(
   } catch (error) {
     throw new Error(`L4 兜底构造失败（输入超出 L3 缺省包络）：${error instanceof Error ? error.message : String(error)}`);
   }
+  const ceilings = new Map<number, number>();
+  let capacityOnly = true;
   const bagViolations = bags.flatMap((bag) => {
     const row = input.rows.find((r) => r.week === bag.week)!;
     return validateWeekBag(bag, row, input)
       .filter((c) => !c.pass)
-      .map((c) => `第${bag.week}周 ${c.id}：${c.detail}`);
+      .map((c) => {
+        if (row.rolling && row.role !== "race" && c.capacityKm != null && c.capacityKm > 0) ceilings.set(row.week, Math.floor(c.capacityKm * 10) / 10);
+        else capacityOnly = false;
+        return `第${bag.week}周 ${c.id}：${c.detail}`;
+      });
   });
   if (bagViolations.length > 0) {
+    if (capacityOnly && ceilings.size > 0) throw new WeekCapacityError(ceilings, bagViolations.join(";"));
     if (lastConflicts.length > 0) throw new Error(`L4 结构性无解（用户可用度与课包冲突）：${lastConflicts.join(";")}`);
     const daysShort = daysShortConflictOf(bags, input);
     if (daysShort != null) throw new Error(`L4 结构性无解（用户可用度与课包冲突）：${daysShort}`);

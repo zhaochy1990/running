@@ -314,7 +314,7 @@ export class MySqlDataProvider implements DataProvider {
               a.distance_m, a.duration_s, a.avg_pace_s_km, a.best_km_pace,
               a.max_pace, a.avg_hr, a.max_hr, a.avg_cadence, a.max_cadence,
               a.avg_power, a.max_power, a.avg_step_len_cm, a.ascent_m,
-              a.descent_m, t.training_dose AS stride_dose,
+              a.descent_m, t.training_dose AS stride_dose, a.synced_at, t.computed_at, t.excluded_from_pmc, t.coverage_status AS load_coverage,
               t.session_class AS stride_session_class, a.temperature,
               a.humidity, a.feels_like, a.wind_speed, a.sport_note, a.sport,
               a.feel, a.feel_note, a.vertical_oscillation_mm, a.ground_contact_time_ms,
@@ -409,7 +409,7 @@ export class MySqlDataProvider implements DataProvider {
               a.distance_m, a.duration_s, a.avg_pace_s_km, a.best_km_pace,
               a.max_pace, a.avg_hr, a.max_hr, a.avg_cadence, a.max_cadence,
               a.avg_power, a.max_power, a.avg_step_len_cm, a.ascent_m,
-              a.descent_m, t.training_dose AS stride_dose,
+              a.descent_m, t.training_dose AS stride_dose, a.synced_at, t.computed_at, t.excluded_from_pmc, t.coverage_status AS load_coverage,
               t.session_class AS stride_session_class, a.temperature,
               a.humidity, a.feels_like, a.wind_speed, a.sport_note, a.sport,
               a.feel, a.feel_note, a.vertical_oscillation_mm, a.ground_contact_time_ms,
@@ -503,7 +503,7 @@ export class MySqlDataProvider implements DataProvider {
     }
     const [rows] = await this.pool.query<RowDataPacket[]>(
       `SELECT date, training_dose, acute_load, chronic_load, form, load_ratio,
-              coverage_status
+              coverage_status, computed_at
          FROM daily_training_load
         WHERE user_id = ? AND date BETWEEN ? AND ?
         ORDER BY date ASC`,
@@ -1225,6 +1225,10 @@ function rowToActivity(row: RowDataPacket): Activity {
     avgStepLenCm: (row.avg_step_len_cm ?? null) as number | null,
     ascentM: (row.ascent_m ?? null) as number | null,
     descentM: (row.descent_m ?? null) as number | null,
+    ...(row.synced_at ? { syncedAt: row.synced_at as Date } : {}),
+    ...(row.computed_at
+      ? { computedAt: row.computed_at as Date, excludedFromPmc: Boolean(row.excluded_from_pmc), loadCoverage: String(row.load_coverage) }
+      : {}),
     strideDose: (row.stride_dose ?? null) as number | null,
     strideSessionClass: (row.stride_session_class ?? null) as string | null,
     temperature: (row.temperature ?? null) as number | null,
@@ -1287,7 +1291,8 @@ function hasDistanceSplits(laps: ActivityLap[]): boolean {
 function rowToDailyTrainingLoad(row: RowDataPacket): DailyTrainingLoad {
   return {
     date: row.date as string,
-    trainingDose: (row.training_dose ?? 0) as number,
+    ...(row.computed_at ? { computedAt: row.computed_at as Date } : {}),
+    trainingDose: row.training_dose as number,
     acuteLoad: (row.acute_load ?? null) as number | null,
     chronicLoad: (row.chronic_load ?? null) as number | null,
     form: (row.form ?? null) as number | null,

@@ -129,6 +129,10 @@ export interface ManualStrengthRecord extends StrengthRecordSummary {
 
 /** One watch-synced activity. `date` is a UTC instant. */
 export interface Activity {
+  computedAt?: Date;
+  syncedAt?: Date;
+  excludedFromPmc?: boolean;
+  loadCoverage?: string;
   userId: string;
   labelId: string;
   name: string | null;
@@ -197,6 +201,7 @@ export interface ActivityLap {
 }
 
 export interface DailyTrainingLoad {
+  computedAt?: Date;
   date: string;
   trainingDose: number;
   acuteLoad: number | null;

@@ -22,20 +22,21 @@ import { explainSyncCoverage } from "./syncCoverage.js";
 
 const logger = getLogger("coachAgent:masterPlanContext");
 
-type ContextStore = Pick<
-  DataProvider,
-  | "getUserProfile"
-  | "getUserInjuries"
-  | "getActivitiesByDateRange"
-  | "getDailyTrainingLoadByDateRange"
-  | "getDailyRecoveryByDateRange"
-  | "getPersonalBests"
-  | "getLatestRunningCalibration"
-  | "getRaceHistory"
-  | "getMasterPlanMetadataForDate"
-  | "getRaceTarget"
-  | "getSyncCoverage"
->;
+type ContextStore = Partial<Pick<DataProvider, "getActivitySummariesByDateRange">> &
+  Pick<
+    DataProvider,
+    | "getUserProfile"
+    | "getUserInjuries"
+    | "getActivitiesByDateRange"
+    | "getDailyTrainingLoadByDateRange"
+    | "getDailyRecoveryByDateRange"
+    | "getPersonalBests"
+    | "getLatestRunningCalibration"
+    | "getRaceHistory"
+    | "getMasterPlanMetadataForDate"
+    | "getRaceTarget"
+    | "getSyncCoverage"
+  >;
 
 export class DataProviderMasterPlanContextProvider implements MasterPlanContextProvider {
   constructor(private readonly store: ContextStore) {}
@@ -51,6 +52,15 @@ export class DataProviderMasterPlanContextProvider implements MasterPlanContextP
       durationS: activity.durationS,
       strideDose: activity.strideDose,
     }));
+  }
+
+  async loadRollingFacts(userId: string, startDay: string, endDay: string) {
+    const [activities, loads, coverage] = await Promise.all([
+      this.store.getActivitySummariesByDateRange?.(userId, startDay, endDay) ?? this.store.getActivitiesByDateRange(userId, startDay, endDay),
+      this.store.getDailyTrainingLoadByDateRange(userId, addDays(monday(endDay), -28), endDay),
+      this.store.getSyncCoverage(userId),
+    ]);
+    return { activities, loads, coverage };
   }
 
   async loadSnapshot(userId: string, asOf = new Date().toISOString()): Promise<ContextSnapshot> {

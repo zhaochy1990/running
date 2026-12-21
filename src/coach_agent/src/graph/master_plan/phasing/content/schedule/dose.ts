@@ -126,7 +126,7 @@ const round1 = (x: number) => Math.round(x * 10) / 10;
  * 步里程折算口径单源=derive.stepKmOf（recovery 的 time+open 按 E 带中点折算，
  * #824——与 validators.sessionKm 一致，防调度器 water-fill/P7 挂「不可知」）。
  */
-export function courseDose(workout: RunWorkout, zones: PaceZones, coefficients: DoseCoefficients): CourseDose {
+export function courseDose(workout: RunWorkout, zones: PaceZones, coefficients: DoseCoefficients, exact = false): CourseDose {
   const eMid = easyMidOfZones(zones);
   let loadPt = 0;
   let aerobicKm = 0;
@@ -150,9 +150,9 @@ export function courseDose(workout: RunWorkout, zones: PaceZones, coefficients: 
     }
   }
   return {
-    loadPt: Math.round(loadPt * 10) / 10,
+    loadPt: exact ? loadPt : Math.round(loadPt * 10) / 10,
     aerobicKm: round1(aerobicKm),
-    intensityKm: round1(intensityKm),
+    intensityKm: exact ? intensityKm : round1(intensityKm),
     km: kmKnown ? round1(aerobicKm + intensityKm) : null,
   };
 }
