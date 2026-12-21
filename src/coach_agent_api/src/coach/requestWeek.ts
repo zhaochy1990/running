@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   cannotCompleteWeek,
   completedWork,
@@ -267,7 +268,7 @@ async function repairedEvidence(deps: WeekDeps, user: string, job: PlanJob, asOf
   return gap.hint;
 }
 
-async function finishedReply(
+async function attemptReply(
   deps: WeekDeps,
   userId: string,
   job: PlanJob,
@@ -280,6 +281,8 @@ async function finishedReply(
 ): Promise<WeekEvaluation> {
   const resolution = await resolveRollingWeek(deps, userId, job, week, day);
   if (resolution.kind !== "binding" || resolution.binding.state === "stale") return { message: FAILURE_HINTS.rolling_state_changed! };
+  if (resolution.binding.state === "pending")
+    return { message: `${target}课表（${range}）还在排课，完成后可在「训练」里查看。`, job: { job_id: job.jobId, week_start: week } };
   if (resolution.binding.state === "delivered") return { message: `${target}课表已生成（${range}）。可以在「训练」里查看。` };
   if (resolution.binding.state === "available") return { message: existingMessage };
   if (job.status === "failed" && job.idempotencyKey?.endsWith(":retry")) {
@@ -289,10 +292,11 @@ async function finishedReply(
         : job.errorCode === "publish_failed"
           ? "上次排课任务没能进入队列。"
           : "上次排课未成功。";
-    const nextDay = addDays(scopedRequestOf(job)?.scope.day ?? day, 1);
+    const firstEligibleDay = addDays(scopedRequestOf(job)?.scope.day ?? day, 1);
+    const nextDay = firstEligibleDay > day ? firstEligibleDay : day;
     const recovery =
       nextDay >= addDays(week, 6)
-        ? "次日起已无法补排这周，请在「训练」里核对已有安排。"
+        ? `${nextDay > day ? "明天起" : "今天"}已无法补排这周，请在「训练」里核对已有安排。`
         : `${nextDay > day ? "明天" : "今天"}如仍需排课，请发起新请求「帮我生成${nextDay >= week ? "本周" : "下周"}的课表」。`;
     return { message: `${history}目前还没查到 ${range} 的有效课表，本次排课的重试次数已用完。${recovery}` };
   }
@@ -409,6 +413,39 @@ interface WeekEvaluation {
   job?: { job_id: string; week_start: string };
 }
 
+async function latestAttempt(jobs: WeekDeps["planJobs"], userId: string, job: PlanJob, binding: WeekRequestBinding): Promise<PlanJob | null> {
+  const request = scopedRequestOf(job);
+  if (!request || job.userId !== userId || !request.master_plan_id) return null;
+  const { scope, master_plan_id: master } = request;
+  const { day, weekStart, masterId, masterRowId, revision } = binding;
+  if (
+    scope.day !== day ||
+    !scope.targets.includes(weekStart) ||
+    (masterId !== undefined && (masterId !== master || masterRowId !== scope.master_row_id || revision !== scope.master_revision))
+  )
+    return null;
+  const key = scope.kind === "block" ? blockKeyOf(userId, master, scope.start_week, day) : targetKeyOf(userId, master, scope.master_revision, weekStart, day);
+  const retryKey = key + ":retry";
+  const isRetry = job.idempotencyKey === retryKey;
+  if (!isRetry && job.idempotencyKey !== key) return null;
+  if (!isRetry && job.status !== "failed") return job;
+  const other = await jobs.findByKey?.(userId, isRetry ? key : retryKey);
+  if (!other) return isRetry ? null : job;
+  const original = isRetry ? other : job;
+  const retry = isRetry ? job : other;
+  const paired = scopedRequestOf(other);
+  if (
+    other.userId !== userId ||
+    original.status !== "failed" ||
+    original.idempotencyKey !== key ||
+    retry.idempotencyKey !== retryKey ||
+    paired?.master_plan_id !== master ||
+    !isDeepStrictEqual(paired.scope, scope)
+  )
+    return null;
+  return retry;
+}
+
 export async function requestWeek(
   deps: WeekDeps,
   userId: string,
@@ -418,12 +455,12 @@ export async function requestWeek(
   options: { mode?: WeekRequestMode; binding?: WeekRequestBinding | undefined } = {},
 ): Promise<WeekRequestReply> {
   const week = target === "本周" ? mondayOnOrBefore(day) : addDays(mondayOnOrBefore(day), 7);
-  const bound = options.mode !== "generate" && options.binding?.target === target ? options.binding : undefined;
+  const bound = options.mode !== "generate" && options.binding?.target === target && options.binding.weekStart === week ? options.binding : undefined;
   const binding: WeekRequestBinding = bound ? { ...bound } : { target, day, weekStart: week };
   const reply = await evaluateWeekRequest(deps, userId, day, target, now, options, binding);
   if (shanghaiDay(now().toISOString()) !== day) return reply;
 
-  const jobId = reply.job?.job_id ?? bound?.jobId;
+  const jobId = reply.job?.job_id ?? binding.jobId;
   return {
     ...reply,
     binding: { ...binding, ...(jobId !== undefined ? { jobId } : {}), ...(bound?.ambiguous === true ? { ambiguous: true } : {}) },
@@ -446,25 +483,37 @@ async function evaluateWeekRequest(
   const existing = { message: `${range} 已有课表，保留了原安排。可以在「训练」里查看，或直接问我「${target}怎么练？」` };
   try {
     if (shanghaiDay(asOf) !== day) return { message: "日期已变化，请重新发送排课请求。" };
-    if (options.mode === "status") {
-      const bound = options.binding;
-      const job = bound?.jobId === undefined || bound.target !== target || bound.weekStart !== week ? null : await deps.planJobs.get(userId, bound.jobId);
-      if (job !== null && job.jobType === "generate_rolling_block") {
-        if (!scopedRequestOf(job)?.scope.targets.includes(week)) return { message: FAILURE_HINTS.rolling_state_changed! };
-        if (job.status === "queued" || job.status === "running") {
-          const resolution = await resolveRollingWeek(deps, userId, job, week, day);
-          if (resolution.kind !== "binding" || resolution.binding.state !== "pending") return { message: FAILURE_HINTS.rolling_state_changed! };
-          return { message: `${target}课表（${range}）还在排课，完成后可在「训练」里查看。`, job: { job_id: job.jobId, week_start: week } };
-        }
-
-        return finishedReply(deps, userId, job, target, week, range, existing.message, day, asOf);
-      }
+    const stale = { message: FAILURE_HINTS.rolling_state_changed! };
+    const bound = options.binding?.target === target && options.binding.weekStart === week ? options.binding : undefined;
+    const boundJob = async () => {
+      const stored = bound?.jobId ? await deps.planJobs.get(userId, bound.jobId) : null;
+      return stored && bound ? latestAttempt(deps.planJobs, userId, stored, bound) : null;
+    };
+    if (options.mode === "status" && bound?.jobId) {
+      const job = await boundJob();
+      if (!job) return stale;
+      binding.jobId = job.jobId;
+      return attemptReply(deps, userId, job, target, week, range, existing.message, day, asOf);
     }
     const published = await deps.gateway.getWeeklyPlan(userId, weekFolder(week));
     const active = await rollingMasterForDay(deps.gateway, userId, day, week);
     if (active?.status !== "active") return { message: `目前没有覆盖本周的激活计划。请先启用赛季训练计划，再生成${target}课表。` };
     const masterId = rollingMasterIdOf(active.content, active.planId);
-    const stale = { message: FAILURE_HINTS.rolling_state_changed! };
+    if (
+      options.mode === "generate" &&
+      bound?.jobId &&
+      bound.day === day &&
+      bound.masterId === masterId &&
+      bound.masterRowId === active.planId &&
+      bound.revision === active.revision
+    ) {
+      const job = await boundJob();
+      if (!job) return stale;
+      if (job.idempotencyKey?.endsWith(":retry")) {
+        Object.assign(binding, bound, { jobId: job.jobId });
+        return attemptReply(deps, userId, job, target, week, range, existing.message, day, asOf);
+      }
+    }
     let retry: PlanJob | null = null;
     if (
       options.mode === "retry" ||
@@ -480,19 +529,9 @@ async function evaluateWeekRequest(
       )
         return stale;
       if (options.mode === "retry") {
-        retry = binding.jobId ? await deps.planJobs.get(userId, binding.jobId) : null;
-        const prior = retry && scopedRequestOf(retry);
-        if (
-          !retry ||
-          !prior ||
-          prior.scope.day !== day ||
-          !prior.scope.targets.includes(week) ||
-          prior.master_plan_id !== masterId ||
-          prior.scope.master_row_id !== active.planId ||
-          prior.scope.master_revision !== active.revision ||
-          !retry.idempotencyKey
-        )
-          return stale;
+        retry = await boundJob();
+        if (!retry?.idempotencyKey) return stale;
+        binding.jobId = retry.jobId;
         if (retry.status === "queued" && retry.stage === "publishing" && retry.attempts === 0) {
           const restored = await deps.planJobs.enqueue({
             userId,
@@ -516,9 +555,9 @@ async function evaluateWeekRequest(
             "rolling_state_changed",
           ].includes(retry.errorCode ?? "")
         )
-          return finishedReply(deps, userId, retry, target, week, range, existing.message, day, asOf);
+          return attemptReply(deps, userId, retry, target, week, range, existing.message, day, asOf);
         if (retry.errorCode === "rolling_evidence_missing" || retry.errorCode === "rolling_fixed_session_conflict") {
-          const message = await repairedEvidence(deps, userId, retry, asOf, prior.scope, masterId);
+          const message = await repairedEvidence(deps, userId, retry, asOf, scopedRequestOf(retry)!.scope, masterId);
           if (message) return { message };
         }
       }
@@ -596,7 +635,8 @@ async function evaluateWeekRequest(
         idempotencyKey: key,
       });
       const job = await deps.planJobs.get(userId, receipt.jobId);
-      if (!job || job.jobType !== "generate_rolling_block") throw new Error("rolling job is missing after enqueue");
+      if (!job || job.userId !== userId || job.idempotencyKey !== key || job.jobType !== "generate_rolling_block")
+        throw new Error("rolling job is missing after enqueue");
       const stored = RollingJobRequest.parse(JSON.parse(job.inputJson));
       if (
         stored.master_plan_id !== masterId ||
@@ -605,6 +645,7 @@ async function evaluateWeekRequest(
         stored.scope.master_row_id !== active.planId ||
         stored.scope.master_revision !== active.revision ||
         stored.scope.kind !== scope.kind ||
+        (key !== idempotencyKey && !isDeepStrictEqual(stored.scope, scope)) ||
         !stored.scope.targets.includes(week)
       ) {
         throw new Error("rolling job does not match the request");
@@ -613,8 +654,10 @@ async function evaluateWeekRequest(
     };
 
     if (retry && retry.idempotencyKey !== idempotencyKey) return stale;
-    let job = retry ?? (await submit(idempotencyKey));
+    let job = retry ?? (await latestAttempt(deps.planJobs, userId, await submit(idempotencyKey), binding));
+    if (!job) return stale;
     if (
+      job.idempotencyKey === idempotencyKey &&
       job.status === "failed" &&
       job.errorCode !== null &&
       (TRANSIENT_FAILURES.has(job.errorCode) ||
@@ -627,7 +670,7 @@ async function evaluateWeekRequest(
       job = await submit(`${idempotencyKey}:retry`);
     }
     binding.jobId = job.jobId;
-    if (job.status === "failed" || job.status === "done") return finishedReply(deps, userId, job, target, week, range, existing.message, day, asOf);
+    if (job.status === "failed" || job.status === "done") return attemptReply(deps, userId, job, target, week, range, existing.message, day, asOf);
     if (job.stage === "publishing" && job.status === "queued")
       return { message: "原排课任务正在等待队列确认，请稍后查询进度。", job: { job_id: job.jobId, week_start: week } };
     const lead = targetOnly

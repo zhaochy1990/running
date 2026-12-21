@@ -1016,3 +1016,95 @@ test("exhausting this week's request on Saturday does not suggest generating a p
   assert.doesNotMatch(exhausted.message, /帮我生成|再试/);
   assert.equal(h.enqueued.length, 2);
 });
+
+test("same-day generate and follow-ups on either binding report the one retry", async () => {
+  for (const errorCode of ["rolling_fixed_session_conflict", "rolling_evidence_missing"]) {
+    const publishedWeeks: string[] = [];
+    const h = harness({ rows: weeksUpTo(8), publishedWeeks });
+    const ask = (mode: "generate" | "status" | "retry", binding?: Awaited<ReturnType<typeof requestWeek>>["binding"]) =>
+      requestWeek(h.deps, USER_ID, W8_SATURDAY, "下周", at(W8_SATURDAY), { mode, binding });
+    const first = await ask("generate");
+    const original = [...h.jobs.values()][0]!;
+    Object.assign(original, { status: "failed", errorCode, errorMessage: errorCode + "：2026-10-07 保留的自建或手表课" });
+    const key = original.idempotencyKey + ":retry";
+    const retry = jobOf(key, "queued", { inputJson: original.inputJson });
+    h.jobs.set(key, retry);
+    const resultJson = JSON.stringify({ decision: "completed", master_plan_id: MASTER_ID, master_revision: 3, publish_verified: true,
+      weekly_weeks: [{ week_start: W9_MONDAY, plan_id: "plan-" + W9_MONDAY, revision: 1 }] });
+    for (const status of ["queued", "running", "failed", "done"] as const) {
+      Object.assign(retry, { status, errorCode: status === "failed" ? "rolling_fixed_session_conflict" : null, resultJson });
+      for (const mode of ["generate", "status", "retry"] as const) {
+        const reply = await ask(mode, first.binding);
+        assert.equal(reply.binding?.jobId, retry.jobId, mode + status);
+        assert.doesNotMatch(reply.message, /2026-10-07|调整安排后再试/);
+        if (status === "failed") assert.match(reply.message, /重试.*用完/);
+        else if (status === "done") assert.match(reply.message, /任务已结束/);
+        else assert.equal(reply.job?.job_id, retry.jobId);
+        assert.equal((await ask("status", reply.binding)).binding?.jobId, retry.jobId);
+      }
+    }
+    assert.equal(h.enqueued.length, 1);
+    assert.equal((await ask("generate")).binding?.jobId, retry.jobId);
+    publishedWeeks.push(W9_MONDAY);
+    for (const mode of ["generate", "status", "retry"] as const) {
+      const reply = await ask(mode, first.binding);
+      assert.match(reply.message, /已有课表|课表已生成/);
+      assert.equal(reply.binding?.jobId, retry.jobId);
+    }
+    assert.equal(h.jobs.size, 2);
+    assert.equal(h.enqueued.filter((call) => call.idempotencyKey === key).length, 0);
+  }
+});
+
+test("recovery follows the later of today and the first eligible day", async () => {
+  const friday = "2026-10-02";
+  for (const [start, target, query, expected] of [
+    [friday, "本周", friday, /明天.*生成本周/],
+    [friday, "本周", W8_SATURDAY, /今天.*生成本周/],
+    [friday, "本周", W8_SUNDAY, /无法补排/],
+    [W8_SATURDAY, "下周", W8_SUNDAY, /今天.*生成下周/],
+    [W8_SUNDAY, "下周", W8_SUNDAY, /明天.*生成本周/],
+  ] as const) {
+    const h = harness({ rows: weeksUpTo(target === "本周" ? 7 : 8) });
+    const first = await requestWeek(h.deps, USER_ID, start, target, at(start));
+    const fail = () => Object.assign([...h.jobs.values()].at(-1)!, { status: "failed", errorCode: "heartbeat_timeout" });
+    fail();
+    const second = await requestWeek(h.deps, USER_ID, start, target, at(start), { mode: "retry", binding: first.binding });
+    fail();
+    const reply = await requestWeek(h.deps, USER_ID, query, target, at(query), { mode: "status", binding: second.binding });
+    assert.match(reply.message, expected);
+    assert.equal(h.enqueued.length, 2);
+  }
+});
+
+test("recovery rejects a retry outside the original identity and does not carry a binding to another week", async () => {
+  const h = harness({ rows: weeksUpTo(8) });
+  const first = await requestWeek(h.deps, USER_ID, W8_SATURDAY, "下周", at(W8_SATURDAY));
+  const original = [...h.jobs.values()][0]!;
+  original.status = "failed";
+  const key = original.idempotencyKey + ":retry";
+  const input = JSON.parse(original.inputJson);
+  const retry = jobOf(key, "running", { inputJson: original.inputJson });
+  const find = h.deps.planJobs.findByKey;
+  for (const change of [
+    { userId: "another" },
+    { idempotencyKey: key + ":retry" },
+    { inputJson: JSON.stringify({ ...input, master_plan_id: ROW_PLAN_ID }) },
+    ...[{ master_row_id: MASTER_ID }, { master_revision: 4 }, { day: W8_SUNDAY }, { targets: [W8_MONDAY] }, { origin: "scan" }]
+      .map((patch) => ({ inputJson: JSON.stringify({ ...input, scope: { ...input.scope, ...patch } }) })),
+  ]) {
+    h.deps.planJobs.findByKey = async () => ({ ...retry, ...change });
+    for (const mode of ["generate", "status", "retry"] as const) {
+      const reply = await requestWeek(h.deps, USER_ID, W8_SATURDAY, "下周", at(W8_SATURDAY), { mode, binding: first.binding });
+      assert.match(reply.message, /计划状态/);
+      assert.notEqual(reply.binding?.jobId, retry.jobId);
+      assert.equal(reply.job, undefined);
+    }
+  }
+  h.deps.planJobs.findByKey = find;
+  for (const [day, target] of [[W8_SATURDAY, "本周"], [W9_MONDAY, "下周"], [W9_MONDAY, "本周"]] as const) {
+    const reply = await requestWeek(h.deps, USER_ID, day, target, at(day), { mode: "status", binding: first.binding });
+    assert.equal(reply.binding?.jobId, undefined);
+  }
+  assert.equal(h.enqueued.length, 1);
+});

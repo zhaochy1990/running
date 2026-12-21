@@ -1161,6 +1161,9 @@ test("本周和下周排课经 Gateway 读取已激活半马计划，和夜检�
       },
     },
     planJobs: {
+      async findByKey(user, key) {
+        return jobs.find((row) => row.idempotencyKey === key && row.userId === user) ?? null;
+      },
       async enqueue(input) {
         let job = jobs.find((row) => row.idempotencyKey === input.idempotencyKey);
         if (!job) {
