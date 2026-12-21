@@ -656,6 +656,7 @@ async function evaluateWeekRequest(
     if (retry && retry.idempotencyKey !== idempotencyKey) return stale;
     let job = retry ?? (await latestAttempt(deps.planJobs, userId, await submit(idempotencyKey), binding));
     if (!job) return stale;
+    const existingRetry = job.idempotencyKey === `${idempotencyKey}:retry`;
     if (
       job.idempotencyKey === idempotencyKey &&
       job.status === "failed" &&
@@ -678,7 +679,8 @@ async function evaluateWeekRequest(
       : target === "本周"
         ? "本周仅从明天起排课，若没有剩余跑课，将跳过本周。"
         : "系统会按当前计划整批排课。";
-    return { message: `已提交 ${range} 的排课请求。${lead}完成后可在「训练」里查看。`, job: { job_id: job.jobId, week_start: week } };
+    const progress = existingRetry ? `${target}课表（${range}）还在排课。` : `已提交 ${range} 的排课请求。`;
+    return { message: `${progress}${lead}完成后可在「训练」里查看。`, job: { job_id: job.jobId, week_start: week } };
   } catch (error) {
     logger.warn({ err: error, week }, "could not confirm weekly schedule generation");
     return { message: `暂时无法确认${target}排课状态，请稍后再试。` };

@@ -1045,6 +1045,15 @@ test("same-day generate and follow-ups on either binding report the one retry", 
     }
     assert.equal(h.enqueued.length, 1);
     assert.equal((await ask("generate")).binding?.jobId, retry.jobId);
+    for (const status of ["queued", "running"] as const) {
+      Object.assign(retry, { status, resultJson: null });
+      const repeated = await ask("generate");
+      assert.equal(repeated.job?.job_id, retry.jobId);
+      assert.match(repeated.message, /还在排课/);
+      assert.doesNotMatch(repeated.message, /已提交/);
+      assert.equal(h.jobs.size, 2);
+    }
+    Object.assign(retry, { status: "done", resultJson });
     publishedWeeks.push(W9_MONDAY);
     for (const mode of ["generate", "status", "retry"] as const) {
       const reply = await ask(mode, first.binding);
