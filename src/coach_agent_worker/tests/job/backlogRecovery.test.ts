@@ -426,3 +426,39 @@ test("scan interrupted before send recovers once across concurrent chat requests
     assert.equal(rowOf(store, original.jobId).inputJson, original.inputJson);
   }
 });
+
+test("a late initial rejection cannot close a recovered publishing, published, claimed or backoff job", async () => {
+  const { PublishRejectedError } = await import("../../src/job/ports.js");
+  for (const stage of ["publishing", "published", "running", "backoff"]) {
+    const store = new FakePlanJobStore(),
+      publisher = new FakePublisher();
+    const job = queuedRolling({ jobId: "initial", userId: "user-a" });
+    const spec = { jobType: job.jobType, userId: job.userId, inputJson: job.inputJson, idempotencyKey: job.idempotencyKey! };
+    let reject!: () => void;
+    publisher.publishWork = () =>
+      new Promise((_, fail) => {
+        reject = () => fail(new PublishRejectedError("late"));
+      });
+    const old = new PlanJobEnqueuer(store, publisher, () => NIGHT).enqueue(spec, 300);
+    await new Promise((r) => setImmediate(r));
+    const jobId = [...store.rows.keys()][0]!;
+    const next = new FakePublisher();
+    let release!: () => void;
+    if (stage === "publishing")
+      next.publishWork = () =>
+        new Promise<void>((r) => {
+          release = r;
+        });
+    const resend = new PlanJobEnqueuer(store, next, () => new Date(+NIGHT + WINDOW_MS + 1)).enqueue(spec, 300);
+    await new Promise((r) => setImmediate(r));
+    const row = store.rows.get(jobId)!;
+    if (stage === "running" || stage === "backoff") Object.assign(row, { status: stage === "running" ? "running" : "queued", attempts: 1, stage });
+    assert.equal(row.stage, stage);
+    reject();
+    assert.equal((await old).jobId, row.jobId);
+    assert.equal(store.rows.get(jobId)!.errorCode, null);
+    assert.equal(store.rows.get(jobId)!.stage, stage);
+    if (stage === "publishing") release();
+    assert.equal((await resend).jobId, row.jobId);
+  }
+});

@@ -139,15 +139,18 @@ export class PlanJobDispatcher {
     job.errorMessage = null;
     job.completedAt = now;
     job.updatedAt = now;
-    await this.store.transition(job.jobId, {
-      attemptsLt: job.attempts + 1,
-      from: "running",
-      to: "done",
-      stage: "outputting",
-      progressPct: 100,
-      resultJson: result.result ?? "",
-      clearError: true,
-    });
+    if (
+      !(await this.transitionOrLose(job, {
+        attemptsLt: job.attempts + 1,
+        from: "running",
+        to: "done",
+        stage: "outputting",
+        progressPct: 100,
+        resultJson: result.result ?? "",
+        clearError: true,
+      }))
+    )
+      return;
     logger.info({ jobId: job.jobId, jobType: job.jobType }, "plan-job done");
   }
 
@@ -163,31 +166,36 @@ export class PlanJobDispatcher {
       job.errorCode = "retryable";
       job.errorMessage = errorMessage(error);
       job.updatedAt = this.options.now();
-      await this.store.transition(job.jobId, {
-        from: "running",
-        attemptsLt: job.attempts + 1,
-        to: "queued",
-        errorCode: "retryable",
-        errorMessage: job.errorMessage,
-      });
+      if (
+        !(await this.transitionOrLose(job, {
+          from: "running",
+          attemptsLt: job.attempts + 1,
+          to: "queued",
+          errorCode: "retryable",
+          errorMessage: job.errorMessage,
+        }))
+      )
+        return;
       await this.publisher.publishRetry(message, decision.delayMs);
       logger.warn({ jobId: job.jobId, attempts: job.attempts, delayMs: decision.delayMs, error: errorMessage(error) }, "plan-job failed, scheduled retry");
       return;
     }
     logger.error({ jobId: job.jobId, attempts: job.attempts, error: errorMessage(error) }, "plan-job poisoned");
-    await this.finishFailed(job, "poison", errorMessage(error));
+    if (!(await this.finishFailed(job, "poison", errorMessage(error)))) return;
     await this.publisher.publishPoison(message);
   }
 
-  private async finishFailed(job: PlanJob, code: string, message: string): Promise<void> {
+  private async finishFailed(job: PlanJob, code: string, message: string): Promise<boolean> {
     const now = this.options.now();
     job.status = "failed";
     job.errorCode = code;
     job.errorMessage = message;
     job.completedAt = now;
     job.updatedAt = now;
-    await this.store.transition(job.jobId, { from: "running", attemptsLt: job.attempts + 1, to: "failed", errorCode: code, errorMessage: message });
+    if (!(await this.transitionOrLose(job, { from: "running", attemptsLt: job.attempts + 1, to: "failed", errorCode: code, errorMessage: message })))
+      return false;
     logger.info({ jobId: job.jobId, jobType: job.jobType, errorCode: code }, "plan-job failed");
+    return true;
   }
 }
 

@@ -224,3 +224,21 @@ test("a duplicate broker pointer cannot reclaim a live delivery", async () => {
   await dispatcher(store, new FakePublisher(), new Map()).dispatch(msg("job-1"), false);
   assert.deepEqual(store.transitions, []);
 });
+
+test("lost terminal ownership drops the stale pointer without a retry or poison", async () => {
+  for (const result of ["ok", "permanent", "retry"]) {
+    const store = new FakePlanJobStore(),
+      publisher = new FakePublisher(),
+      job = FakePlanJobStore.fixture({ jobType: "generate_rolling_block" });
+    await store.create(job);
+    const handler: Handler = async () => {
+      await store.transition(job.jobId, { from: "running", to: "failed", errorCode: "heartbeat_timeout" });
+      if (result === "permanent") throw newPermanentError("invalid_input", new Error("invalid"));
+      if (result === "retry") throw new Error("late");
+      return { result: "{}" };
+    };
+    await dispatcher(store, publisher, new Map([[job.jobType, handler]])).dispatch(msg(job.jobId));
+    assert.equal((await store.get(job.jobId))!.errorCode, "heartbeat_timeout");
+    assert.equal(publisher.retries.length + publisher.poisons.length, 0);
+  }
+});

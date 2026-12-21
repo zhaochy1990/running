@@ -54,6 +54,7 @@ export class PlanJobEnqueuer {
       completedAt: null,
     };
     const created = await this.store.create(job);
+    let owner: PlanJob | undefined;
     if (!created.created) {
       const receipt = { jobId: created.jobId, estimatedDurationSeconds, published: false };
       if (spec.jobType !== "generate_rolling_block") return receipt;
@@ -94,12 +95,13 @@ export class PlanJobEnqueuer {
         throw error;
       }
     } else if (spec.jobType === "generate_rolling_block") {
-      await this.store.transition(created.jobId, { from: "queued", to: "queued", attemptsLt: 1, stage: "publishing" });
+      owner = await this.store.transition(created.jobId, { from: "queued", to: "queued", attemptsLt: 1, expectedStage: "", stage: "publishing" });
     }
     try {
       await this.publisher.publishWork({ jobId: created.jobId, userId: spec.userId });
     } catch (error) {
-      if (spec.jobType !== "generate_rolling_block" || (created.created && error instanceof PublishRejectedError)) await this.failClosed(created.jobId, error);
+      if (spec.jobType !== "generate_rolling_block" || (created.created && error instanceof PublishRejectedError))
+        await this.failClosed(created.jobId, error, owner);
       return { jobId: created.jobId, estimatedDurationSeconds, published: false };
     }
     await this.markPublished(created.jobId);
@@ -124,11 +126,22 @@ export class PlanJobEnqueuer {
   }
 
   /** Publish failure: durably mark the row failed so the pointer cannot execute. */
-  private async failClosed(jobId: string, publishError: unknown): Promise<void> {
+  private async failClosed(jobId: string, publishError: unknown, owner?: PlanJob): Promise<void> {
     const reason = publishError instanceof Error ? publishError.message : String(publishError);
     try {
-      await this.store.transition(jobId, { from: "queued", to: "failed", attemptsLt: 1, errorCode: "publish_failed", errorMessage: reason });
+      await this.store.transition(jobId, {
+        from: "queued",
+        to: "failed",
+        attemptsLt: 1,
+        ...(owner ? { expectedStage: "publishing", expectedUpdatedAt: owner.updatedAt } : {}),
+        errorCode: "publish_failed",
+        errorMessage: reason,
+      });
     } catch (closeError) {
+      if (owner && closeError instanceof JobStateChangedError) {
+        const current = await this.store.get(jobId);
+        if (current && current.userId === owner.userId && current.idempotencyKey === owner.idempotencyKey && current.inputJson === owner.inputJson) return;
+      }
       throw new Error(`job publish failure could not be durably closed: ${reason}; ${closeError instanceof Error ? closeError.message : String(closeError)}`);
     }
     throw new Error(`plan-job publish failed: ${jobId}`);
