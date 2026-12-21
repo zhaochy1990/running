@@ -134,7 +134,10 @@ func checkRollingInputs(tx *gorm.DB, uid string, guard *RollingPublishGuard, mas
 	if err != nil {
 		return err
 	}
-	day, _ := job.ParseRollingDay(scope.Day)
+	day, err := time.ParseInLocation(time.DateOnly, scope.Day, timefmt.Shanghai)
+	if err != nil {
+		return ErrWeeklyPlanBoundaryChanged
+	}
 	serviceMonday := day.AddDate(0, 0, -(int(day.Weekday())+6)%7)
 	guard.proofWeek, guard.catchUpWeek, guard.catchUpProof = "", "", ""
 	if guard.OmittedWeek != "" {

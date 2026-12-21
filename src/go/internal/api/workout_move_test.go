@@ -12,8 +12,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-
-	"github.com/zhaochy1990/stride/internal/storage"
 )
 
 func (h *mpHarness) postCustomMove(t *testing.T, sub, workoutID, body string) *httptest.ResponseRecorder {
@@ -35,7 +33,8 @@ func decodeMoveBody(t *testing.T, resp *httptest.ResponseRecorder) moveCustomWor
 // pushedPriorFor wires the fake scheduled-workout store with one pushed row
 // (id 11) for w-custom on date, as a successful earlier push would have left.
 func pushedPriorFor(swstore *fakeScheduledWorkoutStore, date string) {
-	swstore.prior = &storage.ScheduledWorkout{ID: 11, Date: date, Status: storage.ScheduledWorkoutStatusPushed}
+	swstore.prior = pushedSwRow("w-custom", "coros", "17", date)
+	swstore.prior.ID = 11
 	swstore.priorWorkoutID = "w-custom"
 }
 

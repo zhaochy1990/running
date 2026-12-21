@@ -24,6 +24,7 @@ import (
 // ─────────────────────────────────────────────────────────────────────────────
 
 type fakePusher struct {
+	emptyDay    bool
 	absent      bool
 	onDelete    func()
 	info        provider.ProviderInfo
@@ -615,4 +616,9 @@ func TestBuildPushableWorkoutRestampsEmbeddedDate(t *testing.T) {
 			t.Fatalf("dates = %q/%q, want both 2026-08-15", out.Date, out.Run.Date)
 		}
 	})
+}
+
+func (f *fakePusher) ClearCustomWorkout(ctx context.Context, user string, prior *storage.ScheduledWorkout) (bool, error) {
+	deleted, err := f.DeleteScheduledWorkout(ctx, user, prior.Date, prior.Name)
+	return deleted || f.emptyDay, err
 }

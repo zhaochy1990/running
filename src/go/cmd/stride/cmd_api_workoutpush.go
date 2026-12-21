@@ -79,3 +79,27 @@ func (a workoutPushAdapter) DeleteWorkoutByID(ctx context.Context, user, provide
 }
 
 var _ api.WorkoutPusher = workoutPushAdapter{}
+
+func (a workoutPushAdapter) ClearCustomWorkout(ctx context.Context, user string, prior *storage.ScheduledWorkout) (bool, error) {
+	p, info, err := a.build(ctx, user)
+	if err != nil {
+		return false, err
+	}
+	if prior.Provider == nil || *prior.Provider != info.Name || prior.Name == "" {
+		return false, nil
+	}
+	if info.Name != "coros" {
+		return p.DeleteScheduledWorkout(ctx, user, prior.Date, prior.Name)
+	}
+	cleaner, ok := p.(interface {
+		ClearCustomWorkout(context.Context, string, string, string, string) (bool, error)
+	})
+	if !ok {
+		return false, nil
+	}
+	watchID := ""
+	if prior.ProviderWorkoutID != nil {
+		watchID = *prior.ProviderWorkoutID
+	}
+	return cleaner.ClearCustomWorkout(ctx, user, prior.Date, prior.Name, watchID)
+}

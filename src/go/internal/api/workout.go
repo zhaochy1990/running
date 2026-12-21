@@ -438,10 +438,10 @@ func (w *workoutRoutes) deleteWatchCopy(ctx context.Context, uid string, row *st
 	if sw.Name == "" {
 		return
 	}
-	if deleted, err := w.pusher.DeleteScheduledWorkout(ctx, uid, sw.Date, sw.Name); err != nil {
+	if cleared, err := w.pusher.ClearCustomWorkout(ctx, uid, sw); err != nil {
 		w.log.Warn("best-effort watch workout delete failed", zapErr(err),
 			zap.String("user", uid), zap.String("provider", providerName), zap.String("date", sw.Date))
-	} else if deleted {
+	} else if cleared {
 		confirmed()
 	}
 }

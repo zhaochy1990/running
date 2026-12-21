@@ -692,7 +692,7 @@ test("explicit state recovery uses the original scope once and requires the same
 });
 
 test("repaired reserved identity can stay on the calendar beside another course", async () => {
-  for (const mode of ["fix", "remove", "legacy", "watch-removed"]) {
+  for (const mode of ["fix", "remove", "legacy", "watch-removed", "mixed"]) {
     const h = harness({ rows: weeksUpTo(8) });
     const raw = saturdayFacts(true, "easy"),
       date = W8_SUNDAY;
@@ -733,6 +733,20 @@ test("repaired reserved identity can stay on the calendar beside another course"
       errorMessage: "rolling_evidence_missing：2026-10-04 保留的自建或手表课" + (mode === "legacy" ? "" : " [reserved:course:2026-10-05]"),
     });
     const retry = () => requestWeek(h.deps, USER_ID, W8_SATURDAY, "下周", at(W8_SATURDAY), { mode: "retry", binding: first.binding });
+    if (mode === "mixed") {
+      const target = { ...row, id: "target", date: W9_MONDAY, dose: 36, spec: { ...spec, date: W9_MONDAY } };
+      reserved.push(target);
+      Object.assign(job, {
+        errorCode: "rolling_fixed_session_conflict",
+        errorMessage: "rolling_fixed_session_conflict：2026-10-05 保留的自建或手表课 [reserved:target:2026-10-05]",
+      });
+      assert.match((await retry()).message, /2026-10-05 .*冲突/);
+      reserved.reverse();
+      assert.match((await retry()).message, /2026-10-05 .*冲突/);
+      reserved.shift();
+      assert.match((await retry()).message, /2026-10-04 .*剂量/);
+      assert.equal(h.jobs.size, 1);
+    }
     await retry();
     assert.equal(h.jobs.size, 1);
     if(mode!=="watch-removed")row.updatedAt = raw.loads[0]!.computedAt;
@@ -755,12 +769,12 @@ test("repaired reserved identity can stay on the calendar beside another course"
 });
 
 test("a long_easy duration or lap repair must belong to the missing activity", async () => {
-  for (const field of ["duration", "lap"]) {
+  for (const field of ["duration", "lap", "within-easy"]) {
     const h = harness({ rows: weeksUpTo(7) });
     const raw = saturdayFacts(true, "long_easy"),
       a = raw.activities[0]!;
     a.distanceM = 14000;
-    const lap = { lapType: "type2", exerciseType: 2, lapIndex: 1, durationS: field === "lap" ? 200 : 350, distanceM: 1000 };
+    const lap = { lapType: "type2", exerciseType: 2, lapIndex: 1, durationS: field === "duration" ? 350 : 200, distanceM: 1000 };
     Object.assign(a, { labelId: "long-id", durationS: field === "duration" ? null : 4800, laps: [lap] });
     Object.assign(h.deps, { loadFacts: async () => raw });
     const first = await requestWeek(h.deps, USER_ID, W8_SATURDAY, "下周", at(W8_SATURDAY));
@@ -774,6 +788,7 @@ test("a long_easy duration or lap repair must belong to the missing activity", a
       target: 50,
       lr: 14,
       easy: 330,
+      ...(field === "within-easy" ? { easyFast: 300 } : {}),
       capMinutes: 60,
       windows: null,
     };
@@ -787,7 +802,7 @@ test("a long_easy duration or lap repair must belong to the missing activity", a
     await retry();
     assert.equal(h.jobs.size, 1);
     a.durationS = 4800;
-    lap.durationS = 350;
+    lap.durationS = field === "within-easy" ? 320 : 350;
     a.labelId = "other";
     await retry();
     assert.equal(h.jobs.size, 1);
@@ -874,18 +889,76 @@ test("W6 to omitted W8 to W9 allows only W10 next with verified predecessor",asy
  }
 });
 
-test("work segment repair requires the original activity and explicit intervals",async()=>{
- const h=harness({rows:weeksUpTo(8)});
- const raw=saturdayFacts(false);
- const a=raw.activities[0]!;
- Object.assign(h.deps,{loadFacts:async()=>raw});
- const first=await requestWeek(h.deps,USER_ID,W8_SATURDAY,"下周",at(W8_SATURDAY));
- Object.assign([...h.jobs.values()][0]!,{status:"failed",errorCode:"rolling_evidence_missing",updatedAt:new Date(W8_SATURDAY+"T09:30:00+08:00"),errorMessage:"rolling_evidence_missing：2026-10-03 训练分段待核实 [work:2026-10-03:330]"});
- const retry=()=>requestWeek(h.deps,USER_ID,W8_SATURDAY,"下周",at(W8_SATURDAY),{mode:"retry",binding:first.binding});
- assert.match((await retry()).message,/训练分段/);
- const lap={lapIndex:1,lapType:"autoKm",distanceM:6000,durationS:1800};
- Object.assign(a,{laps:[lap]});await retry();assert.equal(h.jobs.size,1);
- lap.lapType="work";a.labelId="other";await retry();assert.equal(h.jobs.size,1);
- a.labelId=W8_SATURDAY;await retry();await retry();assert.equal(h.jobs.size,2);
- assert.deepEqual(scopeOf(h.enqueued[0]!),scopeOf(h.enqueued[1]!));
+test("work segment repair requires the original activity and explicit intervals", async () => {
+  const h = harness({ rows: weeksUpTo(8) });
+  const raw = saturdayFacts(false);
+  const a = raw.activities[0]!;
+  Object.assign(h.deps, { loadFacts: async () => raw });
+  const first = await requestWeek(h.deps, USER_ID, W8_SATURDAY, "下周", at(W8_SATURDAY));
+  Object.assign([...h.jobs.values()][0]!, {
+    status: "failed",
+    errorCode: "rolling_evidence_missing",
+    updatedAt: new Date(W8_SATURDAY + "T09:30:00+08:00"),
+    errorMessage: "rolling_evidence_missing：2026-10-03 训练分段待核实 [work:2026-10-03:330]",
+  });
+  const retry = () => requestWeek(h.deps, USER_ID, W8_SATURDAY, "下周", at(W8_SATURDAY), { mode: "retry", binding: first.binding });
+  assert.match((await retry()).message, /训练分段/);
+  const lap = { lapIndex: 1, lapType: "autoKm", distanceM: 6000, durationS: 1800 };
+  Object.assign(a, { laps: [lap] });
+  await retry();
+  assert.equal(h.jobs.size, 1);
+  lap.lapType = "work";
+  a.labelId = "other";
+  await retry();
+  assert.equal(h.jobs.size, 1);
+  a.labelId = W8_SATURDAY;
+  const other = raw.activities[1]!;
+  other.sport = "run";
+  assert.match((await retry()).message, /2026-10-02 .*分段/);
+  assert.equal(h.jobs.size, 1);
+  Object.assign(other, { laps: [{ ...lap }] });
+  await retry();
+  await retry();
+  assert.equal(h.jobs.size, 2);
+  assert.deepEqual(scopeOf(h.enqueued[0]!), scopeOf(h.enqueued[1]!));
+});
+
+test("work repair rechecks the credited long before excluding it from the remaining activities", async () => {
+  const h = harness({ rows: weeksUpTo(8) });
+  const raw = saturdayFacts(false, "tempo");
+  const quality = raw.activities[0]!,
+    long = raw.activities[1]!;
+  Object.assign(quality, { laps: [{ lapIndex: 1, lapType: "work", distanceM: 6000, durationS: 1800 }] });
+  Object.assign(long, { sport: "run", strideSessionClass: "long_easy", distanceM: 18000, durationS: 5760 });
+  const lap = { lapIndex: 1, lapType: "work", distanceM: 18000, durationS: 4500 };
+  Object.assign(long, { laps: [lap] });
+  const params = {
+    since: Date.parse(W8_MONDAY),
+    remaining: [6],
+    daysMax: 1,
+    double: false,
+    quality: 1,
+    target: 50,
+    lr: 14,
+    easy: 330,
+    easyFast: 300,
+    capMinutes: 60,
+    windows: null,
+  };
+  Object.assign(h.deps, { loadFacts: async () => raw });
+  const first = await requestWeek(h.deps, USER_ID, W8_SATURDAY, "下周", at(W8_SATURDAY));
+  Object.assign([...h.jobs.values()][0]!, {
+    status: "failed",
+    errorCode: "rolling_evidence_missing",
+    updatedAt: new Date(W8_SATURDAY + "T09:30:00+08:00"),
+    errorMessage: "rolling_evidence_missing：2026-10-03 训练分段待核实 [work:2026-10-03:330] [long:2026-10-02:" + JSON.stringify(params) + "]",
+  });
+  const retry = () => requestWeek(h.deps, USER_ID, W8_SATURDAY, "下周", at(W8_SATURDAY), { mode: "retry", binding: first.binding });
+  assert.match((await retry()).message, /2026-10-02 .*长跑/);
+  assert.equal(h.jobs.size, 1);
+  lap.durationS = 5760;
+  await retry();
+  await retry();
+  assert.equal(h.jobs.size, 2);
+  assert.deepEqual(scopeOf(h.enqueued[0]!), scopeOf(h.enqueued[1]!));
 });

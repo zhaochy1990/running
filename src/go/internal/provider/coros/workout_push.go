@@ -80,6 +80,14 @@ func (p *Provider) PushStrengthWorkout(ctx context.Context, user string, w provi
 // expects YYYYMMDD so it is coerced. Returns true when at least one matching
 // entity was deleted, false when no STRIDE entries existed (still success).
 func (p *Provider) DeleteScheduledWorkout(ctx context.Context, user, date, name string) (bool, error) {
+	return p.deleteScheduledWorkout(ctx, user, date, name, nil)
+}
+
+func (p *Provider) ClearCustomWorkout(ctx context.Context, user, date, name, watchID string) (bool, error) {
+	return p.deleteScheduledWorkout(ctx, user, date, name, &watchID)
+}
+
+func (p *Provider) deleteScheduledWorkout(ctx context.Context, user, date, name string, watchID *string) (bool, error) {
 	client, err := p.clientFor(ctx, user)
 	if err != nil {
 		return false, err
@@ -97,11 +105,36 @@ func (p *Provider) DeleteScheduledWorkout(ctx context.Context, user, date, name 
 	if err := json.Unmarshal(data, &sched); err != nil {
 		return false, fmt.Errorf("coros: decode schedule: %w", err)
 	}
+	if watchID != nil {
+		if sched.Entities == nil || sched.Programs == nil || strAny(sched.PlanID) == "" || name == "" {
+			return false, nil
+		}
+		if len(sched.Entities) == 0 {
+			return len(sched.Programs) == 0, nil
+		}
+		if *watchID == "" {
+			return false, nil
+		}
+		matches := 0
+		for _, entity := range sched.Entities {
+			if strAny(entity["idInPlan"]) == *watchID {
+				matches++
+			}
+		}
+		if matches != 1 {
+			return false, nil
+		}
+	}
 	// The schedule API returns names in programs[] (parallel array), not on the
 	// entity itself — entities only carry idInPlan / planProgramId references.
 	namesByIDInPlan := make(map[string]string, len(sched.Programs))
 	for _, prog := range sched.Programs {
 		if idip := firstNonEmpty(prog, "idInPlan", "id"); idip != "" {
+			if watchID != nil {
+				if _, duplicate := namesByIDInPlan[idip]; duplicate || strAny(prog["idInPlan"]) == "" {
+					return false, nil
+				}
+			}
 			namesByIDInPlan[idip] = strAny(prog["name"])
 		}
 	}
@@ -116,6 +149,9 @@ func (p *Provider) DeleteScheduledWorkout(ctx context.Context, user, date, name 
 			continue
 		}
 		idip := firstNonEmpty(entity, "idInPlan", "planProgramId")
+		if watchID != nil && strAny(entity["idInPlan"]) != *watchID {
+			continue
+		}
 		programName := namesByIDInPlan[idip]
 		// Always require the [STRIDE] prefix (project rule: never delete
 		// user-authored watch entries).

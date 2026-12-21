@@ -12,6 +12,7 @@ import {
   pendingRuns,
   type RollingFacts,
   type RollingWindow,
+  reservedCalendar,
   residualDays,
   rollingMasterForDay,
   schedulingAvailabilityOf,
@@ -127,9 +128,14 @@ const residualSchema = z.object({
   target: z.number().positive(),
   lr: z.number().positive(),
   easy: z.number().positive(),
+  easyFast: z.number().positive().optional(),
   capMinutes: z.number().positive(),
   windows: z.array(z.number().nonnegative()).nullable(),
 });
+
+function segmentHint(day: string) {
+  return `${day} 的训练分段无法核实。加速跑或自动公里圈不能证明质量课的工作量。只有补齐有效分段或更正分类后才可重试。`;
+}
 
 function evidenceGap(job: PlanJob) {
   const m = job.errorMessage?.match(/rolling_(?:evidence_missing|fixed_session_conflict)：(\d{4}-\d{2}-\d{2}) ([^；]+)/);
@@ -162,10 +168,12 @@ function evidenceGap(job: PlanJob) {
       job.errorCode === "rolling_fixed_session_conflict"
         ? `${day} ${FAILURE_HINTS.rolling_fixed_session_conflict}`
         : detail.startsWith("训练分段")
-          ? `${day} 的训练分段无法核实，请核对工作段和恢复段记录后再试。`
-          : day
-            ? day + " 的" + subject + "待核实。"
-            : "",
+          ? segmentHint(day!)
+          : detail.startsWith("手表或当日活动")
+            ? `${day} 的运动记录与课表尚未确认关联。请在「训练」核对课程日期和完成记录，无法关联时可次日重新请求。`
+            : day
+              ? day + " 的" + subject + "待核实。"
+              : "",
   };
 }
 
@@ -184,35 +192,45 @@ async function repairedEvidence(deps: WeekDeps, user: string, job: PlanJob, asOf
     if (gap.calendar) await deps.gateway.getWeeklyPlan(user, weekFolder(monday));
     const first = gap.course?.[2] ?? scope.targets[0];
     if (!first || !scope.targets.includes(first)) return gap.hint;
-    const rows = facts.reserved.filter((r) => (gap.course ? encodeURIComponent(r.id) === gap.course[1] : r.date === missing));
+    const { ordered, conflict } = reservedCalendar(facts.reserved, first);
+    if (conflict) return `${conflict.date} ${FAILURE_HINTS.rolling_fixed_session_conflict}`;
+    const rows = ordered.filter((r) => (gap.course ? encodeURIComponent(r.id) === gap.course[1] : r.date === missing));
     if (!gap.calendar && (rows.length > 1 || (gap.legacyCourse && rows.length === 1 && !newer(rows[0]!.updatedAt)))) return gap.hint;
     if (!facts.reserved.length) return null;
     if (!deps.loadSnapshot) return gap.hint;
     const snapshot = await deps.loadSnapshot(user, asOf);
-    return facts.reserved.every((row) => verifiedReservedRun(row, snapshot.running_calibration, asOf, first, !!facts.dayStart)) ? null : gap.hint;
+    const invalid = ordered.find((row) => !verifiedReservedRun(row, snapshot.running_calibration, asOf, first, !!facts.dayStart));
+    return invalid ? `${invalid.date} 的自建或手表课的日期、剂量和关联待核实。` : null;
   }
-  const activities = facts.runs.filter((a) => a.shanghaiDay === missing);
+  const activities = (gap.kind === "分类" ? facts.activities : facts.runs).filter((a) => a.shanghaiDay === missing);
   if (gap.ledger && missing >= addDays(monday, -28) && missing <= scope.day) return null;
-  if (gap.work) {
-    const run = activities.find((a) => encodeURIComponent(a.labelId) === gap.work![1]);
-    const easy = Number(gap.work[2]);
-    return run && easy > 0 && completedWork([run], easy) ? null : gap.hint;
-  }
   const updated = activities.some((a) => newer(a.computedAt) || newer(a.syncedAt));
+  let runs = facts.runs;
   if (gap.long) {
-    const run = activities.find((a) => encodeURIComponent(a.labelId) === gap.long?.[1]);
-    if (!run || !facts.runs.every(knownRollingClass)) return gap.hint;
-    if (!facts.runs.some((a) => a.strideSessionClass?.startsWith("long_"))) return null;
-    if (!run.strideSessionClass?.startsWith("long_")) return gap.hint;
+    const [, label, rawParams] = gap.long;
+    const run = (gap.work ? runs : activities).find((a) => encodeURIComponent(a.labelId) === label);
+    if (!run || !runs.every(knownRollingClass)) return gap.hint;
+    if (!gap.work && !runs.some((a) => a.strideSessionClass?.startsWith("long_"))) return null;
+    if (run.strideSessionClass !== "long_easy") return gap.hint;
     try {
-      const params = residualSchema.parse(JSON.parse(gap.long[2]!));
-      return longRunResidual({ ...params, monday, runs: facts.runs, km: facts.km }) ? null : gap.hint;
+      const params = residualSchema.parse(JSON.parse(rawParams!));
+      if (!longRunResidual({ ...params, monday, runs, km: facts.km })) return gap.work ? `${run.shanghaiDay} 的长跑记录待核实。` : gap.hint;
     } catch {
       return gap.hint;
     }
+    if (!gap.work) return null;
+    runs = runs.filter((a) => a !== run);
+  }
+  if (gap.work) {
+    const [, label, pace] = gap.work;
+    const run = activities.find((a) => encodeURIComponent(a.labelId) === label);
+    const easy = Number(pace);
+    if (!run || !(easy > 0) || !completedWork([run], easy)) return gap.hint;
+    const next = runs.find((a) => !completedWork([a], easy));
+    return next ? segmentHint(next.shanghaiDay) : null;
   }
   if (gap.kind === "分类" || (gap.kind === "长跑" && !facts.runs.some((a) => a.strideSessionClass?.startsWith("long_"))))
-    return updated && facts.runs.every(knownRollingClass) ? null : gap.hint;
+    return updated && activities.every(knownRollingClass) && facts.runs.every(knownRollingClass) ? null : gap.hint;
   if (gap.kind === "手表") {
     const changed = facts.fixed.filter(
       (r) =>

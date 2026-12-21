@@ -934,10 +934,18 @@ test("Friday and Saturday after a verified Tuesday LR use only ordinary residual
       target: 50,
       lr: 14,
       easy: 330,
+      easyFast: 300,
       capMinutes: 60,
       windows: null,
     };
     assert.deepEqual(longRunResidual(input), { distance: 14, impossible: true });
+    for (const lapType of ["type2", "work"]) {
+      for (const pace of [320, 265, 0]) {
+        const lap = { lapIndex: 1, lapType, exerciseType: 2, distanceM: 18000, durationS: pace * 18 };
+        const run = { ...base, distanceM: 18000, durationS: 5760, laps: [lap] };
+        assert.equal(longRunResidual({ ...input, runs: [run], km: 18 })?.distance, pace === 320 ? 18 : undefined);
+      }
+    }
     assert.equal(longRunResidual({ ...input, km: 42 })?.impossible, false);
     for (const distance of [16, 20, 22, 24, 26, 28]) {
       const r = longRunResidual({ ...input, lr: 21, km: 42, runs: [{ ...base, distanceM: distance * 1000, durationS: distance * 350 }] });
@@ -1198,8 +1206,78 @@ test("W0 missing watch calendar, unreadable plan and historical gaps never decay
   }
 });
 
+test("replaying today's reserved quality checks the previous day before adding its dose", async () => {
+  for (const day of ["2026-08-08", "2026-08-03"])
+    for (const previous of ["quality", "easy", null]) {
+      const spec = {
+        schema: "run-workout/v1",
+        name: "tempo",
+        date: day,
+        note: null,
+        blocks: [
+          {
+            repeat: 1,
+            steps: [
+              {
+                step_kind: "work",
+                duration: { kind: "distance_m", value: 3000 },
+                target: { kind: "pace_s_km", low: 260, high: 240 },
+                note: null,
+                hr_cap_bpm: null,
+              },
+            ],
+          },
+        ],
+      };
+      const h = withCalendar(undefined, [{ id: "today", date: day, kind: "run", spec, meters: 3000, dose: null }]);
+      const snapshot = createAssessmentSnapshot();
+      snapshot.running_calibration.as_of_date = addDays(day, -1);
+      const frozen = new FrozenMasterPlanContextProvider(snapshot);
+      h.deps.contextProvider.loadSnapshot = frozen.loadSnapshot.bind(frozen);
+      const read = h.deps.contextProvider.loadRollingFacts;
+      h.deps.contextProvider.loadRollingFacts = async (...args) => {
+        const f = await read(...args);
+        f.activities = f.activities.filter((a) => a.shanghaiDay !== day);
+        const yesterday = addDays(day, -1);
+        if (f.activities.at(-1)!.shanghaiDay !== yesterday) {
+          f.activities.push({ ...f.activities.at(-1)!, labelId: yesterday, shanghaiDay: yesterday, date: new Date(yesterday) });
+          const initial = f.loads[2]!;
+          const pmc = advancePmc({ acute: initial.acuteLoad!, chronic: initial.chronicLoad! }, 66);
+          Object.assign(f.loads[1]!, { acuteLoad: pmc.acute, chronicLoad: pmc.chronic, trainingDose: 66, coverageStatus: "complete" });
+        }
+        f.activities.at(-1)!.strideSessionClass = previous;
+        const prev = f.loads[1]!;
+        const p = advancePmc({ acute: prev.acuteLoad!, chronic: prev.chronicLoad! }, 0);
+        Object.assign(f.loads[0]!, { acuteLoad: p.acute, chronicLoad: p.chronic, trainingDose: 0, coverageStatus: "rest_confirmed" });
+        return f;
+      };
+      const { master } = storedPlan();
+      master.lastGeneratedWeek = 0;
+      const result = await runScoped(master, h.deps, scopeOf({ day, earliestDate: addDays(day, 1), targets: [START_DATE], weekStarts: [START_DATE] }));
+      if (previous === "easy") assert.equal(result.decision, "completed");
+      else {
+        assert.match(result.decision === "infeasible" ? result.reason : "", previous ? /固定质量课相邻/ : /分类待核实/);
+        assert.equal(h.modelCalls.length, 0);
+      }
+    }
+});
+
 test("W0 standalone course enters the seed exactly once and an unverified watch dose blocks publication", async () => {
-  for (const mode of ["distance", "time", "low", "mismatch", "missing", "weak", "future", "today", "ambiguous", "target", "strength"]) {
+  for (const mode of [
+    "distance",
+    "time",
+    "low",
+    "mismatch",
+    "missing",
+    "weak",
+    "future",
+    "today",
+    "ambiguous",
+    "target",
+    "strength",
+    "prefix-first",
+    "target-first",
+  ]) {
     const day = mode === "today" ? "2026-08-09" : "2026-08-07",
       date = mode === "target" ? START_DATE : mode === "ambiguous" ? day : "2026-08-09";
     const spec = {
@@ -1223,16 +1301,21 @@ test("W0 standalone course enters the seed exactly once and an unverified watch 
         },
       ],
     };
-    const run = withCalendar(undefined, [
+    const courses = [
       {
         id: "prior-course",
         date,
         kind: mode === "strength" ? "strength" : "run",
         spec,
         meters: mode === "mismatch" ? 5000 : 8000,
-        dose: mode === "missing" || mode === "weak" ? null : mode === "low" ? 1 : mode === "mismatch" ? 45 : 36,
+        dose: mode === "missing" || mode === "weak" ? null : mode === "low" || mode.endsWith("-first") ? 1 : mode === "mismatch" ? 45 : 36,
       },
-    ]);
+    ];
+    if (mode.endsWith("-first")) {
+      courses.push({ ...courses[0]!, id: "target-course", date: START_DATE, spec: { ...spec, date: START_DATE }, dose: 36 });
+      if (mode === "target-first") courses.reverse();
+    }
+    const run = withCalendar(undefined, courses);
     const snapshot = createAssessmentSnapshot();
     if (mode === "weak") snapshot.running_calibration.threshold_speed_confidence = "none";
     snapshot.running_calibration.as_of_date = mode === "future" ? "2026-08-10" : "2026-08-06";
@@ -1252,6 +1335,9 @@ test("W0 standalone course enters the seed exactly once and an unverified watch 
     master.lastGeneratedWeek = 0;
     const r = await runScoped(master, run.deps, scopeOf({ day, earliestDate: addDays(day, 1), targets: [START_DATE], weekStarts: [START_DATE] }));
     if (!["distance", "time", "today", "missing"].includes(mode)) {
+      if (mode.endsWith("-first"))
+        assert.match(r.decision === "infeasible" ? r.reason : "", /^rolling_fixed_session_conflict：2026-08-10 .*\[reserved:target-course:2026-08-10\]$/);
+      if (mode === "low") assert.match(r.decision === "infeasible" ? r.reason : "", /^rolling_evidence_missing：2026-08-09 /);
       if (mode === "target" || mode === "strength") assert.match(r.decision === "infeasible" ? r.reason : "", /rolling_fixed_session_conflict：2026-08-/);
       assert.equal(r.decision, "infeasible", mode);
       assert.equal(run.modelCalls.length, 0);

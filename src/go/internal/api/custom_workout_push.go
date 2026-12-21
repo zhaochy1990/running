@@ -171,8 +171,8 @@ func (w *workoutRoutes) syncCustomWorkoutToWatch(ctx context.Context, uid string
 		id := prior.ID
 		priorID = &id
 		if prior.Status == storage.ScheduledWorkoutStatusPushed {
-			if prior.Provider != nil && *prior.Provider != info.Name {
-				return nil, &customWatchSyncError{status: http.StatusConflict, detail: "Prior watch provider changed"}
+			if prior.Provider == nil || *prior.Provider != info.Name || prior.Name == "" {
+				return nil, &customWatchSyncError{status: http.StatusConflict, detail: "Prior watch workout identity is unconfirmed"}
 			}
 			priorWasPushed = true
 			priorPushedDate = prior.Date
@@ -183,27 +183,22 @@ func (w *workoutRoutes) syncCustomWorkoutToWatch(ctx context.Context, uid string
 	// plus the prior pushed date when the workout moved; [STRIDE] prefix +
 	// exact name filtering keeps user-authored watch entries untouched.
 	if info.Capabilities.Has(provider.CapDeleteWorkout) {
-		sweepDates := map[string]bool{workout.Date: true}
-		if priorPushedDate != "" && priorPushedDate != workout.Date {
-			sweepDates[priorPushedDate] = true
-		}
-		for sweepDate := range sweepDates {
-			name := workout.Name
-			if priorWasPushed && priorPushedDate == sweepDate && prior.Name != "" {
-				name = prior.Name
-			}
-			deleted, err := w.pusher.DeleteScheduledWorkout(ctx, uid, sweepDate, name)
-			if err != nil || (priorWasPushed && priorPushedDate == sweepDate && !deleted) {
+		if priorWasPushed {
+			cleared, err := w.pusher.ClearCustomWorkout(ctx, uid, prior)
+			if err != nil || !cleared {
 				return nil, &customWatchSyncError{status: http.StatusConflict, detail: "Prior watch workout removal is unconfirmed"}
 			}
-			if priorWasPushed && priorPushedDate == sweepDate {
-				removed, err := w.swstore.ConfirmCustomWorkoutRemoval(ctx, uid, row.WorkoutID, prior.ID)
-				if err != nil {
-					return nil, &customWatchSyncError{status: http.StatusInternalServerError, detail: "Could not record watch removal"}
-				}
-				if !removed {
-					return nil, &customWatchSyncError{status: http.StatusConflict, detail: "Prior watch workout changed"}
-				}
+			removed, err := w.swstore.ConfirmCustomWorkoutRemoval(ctx, uid, row.WorkoutID, prior.ID)
+			if err != nil {
+				return nil, &customWatchSyncError{status: http.StatusInternalServerError, detail: "Could not record watch removal"}
+			}
+			if !removed {
+				return nil, &customWatchSyncError{status: http.StatusConflict, detail: "Prior watch workout changed"}
+			}
+		}
+		if priorPushedDate != workout.Date {
+			if _, err := w.pusher.DeleteScheduledWorkout(ctx, uid, workout.Date, workout.Name); err != nil {
+				return nil, &customWatchSyncError{status: http.StatusConflict, detail: "Target watch schedule is unconfirmed"}
 			}
 		}
 	} else if priorWasPushed {

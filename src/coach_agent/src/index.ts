@@ -83,6 +83,7 @@ export {
   knownRollingClass,
   longRunResidual,
   pendingRuns,
+  reservedCalendar,
   rollingMasterForDay,
   verifiedReservedRun,
   verifyRollingFacts,

@@ -568,3 +568,39 @@ func TestRollingCustomPushNeedsOneExactMirror(t *testing.T) {
 		}
 	}
 }
+
+func TestRollingReservedShanghaiDay(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	d := timefmt.ShanghaiDayStr(time.Now())
+	midnight, _ := time.ParseInLocation(time.DateOnly, d, timefmt.Shanghai)
+	for _, offset := range []time.Duration{-time.Microsecond, 0, 6 * time.Hour, 24*time.Hour - time.Microsecond, 24 * time.Hour, 30 * time.Hour} {
+		uid, master, rev := rollingGuardFixture(t, st)
+		g := claimedGuard(t, st, uid, master, rollingGuardFor(rev, d))
+		_, sc, _ := job.DecodeRollingRequest(g.InputJSON)
+		spec, meters, dose := "{}", 8000.0, 36.0
+		row, e := st.UpsertCustomWorkout(ctx, uid, UpsertCustomWorkoutInput{Date: d, Kind: "run", Name: "E", SpecJSON: &spec, TotalDistanceM: &meters, EstimatedDose: &dose, SaveToken: uuid.NewString()})
+		if e != nil {
+			t.Fatal(e)
+		}
+		g.FixedWorkoutIDs = []string{row.WorkoutID}
+		if e = st.db.Create(&DailyTrainingLoad{UserID: uid, Date: d, AlgorithmVersion: 2, CoverageStatus: "rest_confirmed", ComputedAt: time.Now().UTC()}).Error; e != nil {
+			t.Fatal(e)
+		}
+		if e = st.db.Create(&Activity{UserID: uid, LabelID: uuid.NewString(), Date: midnight.Add(offset).UTC(), SyncedAt: time.Now().UTC()}).Error; e != nil {
+			t.Fatal(e)
+		}
+		g.ExpectedInputs, e = st.RollingInputs(ctx, uid, sc)
+		if e != nil {
+			t.Fatal(e)
+		}
+		_, e = st.ApplyRollingWeeklyPlans(ctx, uid, []WeeklyPlanBatchItem{rollingWeek(rollingDate(7)), rollingWeek(rollingDate(14))}, master, g)
+		if offset >= 0 && offset < 24*time.Hour {
+			if !errors.Is(e, ErrWeeklyPlanBoundaryChanged) {
+				t.Errorf("inside day %s: %v", offset, e)
+			}
+		} else if e != nil {
+			t.Errorf("outside day %s: %v", offset, e)
+		}
+	}
+}

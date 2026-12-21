@@ -37,6 +37,7 @@ const pushDateWindowDays = 7
 // provider binding (registry) and constructs the concrete adapter — the api
 // package stays free of provider/registry imports (ADR 0013/0018).
 type WorkoutPusher interface {
+	ClearCustomWorkout(ctx context.Context, user string, prior *storage.ScheduledWorkout) (bool, error)
 	// Info returns the user's bound provider static info (name + capabilities).
 	Info(ctx context.Context, user string) (provider.ProviderInfo, error)
 	// PushRunWorkout pushes a normalized run workout, returning the watch-side id.

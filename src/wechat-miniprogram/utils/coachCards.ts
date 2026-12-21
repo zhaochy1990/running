@@ -975,7 +975,7 @@ export interface WeeklyJob {
 
 const WEEKLY_FAILURE_NOTES: Record<string, string> = {
   rolling_fixed_session_conflict: '请在「训练」核对已有课程，调整冲突日期后再试。',
-  rolling_evidence_missing: '训练负荷尚未核实，请查看同步覆盖和分析进度。',
+  rolling_evidence_missing: '训练负荷、分段或课程关联待核实，请向教练查询本次排课状态。',
   rolling_schedule_conflict: '按当前的可用训练日，这次排不出安全的课表，请检查可用训练日后再试。',
   rolling_dependency_pending: '请先核实或生成本周课表，再请求下周。',
   rolling_state_changed: '计划在排课期间发生了变化，请刷新训练计划后重新发送排课请求。',

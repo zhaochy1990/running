@@ -161,6 +161,12 @@ export function verifyRollingFacts(facts: RollingFacts | undefined, asOf: string
   };
 }
 
+export function reservedCalendar(rows: ReservedWorkout[], firstOpen: string | undefined) {
+  const ordered = [...rows].sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
+  const conflict = ordered.find((r) => (!r.watch && r.kind === "run" && firstOpen && r.date >= firstOpen) || r.kind === "strength");
+  return { ordered, conflict };
+}
+
 export function verifiedReservedRun(
   r: ReservedWorkout,
   calibration: ContextSnapshot["running_calibration"],
@@ -353,9 +359,11 @@ export function longRunResidual(input: {
   target: number;
   lr: number | null;
   easy: number;
+  easyFast?: number | undefined;
   capMinutes: number;
   windows: number[] | null;
 }) {
+  const easyFast = input.easyFast ?? input.easy;
   const longs = input.runs.filter((a) => a.strideSessionClass?.startsWith("long_"));
   const a = longs[0];
   if (
@@ -380,14 +388,19 @@ export function longRunResidual(input: {
       Number.isFinite(a.distanceM + a.durationS + a.strideDose)
     ) ||
     input.lr == null ||
-    !(input.easy > 0)
+    !(easyFast > 0 && easyFast <= input.easy)
   )
     return null;
   if (
     a.laps?.some(
       (l) =>
         ((l.lapType === "type2" && l.exerciseType === 2) || l.lapType === "work") &&
-        (!l.durationS || !l.distanceM || (l.durationS * 1000) / l.distanceM < input.easy - 0.5),
+        (!l.durationS ||
+          !l.distanceM ||
+          l.durationS <= 0 ||
+          l.distanceM <= 0 ||
+          !Number.isFinite(l.durationS + l.distanceM) ||
+          (l.durationS * 1000) / l.distanceM < easyFast - 0.5),
     )
   )
     return null;

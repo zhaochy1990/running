@@ -84,8 +84,7 @@ func TestPushCustomWorkoutIdempotentReplaySupersedesPrior(t *testing.T) {
 	h, _, pusher, swstore := newCustomPushHarness(t)
 	pushed := int64(11)
 	pushDate := "2026-08-12"
-	swstore.prior = &storage.ScheduledWorkout{ID: pushed, Date: pushDate, Status: storage.ScheduledWorkoutStatusPushed}
-	swstore.priorWorkoutID = "w-custom"
+	pushedPriorFor(swstore, pushDate)
 
 	resp := h.postCustomPush(t, "u1", "w-custom", "")
 	if resp.Code != http.StatusOK {
@@ -232,5 +231,41 @@ func TestCustomMoveUnknownPushStateIsNotSynced(t *testing.T) {
 		if got.WatchSynced || device.runCalls != 0 || got.Date != date {
 			t.Errorf("unknown watch state on %s", date)
 		}
+	}
+}
+
+func TestCustomWatchRemovalRequiresConfirmation(t *testing.T) {
+	for _, remove := range []bool{false, true} {
+		for _, confirmed := range []bool{false, true} {
+			h, _, device, rows := newCustomPushHarness(t)
+			rows.prior = pushedSwRow("w-custom", "coros", "17", "2026-08-12")
+			rows.priorWorkoutID = "w-custom"
+			device.absent = true
+			device.emptyDay = confirmed
+			if remove {
+				r := h.do(http.MethodDelete, "/api/users/me/custom-workouts/w-custom", h.bearer(t, "u1"))
+				if r.Code != http.StatusNoContent || device.runCalls != 0 {
+					t.Fatal(r.Code)
+				}
+			} else {
+				r := h.postCustomPush(t, "u1", "w-custom", "")
+				if confirmed && (r.Code != http.StatusOK || device.runCalls != 1 || len(rows.recorded) != 1) || !confirmed && (r.Code != http.StatusConflict || device.runCalls != 0) {
+					t.Errorf("empty=%v code=%d sends=%d", confirmed, r.Code, device.runCalls)
+				}
+			}
+			if (rows.prior.Status == storage.ScheduledWorkoutStatusSkipped) != confirmed {
+				t.Errorf("delete=%v empty=%v status=%s", remove, confirmed, rows.prior.Status)
+			}
+		}
+	}
+}
+
+func TestRePushRejectsUnidentifiedPrior(t *testing.T) {
+	h, _, device, rows := newCustomPushHarness(t)
+	pushedPriorFor(rows, "2026-08-12")
+	rows.prior.Name = ""
+	r := h.postCustomPush(t, "u1", "w-custom", "")
+	if r.Code != http.StatusConflict || device.runCalls != 0 || len(device.deleteCalls) != 0 {
+		t.Fatal("unknown prior was sent or deleted")
 	}
 }

@@ -448,3 +448,43 @@ func TestDeleteScheduledWorkoutNameFilterMatchesHRCapSuffix(t *testing.T) {
 		t.Fatalf("deleted=%v deletes=%d, want true/1", deleted, deletes)
 	}
 }
+
+func TestClearCustomWorkoutRequiresEmptyOrExactIdentity(t *testing.T) {
+	const old = `{"happenDay":"20260504","idInPlan":17,"id":"old"}`
+	const other = `{"happenDay":"20260504","idInPlan":19,"id":"other"}`
+	const matching = `{"idInPlan":17,"name":"[STRIDE] Easy"}`
+	for _, c := range []struct {
+		entities, programs string
+		clear              bool
+		writes             int
+	}{
+		{"[]", "[]", true, 0},
+		{"null", "[]", false, 0},
+		{"[]", "null", false, 0},
+		{"[" + other + "]", `[{"idInPlan":19,"name":"[STRIDE] Easy"}]`, false, 0},
+		{"[" + old + "]", `[{"idInPlan":17,"name":"my session"}]`, false, 0},
+		{"[" + old + "]", "[]", false, 0},
+		{"[" + old + "]", "[" + matching + "," + matching + "]", false, 0},
+		{"[" + old + "," + old + "]", "[" + matching + "]", false, 0},
+		{"[" + old + "," + other + "]", "[" + matching + `,{"idInPlan":19,"name":"[STRIDE] Easy"}]`, true, 1},
+	} {
+		writes := 0
+		mux := deleteScheduleMux(c.entities, c.programs)
+		mux.HandleFunc("/training/schedule/update", func(w http.ResponseWriter, r *http.Request) { writes++; writeEnvelope(w, resultSuccess, `{}`) })
+		p := newTestProvider(t, mux, newFakeWriter())
+		clear, e := p.ClearCustomWorkout(context.Background(), testUID, "2026-05-04", "Easy", "17")
+		if e != nil || clear != c.clear || writes != c.writes {
+			t.Errorf("case %v: clear=%v writes=%d err=%v", c, clear, writes, e)
+		}
+	}
+}
+
+func TestClearCustomWorkoutFailedReadCannotConfirmAbsence(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/training/schedule/query", func(w http.ResponseWriter, r *http.Request) { http.Error(w, "unavailable", http.StatusBadRequest) })
+	mux.HandleFunc("/training/schedule/update", func(w http.ResponseWriter, r *http.Request) { t.Error("write after failed read") })
+	p := newTestProvider(t, mux, newFakeWriter())
+	if clear, e := p.ClearCustomWorkout(context.Background(), testUID, "2026-05-04", "Easy", "17"); clear || e == nil {
+		t.Fatalf("clear=%v err=%v", clear, e)
+	}
+}
