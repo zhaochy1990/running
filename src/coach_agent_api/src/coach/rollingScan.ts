@@ -1,13 +1,6 @@
 /**
  * #858 PR-C 下半——夜检扫描（rolling-scan）判定与编排；#858 PR-D 增补伤病前置。
  *
- * 每个 active v3 master 计划用户两个纯读判定（零 LLM）：
- *   a. 边界/掉队滚动：lastGeneratedWeek = 快照有课周 ∪ Go list 周行（判定函数
- *      与 worker rolling handler 共享单源），computeRollingWindow 非空 →
- *      enqueue `generate_rolling_block`；
- *   b. 偏差检测：最近一个完整周（本周一−7）的 weekly 行 + 当周活动 →
- *      assessWeek 非 within_tolerance → enqueue `generate_adjustment`
- *      （create_pending=true，reason=检测 preselect）。
  *
  * #858 PR-D 伤病前置（judgeUserScan ⓪ 步）：active plan_injury_state 行存在时
  * 跳过 a/b——mode=reduced → enqueue `generate_maintenance`（当前周已有维持行
@@ -35,7 +28,7 @@ import {
   storedWeeklyDocOf,
   toScanActivityRefs,
 } from "@stride/coach-agent";
-import { type InjuryStateRow, rollingMasterIdOf, snapshotLastGeneratedWeek, type WeeklyPlanWeekRow, weeklyMaxWeek } from "@stride/coach-agent-worker";
+import { type InjuryStateRow, rollingMasterIdOf, type WeeklyPlanWeekRow, weeklyMaxWeek } from "@stride/coach-agent-worker";
 import { getLogger } from "@stride/common";
 import { addDays, mondayOnOrBefore, type RollingScope, RollingScopeSchema, shanghaiDay, type WeeklyPlan } from "@stride/contract";
 import { blockKeyOf, blockScopeOf, hasPublicationHole, residualWeekOmittable, type ScopePlanFacts } from "./rollingScope.js";
@@ -138,12 +131,9 @@ export interface ScanDecision {
 export function judgeUserScan(args: { plan: ScanPlanRef; context: ScanUserContext; asOf: string }): ScanDecision {
   const { plan, context, asOf } = args;
   const masterId = rollingMasterIdOf(plan.content, plan.planId);
-  const lastGeneratedWeek = Math.max(
-    snapshotLastGeneratedWeek(plan.content),
-    weeklyMaxWeek(
-      plan.content,
-      context.weeklyRows.map((row) => row.week_start),
-    ),
+  const lastGeneratedWeek = weeklyMaxWeek(
+    plan.content,
+    context.weeklyRows.map((row) => row.week_start),
   );
   const master = fromStoredContent({ content: plan.content, masterPlanId: masterId, lastGeneratedWeek });
   const asOfDay = shanghaiDay(asOf);
@@ -466,12 +456,9 @@ async function weekIsMaintenance(store: RollingScanStore, userId: string, curren
 /** 判定一致性断言入口（dry-run 脚本用）：判定输出 vs computeRollingWindow/assessWeek 直调。 */
 export function assertDecisionConsistent(decision: ScanDecision, args: { plan: ScanPlanRef; context: ScanUserContext; asOf: string }): boolean {
   const masterId = rollingMasterIdOf(args.plan.content, args.plan.planId);
-  const lastGeneratedWeek = Math.max(
-    snapshotLastGeneratedWeek(args.plan.content),
-    weeklyMaxWeek(
-      args.plan.content,
-      args.context.weeklyRows.map((row) => row.week_start),
-    ),
+  const lastGeneratedWeek = weeklyMaxWeek(
+    args.plan.content,
+    args.context.weeklyRows.map((row) => row.week_start),
   );
   const master = fromStoredContent({ content: args.plan.content, masterPlanId: masterId, lastGeneratedWeek });
   const window = computeRollingWindow({ skeleton: master.skeleton, planStartMonday: master.planStartMonday, asOf: args.asOf, lastGeneratedWeek });

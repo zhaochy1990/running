@@ -97,7 +97,10 @@ async function finishedReply(
   if (resolution.kind !== "binding" || resolution.binding.state === "stale") return { message: FAILURE_HINTS.rolling_state_changed! };
   if (resolution.binding.state === "delivered") return { message: `${target}课表已生成（${range}）。可以在「训练」里查看。` };
   if (resolution.binding.state === "available") return { message: existingMessage };
-  if (job.status === "failed") return { message: `${target}课表没有生成。${resolution.binding.missing_day ?? ""}${failureMessageOf(job.errorCode)}` };
+  if (job.status === "failed")
+    return {
+      message: `${target}课表没有生成。${resolution.binding.missing_day ? resolution.binding.missing_day + " 的负荷待核实。" : ""}${failureMessageOf(job.errorCode)}`,
+    };
   const result = parseResult(job.resultJson);
   const omitted = Array.isArray(result?.omitted_weeks) ? result.omitted_weeks : [];
   const reason = typeof result?.reason === "string" ? result.reason : "";

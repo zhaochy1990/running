@@ -45,7 +45,7 @@ function rollingAction(decision: ReturnType<typeof decisionOf>) {
 }
 
 test("a boundary scan freezes the next block with scan origin and tomorrow as the earliest publishable date", () => {
-  const decision = decisionOf(scanPlan(), "2026-09-14T21:00:00.000+08:00");
+  const decision = decisionOf(scanPlan(), "2026-09-14T21:00:00.000+08:00",[{week_start:"2026-09-14",master_plan_id:MASTER_ID,revision:1}]);
   const action = rollingAction(decision);
   assert.equal(action.idempotencyKey, `rolling:${USER_ID}:${MASTER_ID}:7:20260914`);
   assert.deepEqual(action.input.scope, {
@@ -118,5 +118,15 @@ test("the scan runner hands the frozen scope to the enqueuer inside the job inpu
   const job = enqueued.find((call) => call.jobType === "generate_rolling_block");
   assert.ok(job);
   const input = JSON.parse(job.inputJson) as { scope: { kind: string; origin: string; targets: string[] } };
-  assert.deepEqual([input.scope.kind, input.scope.origin, input.scope.targets.length], ["block", "scan", 4]);
+  assert.deepEqual([input.scope.kind, input.scope.origin, input.scope.targets.length], ["block", "scan", 5]);
+});
+
+test("a snapshot alone cannot advance the cursor, and the scan can only reserve an unelapsed Monday slot",()=>{
+ const plan=scanPlan();
+ Object.assign(plan.content.availability as object,{available_training_windows:[{day:"monday",start_time:"05:45",end_time:"07:00"}]});
+ const early=decisionOf(plan,"2026-09-14T00:00:00+08:00");
+ assert.equal(early.lastGeneratedWeek,0);
+ assert.equal(rollingAction(early).input.scope.start_week,6);
+ assert.equal(rollingAction(early).input.scope.earliest_date,"2026-09-14");
+ assert.equal(rollingAction(decisionOf(plan,"2026-09-14T06:00:00+08:00")).input.scope.earliest_date,"2026-09-15");
 });
