@@ -102,7 +102,7 @@ function deterministicDeps(existingWeeklyDoc?: (weekStart: string) => Promise<We
     modelCalls,
     deps: {
       contextProvider: Object.assign(new FrozenMasterPlanContextProvider(createAssessmentSnapshot(), stableActivities()), {
-        async loadRollingFacts(_id: string, start: string, end: string): Promise<RollingFacts> {
+        async loadRollingFacts(_id: string, start: string, end: string, _fixedThrough?: string): Promise<RollingFacts> {
           const activities = stableActivities()
             .filter((a) => a.shanghaiDay >= start && a.shanghaiDay <= end)
             .map((a) => ({
@@ -669,6 +669,8 @@ test("S10 partial caused by explicitly excluded activity rebuilds once only with
   run.loadCoverage = "complete";
   f.activities.push({ ...run, sport: "bike", labelId: "other", excludedFromPmc: true, strideDose: null });
   f.loads[0]!.coverageStatus = "partial";
+  for (const item of f.activities) item.computedAt = new Date(day + "T02:00Z");
+  f.loads[0]!.computedAt = new Date(day + "T03:00Z");
   const read = () => verifyRollingFacts(f, day + "T20:00:00+08:00");
   assert.equal(read().missing, day);
   f.coverage = { stages: [{ stage: "recent_raw", readiness: "ready", scannedFrom: "2026-09-01", scannedTo: day, gaps: [] }] } as unknown as NonNullable<
@@ -702,6 +704,11 @@ test("S7 a preview-only marathon peak cannot satisfy the written week's LR gate"
   })) as LoadPlan["weeks"];
   const checks = validateLoad(storedPlan().master.policy, weeks, [80, 80, 80, 80], 0, "FM", undefined, undefined, 0, new Set([1]));
   assert.equal(checks.find((c) => c.id === "L3 LR曲线")?.pass, false);
+  weeks[0]!.km = 50;
+  assert.equal(
+    validateLoad(storedPlan().master.policy, weeks, [50, 50, 50, 50], 0, "FM", undefined, false, 0, new Set([1])).find((c) => c.id === "L3 LR曲线")?.pass,
+    true,
+  );
 });
 
 test("S6 only a linked completed activity can remove a fixed course", async () => {
@@ -710,10 +717,21 @@ test("S6 only a linked completed activity can remove a fixed course", async () =
   const f = await deterministicDeps().deps.contextProvider.loadRollingFacts("u", "2026-09-01", day);
   const session = { kind: "run", date: day, session_index: 0, spec: { date: day, type: "E", blocks: [] } } as unknown as WeeklyPlan["sessions"][number];
   const run = f.activities.at(-1)!;
-  const pushed = { index: 0, status: "pushed", label: null, spec: session.spec };
+  const pushed = {
+    monday: "2026-10-26",
+    planned: day,
+    date: day,
+    pushedAt: new Date(day + "T05:00Z"),
+    index: 0,
+    status: "pushed",
+    label: null,
+    spec: session.spec,
+  };
   const done = { ...pushed, status: "completed", label: run.labelId };
+  assert.deepEqual(pendingRuns([session], [], []), [session]);
   assert.equal(pendingRuns([session], [], [run]), null);
   assert.deepEqual(pendingRuns([session], [pushed], [run]), [session]);
+  assert.equal(pendingRuns([session], [{ ...pushed, pushedAt: new Date(day + "T00:00Z") }], [run]), null);
   assert.deepEqual(pendingRuns([session], [pushed], []), [session]);
   assert.deepEqual(pendingRuns([session], [done], [run]), []);
   assert.deepEqual(pendingRuns([session], [done], [run, { ...run, labelId: "extra" }]), []);
@@ -739,6 +757,17 @@ test("S7 weekly totals cannot conceal a stronger individual session", async () =
   const e = (dose: number) => ({ role: "E", easy: true, dose, distance: 6, intensity: 0 });
   assert.equal(reducedCourses([e(40), e(40)], [e(50), e(30)]), false);
   assert.equal(reducedCourses([e(40), e(40)], [e(40), e(35)]), true);
+  assert.equal(reducedCourses([e(50), e(30)], [e(40), e(40)]), false);
+  assert.equal(
+    reducedCourses(
+      [e(50)],
+      [
+        { ...e(25), distance: 3 },
+        { ...e(24), distance: 3 },
+      ],
+    ),
+    true,
+  );
 });
 
 test("S1 reclassification and S10 missing daily increment require trustworthy calculation and sync", async () => {
@@ -809,4 +838,176 @@ test("S10 a verified Wednesday quality segment leaves one M and one LR and no pa
       ["M", "LR"],
     );
   }
+});
+
+test("partial must agree with the actual dose, calculation time and prior state", async () => {
+  const day = "2026-10-28",
+    f = await deterministicDeps().deps.contextProvider.loadRollingFacts("u", "2026-09-01", day);
+  f.coverage = { stages: [{ stage: "recent_raw", readiness: "ready", scannedFrom: "2026-09-01", scannedTo: day, gaps: [] }] } as unknown as NonNullable<
+    RollingFacts["coverage"]
+  >;
+  const a = f.activities.at(-1)!;
+  f.activities.push({ ...a, labelId: "excluded", sport: "bike", excludedFromPmc: true, strideDose: null });
+  const l = f.loads[0]!;
+  l.coverageStatus = "partial";
+  const read = () => verifyRollingFacts(f, day + "T20:00+08:00");
+  for (const d of [40, 140]) {
+    l.trainingDose = d;
+    assert.equal(read().missing, day);
+  }
+  l.trainingDose = 66;
+  f.activities.at(-1)!.computedAt = new Date(day + "T03:00Z");
+  a.computedAt = new Date(day + "T04:00Z");
+  l.computedAt = new Date(day + "T03:00Z");
+  assert.equal(read().missing, day);
+  l.computedAt = a.computedAt;
+  assert.ok(read().pmc);
+  l.acuteLoad! += 1;
+  assert.equal(read().missing, day);
+});
+
+test("COROS workout groups have independent indices and kilometre laps never prove work", async () => {
+  const { completedWork } = await import("./facts.js");
+  const f = await deterministicDeps().deps.contextProvider.loadRollingFacts("u", "2026-09-01", "2026-10-28");
+  const a = { ...f.activities.at(-1)!, strideSessionClass: "quality", durationS: 2400, distanceM: 8000 };
+  const laps = [
+    { lapIndex: 1, lapType: "type2", exerciseType: 2, durationS: 960, distanceM: 4000 },
+    { lapIndex: 2, lapType: "type2", exerciseType: 3, durationS: 1440, distanceM: 4000 },
+  ];
+  const auto = laps.map((l) => ({ ...l, lapType: "autoKm" }));
+  assert.deepEqual(completedWork([{ ...a, laps: [...auto, ...laps] }], 300), { quality: 1, intensity: 4 });
+  for (const group of [auto, [...laps, laps[0]!], laps.map((l) => ({ ...l, exerciseType: null }))])
+    assert.equal(completedWork([{ ...a, laps: group }], 300), null);
+});
+
+test("moved Friday run uses Sunday exactly once and a cross-week push blocks unowned dates", async () => {
+  const { effectiveFixedWeek } = await import("./facts.js");
+  const friday = "2026-10-30",
+    sunday = "2026-11-01";
+  const doc = createTestWeeklyPlanDoc(12) as WeeklyPlan;
+  const s = doc.sessions.find((s) => s.kind === "run")!;
+  const spec = { date: friday, type: "E", blocks: [] };
+  doc.sessions = [{ ...s, date: friday, spec } as unknown as typeof s];
+  const push = { monday: "2026-10-26", planned: friday, date: sunday, index: 0, status: "pushed", label: null, spec: { ...spec, date: sunday } };
+  const moved = effectiveFixedWeek(doc, push.monday, [push]);
+  assert.deepEqual(
+    moved?.sessions.map((s) => s.date),
+    [sunday],
+  );
+  const watch = { ...push, spec: { date: sunday, blocks: [] } };
+  assert.deepEqual(
+    effectiveFixedWeek(doc, push.monday, [watch])?.sessions.map((s) => s.date),
+    [sunday],
+  );
+  assert.equal(effectiveFixedWeek(doc, push.monday, [{ ...watch, spec: { date: sunday, blocks: [{ repeat: 2 }] } }]), null);
+  assert.equal(effectiveFixedWeek(doc, push.monday, [push, push]), null);
+  assert.equal(effectiveFixedWeek(doc, push.monday, [{ ...push, date: "2026-11-02" }]), null);
+  assert.equal(effectiveFixedWeek(doc, push.monday, [{ ...push, planned: "2026-10-29" }]), null);
+});
+
+test("Friday and Saturday after a verified Tuesday LR use only ordinary residual capacity", async () => {
+  const { longRunResidual } = await import("./facts.js");
+  const base = {
+    labelId: "lr",
+    date: new Date("2032-03-02T01:00Z"),
+    shanghaiDay: "2032-03-02",
+    sport: "run",
+    name: "run",
+    distanceM: 14000,
+    durationS: 4900,
+    strideDose: 70,
+    loadCoverage: "complete",
+    algorithmVersion: 2,
+    strideSessionClass: "long_easy",
+  };
+  for (const days of [[5, 6], [6]]) {
+    const input = {
+      monday: "2032-03-01",
+      since: Date.parse("2032-02-28"),
+      runs: [base],
+      remaining: days,
+      daysMax: days.length,
+      double: false,
+      quality: 0,
+      km: 14,
+      target: 50,
+      lr: 14,
+      easy: 330,
+      capMinutes: 60,
+      windows: null,
+    };
+    assert.deepEqual(longRunResidual(input), { distance: 14, impossible: true });
+    assert.equal(longRunResidual({ ...input, km: 42 })?.impossible, false);
+    for (const change of [
+      { strideSessionClass: "long_quality" },
+      { labelId: "" },
+      { durationS: null },
+      { shanghaiDay: "2032-02-24" },
+      { loadCoverage: "partial" },
+    ])
+      assert.equal(longRunResidual({ ...input, runs: [{ ...base, ...change }] }), null);
+    assert.equal(longRunResidual({ ...input, since: undefined }), null);
+    assert.equal(longRunResidual({ ...input, km: 36, quality: 1 })?.impossible, true);
+  }
+});
+
+test("HM Friday and Saturday after one LR publish only a safe next week for an omittable block or X", async () => {
+  for (const m of ["2026-11-30", "2026-10-26", "2026-09-28"])
+    for (const n of [4, 5])
+      for (const kind of ["block", "target_only", "mandatory"]) {
+        const day = addDays(m, n),
+          next = addDays(m, 7),
+          run = deterministicDeps();
+        const { master } = storedPlan([], "1:25:00");
+        master.race.distance = "HM";
+        const read = run.deps.contextProvider.loadRollingFacts;
+        run.deps.contextProvider.loadRollingFacts = async (...args) => {
+          const f = await read(...args);
+          const a = f.activities.find((a) => a.shanghaiDay === addDays(m, 1))!;
+          a.strideSessionClass = "long_easy";
+          a.distanceM = 14000;
+          a.durationS = 4200;
+          f.activities = f.activities.filter((r) => r.shanghaiDay < m || r === a);
+          f.loads.reverse();
+          let p: ReturnType<typeof advancePmc> | undefined;
+          for (const l of f.loads) {
+            if (l.date < m) {
+              p = { acute: l.acuteLoad!, chronic: l.chronicLoad! };
+              continue;
+            }
+            const d = l.date === a.shanghaiDay ? 66 : 0;
+            p = advancePmc(p!, d);
+            l.acuteLoad = p.acute;
+            l.chronicLoad = p.chronic;
+            l.trainingDose = d;
+            l.coverageStatus = d ? "complete" : "rest_confirmed";
+          }
+          return f;
+        };
+        const targets = kind === "block" ? [m, next] : kind === "target_only" ? [next] : [m];
+        const s = scopeOf({
+          day,
+          earliestDate: kind === "target_only" ? next : addDays(day, 1),
+          targets,
+          weekStarts: targets,
+          kind: kind === "target_only" ? kind : "block",
+          activeSince: Date.parse("2026-08-09"),
+          omittable: kind === "block" ? [m] : [],
+        });
+        const r = await runScoped(master, run.deps, s);
+
+        if (kind === "mandatory") {
+          assert.equal(r.decision, "infeasible");
+          if (r.decision === "infeasible") assert.equal(r.failedChecks[0]?.id, "rolling_schedule_conflict");
+          continue;
+        }
+        assert.equal(r.decision, "completed");
+        if (r.decision !== "completed") continue;
+        assert.deepEqual(
+          r.weeklyDocs.map((d) => d.week_name.slice(0, 10)),
+          [next],
+        );
+        assert.deepEqual(r.omittedWeeks, [m]);
+        assert.equal(r.audit.summary.fail, 0);
+      }
 });

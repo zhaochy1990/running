@@ -69,6 +69,8 @@ type WeeklyPlanBoundaryExpectation struct {
 }
 
 type RollingPublishGuard struct {
+	OmittedWeek                      string
+	proofWeek                        string
 	SlotDeadline                     time.Time
 	ExpectedInputs, JobID, InputJSON string
 	ClaimAttempt                     int
@@ -130,7 +132,7 @@ func (s *Store) ListActiveWeeklyPlans(ctx context.Context, userID string) ([]Wee
 	}
 	var plans []WeeklyPlan
 	if err := s.db.WithContext(ctx).
-		Select("plan_id", "user_id", "master_plan_id", "week_start", "content_version", "content", "status", "revision", "created_at", "updated_at").
+		Select("plan_id", "user_id", "master_plan_id", "omission_job_id", "week_start", "content_version", "content", "status", "revision", "created_at", "updated_at").
 		Where("user_id = ? AND status = ?", uid, WeeklyPlanStatusActive).
 		Order("week_start DESC").
 		Find(&plans).Error; err != nil {
@@ -514,6 +516,11 @@ func (s *Store) applyWeeklyPlansBatch(
 				if err != nil {
 					return err
 				}
+				if guard != nil && guard.proofWeek == week.item.WeekStart {
+					if err := tx.Model(created).UpdateColumn("omission_job_id", guard.JobID).Error; err != nil {
+						return err
+					}
+				}
 				results[week.index] = batchResultOf(created, replaced)
 			}
 			if guard != nil && !guard.SlotDeadline.IsZero() && !time.Now().Before(guard.SlotDeadline) {
@@ -525,9 +532,13 @@ func (s *Store) applyWeeklyPlansBatch(
 			return nil
 		}, opts...)
 	}
-	err = apply()
-	if isDeadlock(err) {
+	if guard != nil {
+		err = withDeadlockRetry(apply)
+	} else {
 		err = apply()
+		if isDeadlock(err) {
+			err = apply()
+		}
 	}
 	if err != nil {
 		return nil, err

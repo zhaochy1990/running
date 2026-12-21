@@ -316,3 +316,33 @@ test("rolling HM taper retries a 1.33 placement at unchanged P6 and rejects exha
   assert.equal(blocked.ok, false);
   assert.match(blocked.failures.join(" "), /P6/);
 });
+
+test("a completed LR allows a remaining Sunday easy run without another LR", () => {
+  const row = {
+    week: 1,
+    role: "taper" as const,
+    phase: "final_quality" as const,
+    totalKm: 8,
+    completedKm: 42,
+    completedLongKm: 14,
+    remainingDays: [6],
+    remainingMax: 1,
+    settledThrough: "2026-10-24",
+    longRunKm: null,
+    qualitySessions: 0,
+    qualityFamily: "",
+    rolling: true,
+    distance: "HM" as const,
+    zones: ZONES,
+  };
+  const result = scheduleWeeks([{ week: 1, courses: [eSlot("interval")] }], {
+    ...CTX,
+    rows: [row],
+    availability: { availableWeekdays: [6], windowMinutes: null, allowsDoubleSessions: false },
+  });
+  assert.equal(result.ok, true, result.failures.join(","));
+  assert.deepEqual(
+    result.weeks[0]!.sessions.map((s) => s.type),
+    ["E"],
+  );
+});

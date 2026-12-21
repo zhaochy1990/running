@@ -63,7 +63,7 @@ export function measuredWeeks(scheduled: ScheduledOutcome, rows: ContentWeekRow[
   return scheduled.weeks.map(({ week, sessions }) => {
     const row = rows.find((r) => r.week === week)!;
     let km = row.completedKm ?? 0,
-      lr = 0,
+      lr = row.completedLongKm ?? 0,
       dose = 0,
       intensity = 0,
       q = 0;
@@ -127,14 +127,17 @@ export function reviewLoad(
 }
 
 export function reducedCourses(before: ReturnType<typeof measuredWeeks>[number]["courses"], after: typeof before) {
-  const remaining = [...before].sort((a, b) => a.dose - b.dose);
+  const remaining = before.map((c) => ({ ...c })).sort((a, b) => a.dose - b.dose);
   for (const c of [...after].sort((a, b) => b.dose - a.dose)) {
     const i = remaining.findIndex((b) => b.role === c.role && b.dose + 1e-6 >= c.dose && b.intensity + 1e-6 >= c.intensity && b.distance + 1e-6 >= c.distance);
-    if (i < 0) {
-      if (!c.easy || !before.some((b) => b.role === c.role && b.dose >= c.dose && b.intensity >= c.intensity && b.distance >= c.distance)) return false;
-      continue;
+    if (i < 0) return false;
+    const slot = remaining[i]!;
+    if (!slot.easy) remaining.splice(i, 1);
+    else {
+      slot.dose -= c.dose;
+      slot.distance -= c.distance;
+      slot.intensity -= c.intensity;
     }
-    remaining.splice(i, 1);
   }
   return remaining.every((c) => c.easy);
 }

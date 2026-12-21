@@ -500,7 +500,7 @@ function placeNormalWeek(
   };
   const deadlineOf = (di: number, lastQ: number, remaining: number) => remaining > qSlotsFrom(di + 1, lastQ);
   // E 日预算（P1 训练日帽前置）：daysMax − LR日 − 质量课日；溢出槽位走双练/剪除（后置处置）
-  const eDayBudget = Math.max(0, daysMax - 1 - bag.courses.filter((c) => c.kind === "course" && c.type !== "LR").length);
+  const eDayBudget = Math.max(0, daysMax - (row.completedLongKm ? 0 : 1) - bag.courses.filter((c) => c.kind === "course" && c.type !== "LR").length);
   let eDaysUsed = 0;
   let lastQ = -10;
   let state = { ...pmc };
@@ -560,6 +560,13 @@ function placeNormalWeek(
     }
   }
   if (lr != null) dayCourses[6]!.push(lr);
+  if (row.completedLongKm)
+    for (const d of [6, 5]) {
+      if (es.length && isAvailable(d) && eDaysUsed < eDayBudget) {
+        dayCourses[d]!.push(es.shift()!);
+        eDaysUsed++;
+      }
+    }
 
   // 余量处置：P5 双练准入（周量 >110km 且用户许可，附到质量课日）；准入不了的余量课
   // 没有合法空日——固定课包不静默剪除（devops#1054：此前剪掉 E 槽位后量能收敛就
@@ -621,7 +628,7 @@ function bagCapacityConflictOf(count: number, row: ContentWeekRow, ctx: SingleWe
  */
 function eFlavorOf(di: number, qualityWds: Set<number>, row: ContentWeekRow, raceWd: number | null): EFlavor {
   if (raceWd != null && di < raceWd && raceWd - di <= 3) return "shake";
-  if (di === 5) return "lrEve";
+  if (di === 5 && !row.completedLongKm) return "lrEve";
   if (row.phase === "recovery") return "regen";
   // taper 周 E 全短带（2026-11-01 原书校准）：减量从单课体积出——E 多而短、保持频率
   if (row.role === "taper") return "interval";

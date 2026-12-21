@@ -230,3 +230,43 @@ func TestApplyRollingWeeklyPlansClaimAndRetry(t *testing.T) {
 		t.Fatalf("count=%d result=%v err=%v", count, result, err)
 	}
 }
+
+func TestRollingOmissionSurvivesLostReceipt(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	uid, master, revision := rollingGuardFixture(t, st)
+	g := claimedGuard(t, st, uid, master, rollingGuardFor(revision, timefmt.ShanghaiDayStr(time.Now())))
+	_, sc, _ := job.DecodeRollingRequest(g.InputJSON)
+	sc.Kind = "target_only"
+	sc.EndWeek = sc.StartWeek
+	sc.WeekStarts = sc.WeekStarts[:1]
+	sc.Targets = sc.WeekStarts
+	raw, _ := json.Marshal(map[string]any{"master_plan_id": master, "scope": sc})
+	g.InputJSON = string(raw)
+	if err := st.db.Model(&jobModel{}).Where("id=?", g.JobID).Update("input_json", g.InputJSON).Error; err != nil {
+		t.Fatal(err)
+	}
+	g.ExpectedInputs, _ = st.RollingInputs(ctx, uid, sc)
+	g.OmittedWeek = rollingDate(0)
+	if _, err := st.ApplyRollingWeeklyPlans(ctx, uid, []WeeklyPlanBatchItem{rollingWeek(rollingDate(7))}, master, g); err != nil {
+		t.Fatal(err)
+	}
+	plans, err := st.ListActiveWeeklyPlans(ctx, uid)
+	if err != nil || len(plans) != 1 {
+		t.Fatal(err)
+	}
+	for _, status := range []string{"running", "failed", "done"} {
+		if err := st.db.Model(&jobModel{}).Where("id=?", g.JobID).Updates(map[string]any{"status": status, "result_json": `{"decision":"no_op"}`}).Error; err != nil {
+			t.Fatal(err)
+		}
+		proof, err := st.VerifiedOmissions(ctx, uid, plans)
+		if err != nil || !proof[plans[0].PlanID] {
+			t.Fatalf("status %s omission lost %v", status, err)
+		}
+	}
+	plans[0].Revision++
+	proof, err := st.VerifiedOmissions(ctx, uid, plans)
+	if err != nil || proof[plans[0].PlanID] {
+		t.Fatal("replaced receipt accepted")
+	}
+}

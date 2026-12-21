@@ -6,6 +6,7 @@ export interface RollingProjectionScope {
   earliestDate: string;
   scan?: boolean;
   currentPublished?: boolean;
+  activeSince?: number;
   historicalWeeks?: { monday: string; since: number }[];
   weekStarts: string[];
   targets: string[];

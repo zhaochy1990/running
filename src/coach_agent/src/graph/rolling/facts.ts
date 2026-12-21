@@ -1,18 +1,18 @@
 import { isDeepStrictEqual } from "node:util";
 import { addDays, type LoadWeek, mondayOnOrBefore, shanghaiDay, type WeeklyPlan } from "@stride/contract";
 import { isRunLikeActivity, normalizeSessionClass, QUALITY_SESSION_CLASSES } from "../../data/activityClassification.js";
-import type { DailyTrainingLoad, SyncCoverage } from "../../data/dataProvider.js";
+import type { DailyTrainingLoad, FixedRun, SyncCoverage } from "../../data/dataProvider.js";
 import { advancePmc, type PmcState } from "../master_plan/phasing/content/schedule/scheduler.js";
 import type { PhasingActivityInput } from "../master_plan/phasing/evidence.js";
 
 export interface RollingFacts {
-  fixed?: { index: number; status: string; label: string | null; spec: unknown }[];
+  fixed?: FixedRun[];
   loads: DailyTrainingLoad[];
   coverage?: SyncCoverage | null;
   activities: (PhasingActivityInput & {
     labelId: string;
     date: Date;
-    laps?: { lapIndex: number; lapType: string | null; distanceM: number | null; durationS: number | null }[];
+    laps?: { lapIndex: number; lapType: string | null; exerciseType?: number | null; distanceM: number | null; durationS: number | null }[];
     algorithmVersion?: number;
     calibrationId?: string | null;
     excludedFromPmc?: boolean;
@@ -29,6 +29,7 @@ export function verifyRollingFacts(facts: RollingFacts | undefined, asOf: string
   if (!facts || !Number.isFinite(cutoff)) return { missing: day };
   const readiness = facts.coverage?.readiness?.recentAnalysis;
 
+  if (facts.fixed?.some((r) => r.pushedAt && !(r.pushedAt.getTime() <= cutoff))) return { missing: day };
   const recent = facts.coverage?.stages.find((s) => s.stage === "recent_raw");
   const scanned = (date: string) =>
     recent?.scannedFrom &&
@@ -87,27 +88,36 @@ export function verifyRollingFacts(facts: RollingFacts | undefined, asOf: string
       counted.length > 0 &&
       scanned(date) &&
       new Set(actual.map((a) => a.calibrationId)).size === 1;
-    if (!load || load.coverageStatus === "partial") {
-      if (!replay || !pmc || (load && !actual.some((a) => a.excludedFromPmc))) return { missing: date };
+    if (!load) {
+      if (!replay || !pmc) return { missing: date };
       pmc = advancePmc(pmc, dose);
       continue;
     }
+    const partial = load.coverageStatus === "partial";
+    if (
+      partial &&
+      (!replay ||
+        !actual.some((a) => a.excludedFromPmc) ||
+        !load.computedAt ||
+        actual.some((a) => !a.computedAt || !Number.isFinite(a.computedAt.getTime()) || a.computedAt > load.computedAt!))
+    )
+      return { missing: date };
     const { acuteLoad: acute, chronicLoad: chronic, trainingDose } = load;
     if (
       acute == null ||
       chronic == null ||
       ![acute, chronic, trainingDose].every((n) => Number.isFinite(n) && n >= 0) ||
-      !["complete", "rest_confirmed"].includes(load.coverageStatus)
+      !["complete", "rest_confirmed", "partial"].includes(load.coverageStatus)
     )
       return { missing: date };
-    if (date === day && pmc && counted.length && dose > trainingDose + 0.0001 && (!recent || scanned(day))) {
+    if (!partial && date === day && pmc && counted.length && dose > trainingDose + 0.0001 && (!recent || scanned(day))) {
       pmc = advancePmc(pmc, dose);
       continue;
     }
     if (
       Math.abs(dose - trainingDose) > 0.0001 ||
       (load.coverageStatus === "rest_confirmed") !== (actual.length === 0) ||
-      actual.some((a) => a.excludedFromPmc || (a.computedAt && load.computedAt && a.computedAt > load.computedAt))
+      actual.some((a) => (!partial && a.excludedFromPmc) || (a.computedAt && load.computedAt && a.computedAt > load.computedAt))
     )
       return { missing: date };
     if (pmc) {
@@ -159,14 +169,28 @@ export function seasonPeak(runs: RollingFacts["activities"], weeks: LoadWeek[], 
   return peak;
 }
 
+function matchesPush(spec: unknown, row: FixedRun) {
+  if (isDeepStrictEqual(spec, row.spec)) return true;
+  if (row.date === row.planned || typeof spec !== "object" || !spec) return false;
+  const { type: _, purpose: __, ...rest } = spec as Record<string, unknown>;
+  const normalized = JSON.parse(JSON.stringify(rest, (key, value) => (value === null && ["note", "hr_cap_bpm", "rest"].includes(key) ? undefined : value)));
+  return isDeepStrictEqual(normalized, row.spec);
+}
+
 export function pendingRuns(sessions: WeeklyPlan["sessions"], fixed: NonNullable<RollingFacts["fixed"]>, runs: RollingFacts["activities"]) {
   const pending: WeeklyPlan["sessions"] = [];
   const used = new Set<string>();
   for (const s of sessions) {
-    const matches = fixed.filter((r) => r.index === s.session_index);
+    const matches = fixed.filter((r) => r.date === s.date && r.index === s.session_index);
     const match = matches[0];
-    if (matches.length !== 1 || !match || !s.spec || !isDeepStrictEqual(s.spec, match.spec)) return null;
+    if (!matches.length && s.spec && !runs.some((a) => a.shanghaiDay === s.date)) {
+      pending.push(s);
+      continue;
+    }
+    if (matches.length !== 1 || !match || !s.spec || !matchesPush(s.spec, match)) return null;
     if (match.status === "pushed" && !match.label) {
+      if (runs.some((a) => a.shanghaiDay === s.date && (!match.pushedAt || !a.durationS || a.date.getTime() + a.durationS * 1000 >= match.pushedAt.getTime())))
+        return null;
       pending.push(s);
       continue;
     }
@@ -189,11 +213,19 @@ export function completedWork(runs: RollingFacts["activities"], easy: number) {
     if (a.excludedFromPmc) return null;
     const kind = normalizeSessionClass(a.strideSessionClass);
     if (kind === "easy" || kind === "recovery") continue;
-    if (kind !== "quality" || !a.laps?.length || !a.durationS || !a.distanceM || new Set(a.laps.map((l) => l.lapIndex)).size !== a.laps.length) return null;
+    if (kind !== "quality" || !a.laps?.length || !a.durationS || !a.distanceM) return null;
+    const grouped = a.laps.filter((l) => l.lapType === "type2");
+    const laps = grouped.length
+      ? grouped.map((l) => ({
+          ...l,
+          lapType: ({ 1: "warmup", 2: "work", 3: "cooldown", 4: "recovery" } as Record<number, string>)[l.exerciseType ?? 0] ?? null,
+        }))
+      : a.laps;
+    if (new Set(laps.map((l) => l.lapIndex)).size !== laps.length) return null;
     let metres = 0,
       seconds = 0,
       work = 0;
-    for (const l of a.laps) {
+    for (const l of laps) {
       if (!l.distanceM || !l.durationS || l.distanceM <= 0 || l.durationS <= 0 || !Number.isFinite(l.distanceM + l.durationS)) return null;
       metres += l.distanceM;
       seconds += l.durationS;
@@ -206,4 +238,87 @@ export function completedWork(runs: RollingFacts["activities"], easy: number) {
     quality++;
   }
   return { quality, intensity };
+}
+
+export function effectiveFixedWeek(doc: WeeklyPlan, monday: string, fixed: FixedRun[]) {
+  const sessions = [...doc.sessions];
+  const end = addDays(monday, 6);
+  const seen = new Set<string>();
+  for (const row of fixed) {
+    if (row.monday !== monday && !(row.date >= monday && row.date <= end) && !(row.planned >= monday && row.planned <= end)) continue;
+    const key = row.planned + "-" + row.index;
+    if (seen.has(key) || row.monday !== monday || mondayOnOrBefore(row.planned) !== monday || mondayOnOrBefore(row.date) !== monday) return null;
+    seen.add(key);
+    const i = doc.sessions.findIndex((s) => s.date === row.planned && s.session_index === row.index && s.kind === "run");
+    const s = doc.sessions[i];
+    if (!s?.spec) return null;
+    const spec = { ...s.spec, date: row.date };
+    if (!matchesPush(spec, row)) return null;
+    sessions[i] = { ...s, date: row.date, spec } as typeof s;
+  }
+  return { ...doc, sessions };
+}
+
+export function longRunResidual(input: {
+  monday: string;
+  since: number | undefined;
+  runs: RollingFacts["activities"];
+  remaining: number[];
+  daysMax: number;
+  double: boolean;
+  quality: number;
+  km: number;
+  target: number;
+  lr: number | null;
+  easy: number;
+  capMinutes: number;
+  windows: number[] | null;
+}) {
+  const longs = input.runs.filter((a) => a.strideSessionClass?.startsWith("long_"));
+  const a = longs[0];
+  if (
+    longs.length !== 1 ||
+    !a ||
+    a.strideSessionClass !== "long_easy" ||
+    !a.labelId ||
+    input.since == null ||
+    !(a.date.getTime() >= input.since) ||
+    shanghaiDay(a.date.toISOString()) !== a.shanghaiDay ||
+    mondayOnOrBefore(a.shanghaiDay) !== input.monday ||
+    a.algorithmVersion !== 2 ||
+    a.loadCoverage !== "complete" ||
+    a.excludedFromPmc ||
+    !(
+      a.distanceM &&
+      a.durationS &&
+      a.strideDose &&
+      a.distanceM > 0 &&
+      a.durationS > 0 &&
+      a.strideDose > 0 &&
+      Number.isFinite(a.distanceM + a.durationS + a.strideDose)
+    ) ||
+    input.lr == null ||
+    !(input.easy > 0)
+  )
+    return null;
+  if (
+    a.laps?.some(
+      (l) => l.lapType === "type2" && l.exerciseType === 2 && (!l.durationS || !l.distanceM || (l.durationS * 1000) / l.distanceM < input.easy - 0.5),
+    )
+  )
+    return null;
+  const distance = a.distanceM / 1000;
+  const lacking = Math.max(0, input.quality - input.runs.filter((r) => QUALITY_SESSION_CLASSES.has(r.strideSessionClass ?? "")).length);
+  const capacity = input.remaining
+    .map((d) => (Math.min(input.capMinutes, input.windows?.[d] ?? Infinity) * 60) / input.easy)
+    .sort((a, b) => b - a)
+    .slice(0, Math.max(0, input.daysMax))
+    .reduce((a, b) => a + b, 0);
+  const impossible =
+    !input.remaining.length ||
+    input.daysMax <= 0 ||
+    (!input.double &&
+      (lacking > input.remaining.filter((d) => d < 5).length || (lacking === 0 && input.km + capacity < input.target - Math.max(3, input.target * 0.03))));
+  if (!impossible && Math.abs(distance - input.lr) > 1.5) return null;
+  return { distance, impossible };
 }

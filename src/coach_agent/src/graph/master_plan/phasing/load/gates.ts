@@ -124,12 +124,13 @@ export function validateLoad(
   // （形式化=相位出口 LR 处于相位内峰值：阶段内递进无倒挂；相位起点的
   // ACWR washout 凹陷是帽强制的合法形态，不算倒挂；阶梯抖动容忍 2.5km）
   const peak = Math.max(...km);
+  const lrPeak = Math.max(0, ...weeks.filter((w) => !written || written.has(w.week)).map((w) => w.km));
   const lrs = weeks.filter((w) => w.lr != null && w.role !== "taper" && w.role !== "race");
   const lrMax = Math.max(0, ...lrs.filter((w) => !written || written.has(w.week)).map((w) => w.lr ?? 0));
   const shareOk = lrs.every((w) => (w.lr ?? 0) <= w.km * (w.km < 60 ? 0.42 : 0.36) + TOLERANCE_KM);
   // 短跑道（≤4 周，2026-11-10 用户拍板）：跳过 LR 递进下限——不是在建长跑能力，
   // 而是在维持状态去比赛；构造器的 LR 天花板（TAPER_LR_MAX_KM=25）已兜住上限
-  let lrFloor = hm ? 0 : weeks.length <= 4 ? 0 : peak >= LR_LOW_VOLUME_PEAK_KM ? 22 : peak * LR_LOW_VOLUME_FLOOR_RATIO;
+  let lrFloor = hm ? 0 : weeks.length <= 4 ? 0 : lrPeak >= LR_LOW_VOLUME_PEAK_KM ? 22 : lrPeak * LR_LOW_VOLUME_FLOOR_RATIO;
   // 封顶低于常规下限时下限随之下调（devops#1054）：那是能力的硬边界，不是构造缺陷
   const lrCeiling = Math.min(hm ? HM_LONG_RUN_MAX_KM : LONG_RUN_MAX_KM, longRunMaxKm ?? Infinity);
   lrFloor = Math.min(lrFloor, lrCeiling);

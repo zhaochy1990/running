@@ -328,7 +328,7 @@ function assertInput(input: ContentGeneratorInput): void {
   }
   for (const row of input.rows) {
     if (row.zones.easy == null || row.zones.m == null) throw new Error(`generateWeekContent: 第${row.week}周 easy/m 投影带缺失`);
-    if (row.role !== "race" && row.longRunKm == null) throw new Error(`generateWeekContent: 第${row.week}周非赛周但 lr=null`);
+    if (row.role !== "race" && row.longRunKm == null && !row.completedLongKm) throw new Error(`generateWeekContent: 第${row.week}周非赛周但 lr=null`);
     if (row.qualitySessions > 2) throw new Error(`generateWeekContent: 第${row.week}周 q=${row.qualitySessions} 超域（L3 缺省 ∈{0,1,2}）`);
   }
 }

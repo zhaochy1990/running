@@ -48,7 +48,7 @@ var rollingPublishGuardConflicts = []struct {
 func rollingApplyMode(body batchApplyWeeklyPlansRequest) (string, bool) {
 	switch body.Mode {
 	case "", rollingApplyModeReplace:
-		return rollingApplyModeReplace, body.RollingWeeks == nil && body.ExpectedInputs == "" && body.Protocol == 0 && body.JobID == "" && body.ClaimAttempt == nil && body.ExpectedMasterRevision == nil && body.ExpectedDay == "" && body.Boundary == nil
+		return rollingApplyModeReplace, body.OmittedWeek == "" && body.RollingWeeks == nil && body.ExpectedInputs == "" && body.Protocol == 0 && body.JobID == "" && body.ClaimAttempt == nil && body.ExpectedMasterRevision == nil && body.ExpectedDay == "" && body.Boundary == nil
 	case rollingApplyModeInsertOnly:
 		return rollingApplyModeInsertOnly, true
 	}
@@ -118,6 +118,7 @@ func (w *weeklyPlanRoutes) rollingPublishGuard(
 	if scope.Day != body.ExpectedDay || *scope.MasterRevision != *body.ExpectedMasterRevision {
 		return nil, &rollingPublishRejection{http.StatusConflict, "rolling_scope_violation"}
 	}
+	guard.OmittedWeek = body.OmittedWeek
 	guard.ExpectedInputs = body.ExpectedInputs
 	guard.JobID = body.JobID
 	guard.ClaimAttempt = *body.ClaimAttempt

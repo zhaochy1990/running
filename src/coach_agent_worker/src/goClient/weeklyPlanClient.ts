@@ -28,6 +28,7 @@ export interface RollingPublishInput {
   claimAttempt: number;
   expectedDay: string;
   expectedInputs: string;
+  omittedWeek?: string;
   expectedMasterRevision: number;
   boundary: Array<{ week_start: string; plan_id: string; revision: number }>;
   weeks: unknown[];
@@ -290,6 +291,7 @@ export class GoWeeklyPlanClient implements RollingWeeklyChannel, RollingPublishC
       claim_attempt: input.claimAttempt,
       expected_day: input.expectedDay,
       expected_inputs: input.expectedInputs,
+      omitted_week: input.omittedWeek,
       expected_master_revision: input.expectedMasterRevision,
       boundary: input.boundary,
     });

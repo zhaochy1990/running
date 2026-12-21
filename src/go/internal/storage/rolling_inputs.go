@@ -34,6 +34,7 @@ func rollingInputs(tx *gorm.DB, uid string, scope *job.RollingScope, lock bool) 
 	first := day.AddDate(0, 0, -28-(int(day.Weekday())+6)%7)
 	last, _ := job.ParseRollingDay(scope.WeekStarts[len(scope.WeekStarts)-1])
 	end := last.AddDate(0, 0, 7).Format(time.DateOnly)
+	watchArgs := []any{uid, first.AddDate(0, 0, 28).Format(time.DateOnly), end, first.AddDate(0, 0, 28).Format(time.DateOnly), end}
 	if lock {
 		var ids []string
 		for _, q := range []struct {
@@ -42,7 +43,7 @@ func rollingInputs(tx *gorm.DB, uid string, scope *job.RollingScope, lock bool) 
 		}{
 			{"SELECT plan_id FROM weekly_plan WHERE user_id=? AND week_start BETWEEN ? AND ? ORDER BY week_start FOR UPDATE", []any{uid, first.Format(time.DateOnly), end}},
 			{"SELECT workout_id FROM workout FORCE INDEX(idx_workout_user_date) WHERE user_id=? AND date BETWEEN ? AND ? ORDER BY date FOR UPDATE", []any{uid, first.Format(time.DateOnly), end}},
-			{"SELECT id FROM scheduled_workout WHERE user_id=? AND date=? ORDER BY id FOR UPDATE", []any{uid, scope.Day}},
+			{"SELECT id FROM scheduled_workout WHERE user_id=? AND (planned_date BETWEEN ? AND ? OR date BETWEEN ? AND ?) ORDER BY id FOR UPDATE", watchArgs},
 			{"SELECT label_id FROM activities FORCE INDEX(idx_rolling_activity_day) WHERE user_id=? AND date>=? AND date<? ORDER BY date FOR UPDATE", []any{uid, first.UTC(), day.AddDate(0, 0, 1).UTC()}},
 		} {
 			ids = nil
@@ -75,8 +76,8 @@ func rollingInputs(tx *gorm.DB, uid string, scope *job.RollingScope, lock bool) 
 		{"SELECT plan_id,status,revision,created_at,content FROM master_plan WHERE user_id=? ORDER BY plan_id", []any{uid}},
 		{"SELECT plan_id,revision,status,master_plan_id,week_start,created_at,content FROM weekly_plan WHERE user_id=? ORDER BY week_start", []any{uid}},
 		{"SELECT workout_id,date,source,kind,status,updated_at,plan_id,session_index,spec_json,total_distance_m,total_duration_s,estimated_dose FROM workout WHERE user_id=? AND date BETWEEN ? AND ? ORDER BY workout_id", []any{uid, first.Format(time.DateOnly), end}},
-		{"SELECT id,week_folder,planned_date,session_index,workout_id,status,completed_label_id,spec_json FROM scheduled_workout WHERE user_id=? AND date=? ORDER BY id", []any{uid, scope.Day}},
-		{"SELECT l.label_id,l.lap_index,l.lap_type,l.distance_m,l.duration_s FROM laps l JOIN activities a ON l.user_id=a.user_id AND l.label_id=a.label_id WHERE a.user_id=? AND a.date>=? AND a.date<? ORDER BY l.label_id,l.lap_index,l.lap_type", []any{uid, first.UTC(), day.AddDate(0, 0, 1).UTC()}},
+		{"SELECT id,week_folder,planned_date,date,kind,pushed_at,session_index,workout_id,status,completed_label_id,spec_json FROM scheduled_workout WHERE user_id=? AND (planned_date BETWEEN ? AND ? OR date BETWEEN ? AND ?) ORDER BY id", watchArgs},
+		{"SELECT l.label_id,l.lap_index,l.lap_type,l.exercise_type,l.distance_m,l.duration_s FROM laps l JOIN activities a ON l.user_id=a.user_id AND l.label_id=a.label_id WHERE a.user_id=? AND a.date>=? AND a.date<? ORDER BY l.label_id,l.lap_index,l.lap_type", []any{uid, first.UTC(), day.AddDate(0, 0, 1).UTC()}},
 		{"SELECT a.label_id,a.date,a.sport,a.sport_name,a.name,a.distance_m,a.duration_s,a.synced_at,t.session_class,t.training_dose,t.excluded_from_pmc,t.coverage_status,t.computed_at,t.algorithm_version,t.calibration_id FROM activities a LEFT JOIN activity_training_load t ON a.user_id=t.user_id AND a.label_id=t.label_id WHERE a.user_id=? AND a.date>=? AND a.date<? ORDER BY a.label_id", []any{uid, day.AddDate(0, 0, -730).UTC(), day.AddDate(0, 0, 1).UTC()}},
 		{"SELECT date,training_dose,acute_load,chronic_load,coverage_status,computed_at,algorithm_version,calibration_id,calibration_provenance_json FROM daily_training_load WHERE user_id=? AND date BETWEEN ? AND ? ORDER BY date", []any{uid, first.Format(time.DateOnly), scope.Day}},
 		{"SELECT * FROM running_calibration_policy ORDER BY policy_key", nil},
@@ -131,6 +132,22 @@ func checkRollingInputs(tx *gorm.DB, uid string, guard *RollingPublishGuard, mas
 	actual, err := rollingInputs(tx, uid, scope, true)
 	if err != nil {
 		return err
+	}
+	if guard.OmittedWeek != "" {
+		day, _ := job.ParseRollingDay(scope.Day)
+		monday := day.AddDate(0, 0, -(int(day.Weekday())+6)%7)
+		next := monday.AddDate(0, 0, 7).Format(time.DateOnly)
+		if guard.OmittedWeek != monday.Format(time.DateOnly) || !slices.Contains(scope.Targets, next) || (scope.Kind != job.RollingScopeKindTargetOnly && !slices.Contains(scope.Omittable, guard.OmittedWeek)) {
+			return ErrWeeklyPlanBoundaryChanged
+		}
+		var count int64
+		if err := tx.Model(&WeeklyPlan{}).Where("user_id=? AND week_start=?", uid, guard.OmittedWeek).Count(&count).Error; err != nil {
+			return err
+		}
+		if count != 0 || slices.ContainsFunc(items, func(item WeeklyPlanBatchItem) bool { return item.WeekStart == guard.OmittedWeek }) {
+			return ErrWeeklyPlanBoundaryChanged
+		}
+		guard.proofWeek = next
 	}
 	if actual != guard.ExpectedInputs {
 		return ErrWeeklyPlanBoundaryChanged
@@ -256,12 +273,24 @@ func (s *Store) VerifiedOmissions(ctx context.Context, uid string, plans []Weekl
 		return verified, err
 	}
 	var jobs []jobModel
-	if err := s.db.WithContext(ctx).Select("input_json,result_json").Where("user_id=? AND job_type=? AND status='done'", uid, job.RollingJobType).Find(&jobs).Error; err != nil {
+	if err := s.db.WithContext(ctx).Select("id,status,input_json,result_json").Where("user_id=? AND job_type=?", uid, job.RollingJobType).Find(&jobs).Error; err != nil {
 		return nil, err
 	}
 	for _, j := range jobs {
 		master, scope, ok := job.DecodeRollingRequest(j.InputJSON)
 		if !ok || scope.MasterRowID != active.PlanID || *scope.MasterRevision != *active.Revision {
+			continue
+		}
+		for _, p := range plans {
+			if p.OmissionJobID != nil && *p.OmissionJobID == j.ID && p.MasterPlanID != nil && *p.MasterPlanID == master && p.Revision == 1 && len(p.WeekStart) >= 10 && slices.Contains(scope.Targets, p.WeekStart[:10]) {
+				day, _ := job.ParseRollingDay(scope.Day)
+				next := day.AddDate(0, 0, 7-(int(day.Weekday())+6)%7)
+				if next.Format(time.DateOnly) == p.WeekStart[:10] {
+					verified[p.PlanID] = true
+				}
+			}
+		}
+		if j.Status != "done" {
 			continue
 		}
 		var result struct {

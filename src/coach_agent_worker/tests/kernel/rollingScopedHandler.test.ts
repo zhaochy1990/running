@@ -92,6 +92,7 @@ function completed(weeks: number[], omittedWeeks?: string[]): RollingOutcome {
 
 const row = (weekStart: string, planId: string, revision = 1, masterPlanId: string | null = MASTER_ID): WeeklyPlanWeekRow => ({
   week_start: weekStart,
+  materialized: true,
   master_plan_id: masterPlanId,
   revision,
   plan_id: planId,
@@ -637,4 +638,81 @@ test("S4 a rival suffix does not grant permission to backfill a hole", async () 
   const result = parse(await createRollingJobHandler(h.deps, NOW)(h.job, heartbeat));
   assert.equal(result.decision, "no_op");
   assert.equal(h.publish.publishes.length, 1);
+});
+
+test("real projection after a competing prefix consumes all seven published days once", async () => {
+  const { FrozenMasterPlanContextProvider, runRollingProjection } = await import("@stride/coach-agent");
+  const { createAssessmentSnapshot } = await import("@stride/coach-agent/test-fixtures");
+  const runs = Array.from({ length: 190 }, (_, i) => addDays(DAY, i - 189))
+    .filter((d) => new Date(d).getUTCDay() !== 0)
+    .map((d) => ({
+      labelId: d,
+      date: new Date(d),
+      shanghaiDay: d,
+      name: "easy",
+      sport: "run",
+      distanceM: 80000 / 6,
+      durationS: 4000,
+      strideDose: 66,
+      strideSessionClass: "easy",
+      algorithmVersion: 2,
+      loadCoverage: "complete",
+    }));
+  let state = { acute: 74, chronic: 90 };
+  const advance = (dose: number) => {
+    state = { acute: state.acute + (1 - Math.exp(-1 / 7)) * (dose - state.acute), chronic: state.chronic + (1 - Math.exp(-1 / 42)) * (dose - state.chronic) };
+  };
+  const loads = Array.from({ length: 31 }, (_, i) => {
+    const date = addDays(DAY, i - 30),
+      trainingDose = runs.some((a) => a.shanghaiDay === date) ? 66 : 0;
+    advance(trainingDose);
+    return {
+      date,
+      trainingDose,
+      acuteLoad: state.acute,
+      chronicLoad: state.chronic,
+      form: 0,
+      loadRatio: 1,
+      coverageStatus: trainingDose ? "complete" : "rest_confirmed",
+      algorithmVersion: 2,
+    };
+  });
+  const h = harness({ projection: () => completed([3, 4]) });
+  const current = createTestWeeklyPlanDoc(2);
+  const docs = new Map<string, unknown>([["2026-08-17", current]]);
+  h.deps.contextProvider = Object.assign(new FrozenMasterPlanContextProvider(createAssessmentSnapshot(), runs), {
+    loadRollingFacts: async () => ({ activities: runs, loads }),
+  });
+  h.deps.weeklyDocs.getWeeklyPlan = async (_uid, start) => (docs.get(start) as WeeklyPlan) ?? null;
+  h.deps.models.contentModel.invoke = async () => {
+    throw new Error("offline");
+  };
+  const seeds: number[] = [];
+  h.deps.projection = async (deps, input) => {
+    const outcome = await runRollingProjection(deps, input);
+    if (outcome.decision === "completed") seeds.push(outcome.scheduled.loadMeta.seed.acute);
+    return outcome;
+  };
+  const apply = h.publish.outcome;
+  h.publish.outcome = async (input) => {
+    if (h.publish.publishes.length === 1) {
+      const first = input.weeks[0] as WeeklyPlan;
+      docs.set("2026-08-24", first);
+      h.publish.rows.push({ ...row("2026-08-24", "other"), materialized: true });
+      return { kind: "exists", weekStart: "2026-08-24", planId: "other", revision: 1 };
+    }
+    return apply(input);
+  };
+  await createRollingJobHandler(h.deps, NOW)(h.job, heartbeat);
+  for (let i = 1; i <= 11; i++) {
+    const d = addDays(DAY, i);
+    const doc = docs.get(i < 5 ? "2026-08-17" : "2026-08-24") as WeeklyPlan;
+    advance(doc.sessions.filter((s) => s.date === d && s.kind === "run").reduce((sum, s) => sum + s.estimated_dose!, 0));
+  }
+  assert.deepEqual(
+    h.publish.publishes.map((p) => p.weeks.length),
+    [2, 1],
+  );
+  assert.equal(seeds.length, 2);
+  assert.ok(Math.abs(seeds[1]! - state.acute) < 1e-6, JSON.stringify({ seeds, state }));
 });

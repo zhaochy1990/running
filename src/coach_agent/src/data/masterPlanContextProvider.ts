@@ -54,12 +54,12 @@ export class DataProviderMasterPlanContextProvider implements MasterPlanContextP
     }));
   }
 
-  async loadRollingFacts(userId: string, startDay: string, endDay: string) {
+  async loadRollingFacts(userId: string, startDay: string, endDay: string, fixedThrough = addDays(monday(endDay), 6)) {
     const [activities, loads, coverage, fixed, current] = await Promise.all([
       this.store.getActivitySummariesByDateRange?.(userId, startDay, endDay) ?? this.store.getActivitiesByDateRange(userId, startDay, endDay),
       this.store.getDailyTrainingLoadByDateRange(userId, addDays(monday(endDay), -28), endDay),
       this.store.getSyncCoverage(userId),
-      this.store.getFixedRuns?.(userId, monday(endDay), endDay) ?? [],
+      this.store.getFixedRuns?.(userId, monday(endDay), fixedThrough) ?? [],
       this.store.getActivitiesByDateRange(userId, monday(endDay), endDay),
     ]);
     const detailed = new Map(current.map((a) => [a.labelId, a.laps]));

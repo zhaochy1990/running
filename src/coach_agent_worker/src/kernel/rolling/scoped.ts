@@ -231,7 +231,9 @@ export async function runScopedRollingJob(
   const rowsBefore = await readRows();
   if (
     rowsBefore.some(
-      (r) => r.materialized === false && (scope.targets.includes(r.week_start) || (r.week_start <= scope.day && addDays(r.week_start, 6) >= scope.day)),
+      (r) =>
+        (!r.materialized || !r.plan_id || r.master_plan_id !== rollingMasterId) &&
+        (scope.targets.includes(r.week_start) || (r.week_start <= scope.day && addDays(r.week_start, 6) >= scope.day)),
     )
   )
     stateChanged("the materialized calendar differs from the active weekly plan");
@@ -267,6 +269,7 @@ export async function runScopedRollingJob(
     return since >= active.createdAt.getTime() ? [{ monday: row.week_start, since }] : [];
   });
   const projectionScope = {
+    ...(active.createdAt ? { activeSince: active.createdAt.getTime() } : {}),
     ...(rowsBefore.some((r) => r.week_start <= scope.day && addDays(r.week_start, 6) >= scope.day) ? { currentPublished: true } : {}),
     ...(historicalWeeks.length ? { historicalWeeks } : {}),
     kind: scope.kind,
@@ -302,6 +305,7 @@ export async function runScopedRollingJob(
       claimAttempt: job.attempts,
       expectedDay: scope.day,
       expectedInputs,
+      ...(outcome.omittedWeeks?.[0] ? { omittedWeek: outcome.omittedWeeks[0] } : {}),
       expectedMasterRevision: scope.master_revision,
       boundary: boundaryExpectations(rowsAtGeneration, docs, scope),
       weeks: docs,

@@ -306,11 +306,15 @@ export class MySqlDataProvider implements DataProvider {
    */
   async getFixedRuns(userId: string, monday: string, day: string) {
     const [rows] = await this.pool.query<RowDataPacket[]>(
-      `SELECT session_index,status,completed_label_id,spec_json FROM scheduled_workout WHERE user_id=? AND week_folder=? AND planned_date=? AND date=? AND workout_id IS NULL AND status IN ('pushed','completed')`,
-      [userId, monday, day, day],
+      `SELECT week_folder,planned_date,date,session_index,status,completed_label_id,spec_json,pushed_at FROM scheduled_workout WHERE user_id=? AND kind='run' AND workout_id IS NULL AND status IN ('pushed','completed') AND (planned_date BETWEEN ? AND ? OR date BETWEEN ? AND ?)`,
+      [userId, monday, day, monday, day],
     );
     return rows.map((r) => ({
-      index: Number(r.session_index),
+      monday: String(r.week_folder),
+      planned: String(r.planned_date),
+      date: String(r.date),
+      index: r.session_index == null ? -1 : Number(r.session_index),
+      ...(r.pushed_at ? { pushedAt: r.pushed_at as Date } : {}),
       status: String(r.status),
       label: r.completed_label_id as string | null,
       spec: JSON.parse(r.spec_json) as unknown,

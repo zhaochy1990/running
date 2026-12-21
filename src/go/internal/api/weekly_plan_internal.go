@@ -29,6 +29,7 @@ type batchApplyWeeklyPlansRequest struct {
 	Protocol               int                         `json:"protocol"`
 	JobID                  string                      `json:"job_id"`
 	ClaimAttempt           *int                        `json:"claim_attempt"`
+	OmittedWeek            string                      `json:"omitted_week,omitempty"`
 	ExpectedInputs         string                      `json:"expected_inputs"`
 	ExpectedDay            string                      `json:"expected_day"`
 	ExpectedMasterRevision *int64                      `json:"expected_master_revision"`

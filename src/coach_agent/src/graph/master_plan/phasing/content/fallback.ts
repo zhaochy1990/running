@@ -127,22 +127,24 @@ function normalWeekCourses(row: ContentWeekRow, input: ContentGeneratorInput, re
   const frontKm = Math.round(alloc.lr * 1000 * (goalSeg ? 0.7 : 1));
   const backKm = Math.round(alloc.lr * 1000) - frontKm;
   const goalBand: readonly [number, number] = [input.race.goalPaceSKm - 5, input.race.goalPaceSKm + 5];
-  const courses: WeekBag["courses"] = [
-    course(
-      `长跑 ${r1(alloc.lr)}km${goalSeg ? "（渐加速）" : ""}`,
-      "LR",
-      goalSeg
-        ? `渐加速长跑课：前 ${r1(frontKm / 1000)}km E 配速积累耐力，后 ${r1(backKm / 1000)}km 提到比赛配速——专项期长跑带专项段。`
-        : `长跑课：${r1(alloc.lr)}km E 配速积累耐力，全程可交谈配速，注意补给节奏。`,
-      goalSeg ? "前段可交谈；后段按 goal 配速执行，不追不冒。" : "每 5km 少量补水；后半程配速不快于 E 带上沿。",
-      backKm > 0
-        ? [
-            { repeat: 1, steps: [step("work", { kind: "distance_m", value: frontKm }, pace(eBand))] },
-            { repeat: 1, steps: [step("work", { kind: "distance_m", value: backKm }, pace(goalBand))] },
-          ]
-        : [{ repeat: 1, steps: [step("work", { kind: "distance_m", value: frontKm }, pace(eBand))] }],
-    ),
-  ];
+  const courses: WeekBag["courses"] = row.completedLongKm
+    ? []
+    : [
+        course(
+          `长跑 ${r1(alloc.lr)}km${goalSeg ? "（渐加速）" : ""}`,
+          "LR",
+          goalSeg
+            ? `渐加速长跑课：前 ${r1(frontKm / 1000)}km E 配速积累耐力，后 ${r1(backKm / 1000)}km 提到比赛配速——专项期长跑带专项段。`
+            : `长跑课：${r1(alloc.lr)}km E 配速积累耐力，全程可交谈配速，注意补给节奏。`,
+          goalSeg ? "前段可交谈；后段按 goal 配速执行，不追不冒。" : "每 5km 少量补水；后半程配速不快于 E 带上沿。",
+          backKm > 0
+            ? [
+                { repeat: 1, steps: [step("work", { kind: "distance_m", value: frontKm }, pace(eBand))] },
+                { repeat: 1, steps: [step("work", { kind: "distance_m", value: backKm }, pace(goalBand))] },
+              ]
+            : [{ repeat: 1, steps: [step("work", { kind: "distance_m", value: frontKm }, pace(eBand))] }],
+        ),
+      ];
   for (let i = 0; i < alloc.qualitySessions; i++) {
     const type = input.race.distance === "HM" ? halfMarathonQualityType(row.phase, row.week, i) : "M";
     const targetBand = row.zones[type.toLowerCase() as "t" | "i" | "r"];

@@ -82,6 +82,13 @@ func TestRollingInputRangeSerializesDailyWriter(t *testing.T) {
 			return st.ReplaceActivityTrainingLoad(ctx, uid, []ActivityTrainingLoad{{LabelID: activity.LabelID, SessionClass: &class, ActivityDate: "2030-01-12", CoverageStatus: "complete", AlgorithmVersion: 1}})
 		})
 	}
+	push := RecordPushedWorkoutInput{WeekFolder: "2030-01-07", PlannedDate: "2030-01-11", PushDate: "2030-01-13", Kind: "run", Name: "test", SpecJSON: `{"date":"2030-01-13"}`, Provider: "coros", ProviderWorkoutID: "a"}
+	var prior int64
+	assertBlocked("Friday pushed Sunday", func() error { var err error; prior, err = st.RecordPushedScheduledWorkout(ctx, uid, push); return err })
+	push.PriorID = &prior
+	push.PushDate = "2030-01-14"
+	push.SpecJSON = `{"date":"2030-01-14"}`
+	assertBlocked("moved to next calendar", func() error { _, err := st.RecordPushedScheduledWorkout(ctx, uid, push); return err })
 	var workout *Workout
 	assertBlocked("new workout", func() error {
 		var err error
