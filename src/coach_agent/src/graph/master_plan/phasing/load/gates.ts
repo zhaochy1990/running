@@ -36,6 +36,7 @@ export function validateLoad(
   longRunMaxKm?: number,
   returnSeed = false,
   confirmedLongRunKm = 0,
+  written?: ReadonlySet<number>,
 ): LoadCheck[] {
   const hm = distance === "HM";
   const checks: LoadCheck[] = [];
@@ -124,7 +125,7 @@ export function validateLoad(
   // ACWR washout 凹陷是帽强制的合法形态，不算倒挂；阶梯抖动容忍 2.5km）
   const peak = Math.max(...km);
   const lrs = weeks.filter((w) => w.lr != null && w.role !== "taper" && w.role !== "race");
-  const lrMax = Math.max(0, ...lrs.map((w) => w.lr ?? 0));
+  const lrMax = Math.max(0, ...lrs.filter((w) => !written || written.has(w.week)).map((w) => w.lr ?? 0));
   const shareOk = lrs.every((w) => (w.lr ?? 0) <= w.km * (w.km < 60 ? 0.42 : 0.36) + TOLERANCE_KM);
   // 短跑道（≤4 周，2026-11-10 用户拍板）：跳过 LR 递进下限——不是在建长跑能力，
   // 而是在维持状态去比赛；构造器的 LR 天花板（TAPER_LR_MAX_KM=25）已兜住上限

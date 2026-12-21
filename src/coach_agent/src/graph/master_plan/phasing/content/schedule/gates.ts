@@ -1,4 +1,5 @@
 import type { RunWorkout } from "@stride/contract";
+import { addDays } from "@stride/contract";
 import { LONG_RUN_MAX_KM, LONG_RUN_MAX_MIN, longRunMaxKm } from "../../sessionCaps.js";
 import { easyMidOfZones, hasQualitySegment, type PaceZones } from "../derive.js";
 import type { ContentWeekRow } from "../doctrine.js";
@@ -94,7 +95,9 @@ export function scheduleGates(input: GateInput): ScheduleCheck[] {
     .map((d) => (new Date(`${d.date}T00:00:00Z`).getUTCDay() + 6) % 7)
     .sort((a, b) => a - b);
   const adjacent = qualityWds.filter((wd, i) => i > 0 && wd - qualityWds[i - 1]! === 1);
-  const crossWeekAdjacent = (input.previousDayQuality === null || (input.previousDayQuality === true && raceDate == null)) && qualityWds.includes(0);
+  const crossWeekAdjacent =
+    !!(row.previousQuality && row.settledThrough && calendar.some((d) => d.date === addDays(row.settledThrough!, 1) && d.sessions.some(quality))) ||
+    ((input.previousDayQuality === null || (input.previousDayQuality === true && raceDate == null)) && qualityWds.includes(0));
   checks.push({
     id: "P2 质量课不相邻",
     pass: adjacent.length === 0 && !crossWeekAdjacent,
@@ -175,8 +178,8 @@ export function scheduleGates(input: GateInput): ScheduleCheck[] {
     floor = floor - (AEROBIC_FLOOR_ROLE_CUT[row.role] ?? 0);
     // 绝对下限
     floor = Math.max(floor, AEROBIC_ABS_FLOOR);
-    let aero = 0;
-    let total = 0;
+    let total = row.completedKm ?? 0;
+    let aero = total - (row.completedIntensity ?? 0);
     let unknown = false;
     for (const w of sessions) {
       const d = courseDose(w, zones, coefficients);

@@ -77,6 +77,8 @@ C1 周量守恒（E 带区间可行性）｜C2 LR 唯一且=long_run_km ±1.5（
 /** L4 周骨架行（L3 LoadWeek + 该周投影带 + E 带折算锚）。 */
 export interface ContentWeekRow {
   completedKm?: number;
+  completedIntensity?: number;
+  previousQuality?: boolean;
   remainingDays?: number[];
   remainingMax?: number;
   settledThrough?: string;

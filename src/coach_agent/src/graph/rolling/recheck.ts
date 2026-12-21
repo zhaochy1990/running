@@ -12,7 +12,7 @@ import { longRunMaxKmOfZone } from "../master_plan/phasing/sessionCaps.js";
 
 const floor = (n: number) => Math.floor(n * 10) / 10;
 
-export function loadChecks(input: LoadInput, weeks: LoadWeek[]) {
+export function loadChecks(input: LoadInput, weeks: LoadWeek[], written?: ReadonlySet<number>) {
   return validateLoad(
     input.intent,
     weeks,
@@ -22,6 +22,7 @@ export function loadChecks(input: LoadInput, weeks: LoadWeek[]) {
     input.longRunMaxKm,
     input.returnSeed,
     input.confirmedLongRunKm,
+    written,
   );
 }
 
@@ -67,10 +68,13 @@ export function measuredWeeks(scheduled: ScheduledOutcome, rows: ContentWeekRow[
       intensity = 0,
       q = 0;
     const structure: string[] = [];
+    const courses = [];
     for (const spec of sessions) {
       const distance = sessionKm(spec, easyMidOfZones(row.zones));
       const d = courseDose(spec, row.zones, DEFAULT_DOSE_COEFFICIENTS, true);
       if (distance == null || !(distance > 0) || !(d.loadPt > 0)) throw new Error("成课剂量或里程不可核实");
+      const role = JSON.stringify([spec.type, spec.blocks.map((b) => [b.repeat, b.steps.map((s) => [s.step_kind, s.target, s.hr_cap_bpm, s.duration.kind])])]);
+      courses.push({ role, easy: spec.type === "E", dose: d.loadPt, intensity: d.intensityKm, distance });
       km += distance;
       dose += d.loadPt;
       intensity += d.intensityKm;
@@ -78,11 +82,18 @@ export function measuredWeeks(scheduled: ScheduledOutcome, rows: ContentWeekRow[
       if (spec.type === "LR") lr += distance;
       else if (spec.type !== "E") structure.push(JSON.stringify(spec.blocks));
     }
-    return { week, km, lr, dose, intensity, q, structure: structure.sort().join("|") };
+    return { week, km, lr, dose, intensity, q, courses, structure: structure.sort().join("|") };
   });
 }
 
-export function reviewLoad(input: LoadInput, weeks: LoadWeek[], rows: ContentWeekRow[], actual: ReturnType<typeof measuredWeeks>, repair: boolean) {
+export function reviewLoad(
+  input: LoadInput,
+  weeks: LoadWeek[],
+  rows: ContentWeekRow[],
+  actual: ReturnType<typeof measuredWeeks>,
+  repair: boolean,
+  written?: ReadonlySet<number>,
+) {
   const axis = weeks.map((w) => ({ ...w }));
   const seed = rollingSeed(input.baseline, input.recentWeeksKm);
   let changed = false;
@@ -112,5 +123,18 @@ export function reviewLoad(input: LoadInput, weeks: LoadWeek[], rows: ContentWee
     }
   }
   if (changed) return "repair";
-  return loadChecks(input, axis).every((c) => c.pass) ? "pass" : "failed";
+  return loadChecks(input, axis, written).every((c) => c.pass) ? "pass" : "failed";
+}
+
+export function reducedCourses(before: ReturnType<typeof measuredWeeks>[number]["courses"], after: typeof before) {
+  const remaining = [...before].sort((a, b) => a.dose - b.dose);
+  for (const c of [...after].sort((a, b) => b.dose - a.dose)) {
+    const i = remaining.findIndex((b) => b.role === c.role && b.dose + 1e-6 >= c.dose && b.intensity + 1e-6 >= c.intensity && b.distance + 1e-6 >= c.distance);
+    if (i < 0) {
+      if (!c.easy || !before.some((b) => b.role === c.role && b.dose >= c.dose && b.intensity >= c.intensity && b.distance >= c.distance)) return false;
+      continue;
+    }
+    remaining.splice(i, 1);
+  }
+  return remaining.every((c) => c.easy);
 }

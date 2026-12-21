@@ -4,6 +4,8 @@ import { addDays, type LoadPlan, MasterPlanV3Schema, RACE_DISTANCES_M, type Week
 import { masterPlanToContent } from "../../agents/training/content.js";
 import { FrozenMasterPlanContextProvider } from "../master_plan/context.js";
 import { projectZones } from "../master_plan/phasing/content/project.js";
+import { advancePmc } from "../master_plan/phasing/content/schedule/scheduler.js";
+import { validateLoad } from "../master_plan/phasing/load/gates.js";
 import { createAssessmentSnapshot, createTestCompletedOutcomeV3, createTestWeeklyPlanDoc } from "../master_plan/testFixtures.js";
 import { type RollingFacts, seasonPeak, verifyRollingFacts } from "./facts.js";
 import { prePlanSeedKm, runRollingProjection } from "./projection.js";
@@ -103,7 +105,15 @@ function deterministicDeps(existingWeeklyDoc?: (weekStart: string) => Promise<We
         async loadRollingFacts(_id: string, start: string, end: string): Promise<RollingFacts> {
           const activities = stableActivities()
             .filter((a) => a.shanghaiDay >= start && a.shanghaiDay <= end)
-            .map((a) => ({ ...a, labelId: a.shanghaiDay, date: new Date(a.shanghaiDay), strideDose: 66 }));
+            .map((a) => ({
+              ...a,
+              labelId: a.shanghaiDay,
+              date: new Date(a.shanghaiDay),
+              strideDose: 66,
+              algorithmVersion: 2,
+              calibrationId: null,
+              loadCoverage: "complete",
+            }));
           const loads = Array.from({ length: 35 }, (_, i) => {
             const date = addDays(end, -i);
             const run = activities.some((a) => a.shanghaiDay === date);
@@ -111,12 +121,20 @@ function deterministicDeps(existingWeeklyDoc?: (weekStart: string) => Promise<We
               date,
               trainingDose: run ? 66 : 0,
               coverageStatus: run ? "complete" : "rest_confirmed",
+              algorithmVersion: 2,
+              calibrationId: null,
               acuteLoad: 74,
               chronicLoad: 68,
               form: -6,
               loadRatio: 1.09,
             };
           });
+          let pmc = { acute: 74, chronic: 90 };
+          for (const load of [...loads].reverse()) {
+            pmc = advancePmc(pmc, load.trainingDose);
+            load.acuteLoad = pmc.acute;
+            load.chronicLoad = pmc.chronic;
+          }
           return { activities, loads };
         },
       }),
@@ -584,12 +602,13 @@ test("D19 late second run replays the entire day once and duplicates do not coun
   a.strideDose = 40;
   a.loadCoverage = "complete";
   facts.loads[0]!.trainingDose = 40;
-  facts.loads[1]!.acuteLoad = 60;
-  facts.loads[1]!.chronicLoad = 50;
+  const prior = { acute: facts.loads[1]!.acuteLoad!, chronic: facts.loads[1]!.chronicLoad! };
   facts.activities.push(a, { ...a, labelId: "second", strideDose: 100 });
   const result = verifyRollingFacts(facts, day + "T10:00:00+08:00");
   assert.ok(result.pmc);
-  assert.equal(Math.round((result.pmc.acute / result.pmc.chronic) * 100), 136);
+  assert.deepEqual(result.pmc, advancePmc(prior, 140));
+  const demo = advancePmc({ acute: 60, chronic: 50 }, 140);
+  assert.equal(Math.round((100 * demo.acute) / demo.chronic), 136);
   assert.equal(result.runs.length, 4);
 });
 
@@ -609,4 +628,139 @@ test("FM peak requires a single classified run after the linked week's activatio
   assert.equal(seasonPeak([a, a], skeleton.weeks, linked, START_DATE, 1), 23.5);
   assert.equal(seasonPeak([{ ...a, strideSessionClass: null }], skeleton.weeks, linked, START_DATE, 1), 0);
   assert.equal(seasonPeak([a], skeleton.weeks, [{ monday: START_DATE, since: a.date.getTime() + 1 }], START_DATE, 1), 0);
+});
+
+test("S1 raw readiness cannot bridge unknown Friday or an unrecomputed Saturday", async () => {
+  const day = "2026-10-31";
+  const asOf = day + "T20:00:00+08:00";
+  const f = await deterministicDeps().deps.contextProvider.loadRollingFacts("u", "2026-09-01", day);
+  const fri = addDays(day, -1);
+  f.activities = f.activities.filter((a) => a.shanghaiDay !== day);
+  f.coverage = { stages: [{ stage: "recent_raw", readiness: "ready", scannedFrom: "2026-09-01", scannedTo: day, gaps: [] }] } as unknown as NonNullable<
+    RollingFacts["coverage"]
+  >;
+  const a = f.activities.find((a) => a.shanghaiDay === fri)!;
+  a.strideDose = 140;
+  a.loadCoverage = "complete";
+  const prev = f.loads[2]!;
+  const start = { acute: prev.acuteLoad!, chronic: prev.chronicLoad! };
+  const stale = advancePmc(start, 0);
+  Object.assign(f.loads[0]!, { coverageStatus: "rest_confirmed", trainingDose: 0, acuteLoad: stale.acute, chronicLoad: stale.chronic });
+  Object.assign(f.loads[1]!, { coverageStatus: "unknown", trainingDose: 0, acuteLoad: start.acute, chronicLoad: start.chronic });
+  assert.equal(verifyRollingFacts(f, asOf).missing, fri);
+  const friday = advancePmc(start, 140);
+  Object.assign(f.loads[1]!, { coverageStatus: "complete", trainingDose: 140, acuteLoad: friday.acute, chronicLoad: friday.chronic });
+  assert.equal(verifyRollingFacts(f, asOf).missing, day);
+  const saturday = advancePmc(friday, 0);
+  Object.assign(f.loads[0]!, { acuteLoad: saturday.acute, chronicLoad: saturday.chronic });
+  assert.deepEqual(verifyRollingFacts(f, asOf).pmc, saturday);
+  const ratio = (p: typeof start) => {
+    const x = advancePmc(p, 120);
+    return Math.round((100 * x.acute) / x.chronic);
+  };
+  assert.equal(ratio(advancePmc({ acute: 60, chronic: 50 }, 0)), 121);
+  assert.equal(ratio(advancePmc(advancePmc({ acute: 60, chronic: 50 }, 140), 0)), 132);
+});
+
+test("S10 partial caused by explicitly excluded activity rebuilds once only with complete sync", async () => {
+  const day = "2026-10-28";
+  const f = await deterministicDeps().deps.contextProvider.loadRollingFacts("u", "2026-09-01", day);
+  const run = f.activities.at(-1)!;
+  run.loadCoverage = "complete";
+  f.activities.push({ ...run, sport: "bike", labelId: "other", excludedFromPmc: true, strideDose: null });
+  f.loads[0]!.coverageStatus = "partial";
+  const read = () => verifyRollingFacts(f, day + "T20:00:00+08:00");
+  assert.equal(read().missing, day);
+  f.coverage = { stages: [{ stage: "recent_raw", readiness: "ready", scannedFrom: "2026-09-01", scannedTo: day, gaps: [] }] } as unknown as NonNullable<
+    RollingFacts["coverage"]
+  >;
+  assert.deepEqual(read().pmc, advancePmc({ acute: f.loads[1]!.acuteLoad!, chronic: f.loads[1]!.chronicLoad! }, 66));
+  run.strideDose = null;
+  assert.equal(read().missing, day);
+});
+
+test("S6 equal counts without session identity cannot prove a fixed run was completed", async () => {
+  const day = "2026-10-31";
+  const doc = createTestWeeklyPlanDoc(12);
+  const session = doc.sessions.find((s) => s.kind === "run")!;
+  const run = deterministicDeps(async () => ({ ...doc, sessions: [{ ...session, date: day }] }));
+  const result = await runScoped(storedPlan().master, run.deps, scopeOf({ day }));
+  assert.equal(result.decision, "infeasible");
+  if (result.decision === "infeasible") assert.equal(result.failedChecks[0]?.id, "rolling_evidence_missing");
+  assert.equal(run.modelCalls.length, 0);
+});
+
+test("S7 a preview-only marathon peak cannot satisfy the written week's LR gate", () => {
+  const weeks = Array.from({ length: 6 }, (_, i) => ({
+    week: i + 1,
+    block: 1,
+    role: i === 5 ? "race" : "progress",
+    canonical: "foundation",
+    km: 80,
+    lr: i === 5 ? null : i === 0 ? 18 : 25,
+    q: 1,
+  })) as LoadPlan["weeks"];
+  const checks = validateLoad(storedPlan().master.policy, weeks, [80, 80, 80, 80], 0, "FM", undefined, undefined, 0, new Set([1]));
+  assert.equal(checks.find((c) => c.id === "L3 LR曲线")?.pass, false);
+});
+
+test("S6 only a linked completed activity can remove a fixed course", async () => {
+  const day = "2026-10-28";
+  const { pendingRuns } = await import("./facts.js");
+  const f = await deterministicDeps().deps.contextProvider.loadRollingFacts("u", "2026-09-01", day);
+  const session = { kind: "run", date: day, session_index: 0, spec: { date: day, type: "E", blocks: [] } } as unknown as WeeklyPlan["sessions"][number];
+  const run = f.activities.at(-1)!;
+  const pushed = { index: 0, status: "pushed", label: null, spec: session.spec };
+  const done = { ...pushed, status: "completed", label: run.labelId };
+  assert.equal(pendingRuns([session], [], [run]), null);
+  assert.deepEqual(pendingRuns([session], [pushed], [run]), [session]);
+  assert.deepEqual(pendingRuns([session], [pushed], []), [session]);
+  assert.deepEqual(pendingRuns([session], [done], [run]), []);
+  assert.deepEqual(pendingRuns([session], [done], [run, { ...run, labelId: "extra" }]), []);
+  assert.equal(pendingRuns([session], [done], [{ ...run, labelId: "extra" }]), null);
+});
+
+test("S10 Wednesday quality credit requires verifiable work laps", async () => {
+  const { completedWork } = await import("./facts.js");
+  const day = "2026-10-28";
+  const f = await deterministicDeps().deps.contextProvider.loadRollingFacts("u", "2026-09-01", day);
+  const q = { ...f.activities.at(-1)!, strideSessionClass: "quality", distanceM: 8000, durationS: 2400 };
+  assert.equal(completedWork([q], 300), null);
+  const laps = [
+    { lapIndex: 1, lapType: "work", durationS: 960, distanceM: 4000 },
+    { lapIndex: 2, lapType: "cooldown", durationS: 1440, distanceM: 4000 },
+  ];
+  assert.deepEqual(completedWork([{ ...q, laps }], 300), { quality: 1, intensity: 4 });
+  assert.equal(completedWork([{ ...q, laps: laps.slice(0, 1) }], 300), null);
+});
+
+test("S7 weekly totals cannot conceal a stronger individual session", async () => {
+  const { reducedCourses } = await import("./recheck.js");
+  const e = (dose: number) => ({ role: "E", easy: true, dose, distance: 6, intensity: 0 });
+  assert.equal(reducedCourses([e(40), e(40)], [e(50), e(30)]), false);
+  assert.equal(reducedCourses([e(40), e(40)], [e(40), e(35)]), true);
+});
+
+test("S1 reclassification and S10 missing daily increment require trustworthy calculation and sync", async () => {
+  const day = "2026-10-28";
+  const f = await deterministicDeps().deps.contextProvider.loadRollingFacts("u", "2026-09-01", day);
+  const read = () => verifyRollingFacts(f, day + "T20:00:00+08:00");
+  const a = f.activities.at(-1)!;
+  a.algorithmVersion = 1;
+  assert.equal(read().missing, day);
+  a.algorithmVersion = 2;
+  a.calibrationId = "new";
+  assert.equal(read().missing, day);
+  a.calibrationId = null;
+  a.computedAt = new Date(day + "T06:00:00Z");
+  f.loads[0]!.computedAt = new Date(day + "T05:59:00Z");
+  assert.equal(read().missing, day);
+  const last = f.loads.shift()!;
+  assert.equal(read().missing, day);
+  f.coverage = { stages: [{ stage: "recent_raw", readiness: "ready", scannedFrom: "2026-09-01", scannedTo: day, gaps: [] }] } as unknown as NonNullable<
+    RollingFacts["coverage"]
+  >;
+  assert.deepEqual(read().pmc, { acute: last.acuteLoad, chronic: last.chronicLoad });
+  f.coverage.readiness = { recentAnalysis: "running" } as NonNullable<RollingFacts["coverage"]>["readiness"];
+  assert.equal(read().missing, day);
 });
