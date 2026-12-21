@@ -11,6 +11,9 @@ export interface RollingWeekBinding {
   week_start: string;
   state: RollingWeekState;
   scope_version: string;
+  plan_id?: string;
+  revision?: number;
+  missing_day?: string;
 }
 
 export type RollingWeekResolution = { kind: "binding"; binding: RollingWeekBinding } | { kind: "outside_scope" } | { kind: "unscoped" };
@@ -81,13 +84,14 @@ export function resultJsonForClients(job: PlanJob, delivered = false): string | 
   return JSON.stringify(projected);
 }
 
-async function hasUsableRun(deps: RollingAttributionDeps, userId: string, weekStart: string, index: number): Promise<boolean> {
-  const raw = await deps.gateway.getWeeklyPlan(userId, weekFolder(weekStart));
+export function hasUsableRun(raw: unknown, weekStart: string, index: number): boolean {
   if (raw === null) return false;
   try {
     const doc = storedWeeklyDocOf(raw, weekStart);
     return (
-      doc.week_name === weekFolder(weekStart) && doc.week_index === index && doc.sessions.some((session) => session.kind === "run" && session.spec !== null)
+      doc.week_name === weekFolder(weekStart) &&
+      doc.week_index === index &&
+      doc.sessions.some((session) => session.kind === "run" && session.spec != null && session.spec.date === session.date && session.spec.blocks.length > 0)
     );
   } catch {
     return false;
@@ -105,7 +109,8 @@ export async function resolveRollingWeek(
   if (request === null) return { kind: "unscoped" };
   const { scope } = request;
   if (!scope.targets.includes(weekStart)) return { kind: "outside_scope" };
-  const binding = (state: RollingWeekState): RollingWeekResolution => ({
+  const missingDay = job.errorCode === "rolling_evidence_missing" ? job.errorMessage?.match(/^rolling_evidence_missing：(\d{4}-\d{2}-\d{2}) /)?.[1] : undefined;
+  const binding = (state: RollingWeekState, identity?: { plan_id: string; revision: number }): RollingWeekResolution => ({
     kind: "binding",
     binding: {
       master_plan_id: request.master_plan_id ?? "",
@@ -113,6 +118,8 @@ export async function resolveRollingWeek(
       week_start: weekStart,
       state,
       scope_version: ROLLING_SCOPE_VERSION,
+      ...identity,
+      ...(missingDay ? { missing_day: missingDay } : {}),
     },
   });
   const masterPlanId = request.master_plan_id;
@@ -123,8 +130,9 @@ export async function resolveRollingWeek(
   const missing = job.status === "failed" ? "failed" : "unverified";
   const rows = await deps.weeklyPlans.listWeeklyPlanWeeks(userId, masterPlanId);
   const row = rows.find((candidate) => candidate.week_start === weekStart);
-  if (row === undefined || !row.plan_id || row.master_plan_id !== masterPlanId) return binding(missing);
-  if (!(await hasUsableRun(deps, userId, weekStart, scope.start_week + scope.week_starts.indexOf(weekStart)))) return binding(missing);
+  if (row === undefined || !row.materialized || !row.plan_id || row.master_plan_id !== masterPlanId) return binding(missing);
+  if (!hasUsableRun(await deps.gateway.getWeeklyPlan(userId, weekFolder(weekStart)), weekStart, scope.start_week + scope.week_starts.indexOf(weekStart)))
+    return binding(missing);
   const [updated, latest] = await Promise.all([
     deps.gateway.getMasterPlanMetadataForDate(userId, today),
     deps.weeklyPlans.listWeeklyPlanWeeks(userId, masterPlanId),
@@ -136,10 +144,14 @@ export async function resolveRollingWeek(
     rollingMasterIdOf(updated.content, updated.planId) !== masterPlanId
   )
     return binding("stale");
-  if (!latest.some((w) => w.week_start === weekStart && w.plan_id === row.plan_id && w.revision === row.revision && w.master_plan_id === masterPlanId))
+  if (
+    !latest.some(
+      (w) => w.materialized && w.week_start === weekStart && w.plan_id === row.plan_id && w.revision === row.revision && w.master_plan_id === masterPlanId,
+    )
+  )
     return binding("unverified");
   const delivered = verifiedWeeksOf(job, resultOf(job)).some(
     (week) => week.week_start === weekStart && week.plan_id === row.plan_id && week.revision === row.revision,
   );
-  return binding(delivered ? "delivered" : "available");
+  return binding(delivered ? "delivered" : "available", { plan_id: row.plan_id, revision: row.revision });
 }

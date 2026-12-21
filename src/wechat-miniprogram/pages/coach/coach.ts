@@ -1296,12 +1296,12 @@ Page<CoachPageData, CoachPageHandlers>({
     planActionInFlight = job_id;
     try {
       const job = await pollPlanJob(job_id, week_start);
-      const week = job.status === 'done' ? await getWeeklyPlan(userId, weekFolderName(week_start)).catch((error) => {
+      const week = job.rolling?.state === 'delivered' || job.rolling?.state === 'available' ? await getWeeklyPlan(userId, weekFolderName(week_start)).catch((error) => {
         if (error instanceof ApiError && error.statusCode === 404) return undefined;
         throw error;
       }) : undefined;
       if (!coachPageActive || this.data.currentSessionId !== session || userStore.getState().user?.id !== userId) return;
-      const index = this.data.messages.findIndex((row) => row.id === message.id && row.card?.type === 'weekly-plan-job' && (row.card.data as WeeklyJob).job_id === job_id);
+      const index = this.data.messages.findIndex((row) => row.id === message.id && row.card?.type === 'weekly-plan-job' && (row.card.data as WeeklyJob).job_id === job_id && (row.card.data as WeeklyJob).week_start === week_start);
       if (index !== -1) this.setData({ [`messages[${index}].card`]: weeklyJobView(card, job, week) });
     } catch {
       wx.showToast({ title: '暂时无法读取进度，请稍后再试', icon: 'none' });

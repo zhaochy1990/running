@@ -101,7 +101,7 @@ function harness(options: { job: PlanJob; revision?: number; masterId?: string; 
       },
     },
     weeklyPlans: {
-      listWeeklyPlanWeeks: async () => (options.row === null ? [] : [{ week_start: WEEK, master_plan_id: MASTER_ID, revision: options.row?.revision ?? 1, plan_id: options.row?.planId ?? "plan-1" }]),
+      listWeeklyPlanWeeks: async () => (options.row === null ? [] : [{ week_start: WEEK, materialized:true,master_plan_id: MASTER_ID, revision: options.row?.revision ?? 1, plan_id: options.row?.planId ?? "plan-1" }]),
     },
   };
   return createApp({
@@ -231,7 +231,7 @@ test("the admin surface resolves the same binding for the athlete in the path", 
         getMasterPlanMetadataForDate: async () => ({ planId: ROW_PLAN_ID, revision: 3, status: "active", content: { master_plan_id: MASTER_ID } }),
         getWeeklyPlan: async () => weekDoc(true),
       },
-      weeklyPlans: { listWeeklyPlanWeeks: async () => [{ week_start: WEEK, master_plan_id: MASTER_ID, revision: 1, plan_id: "plan-1" }] },
+      weeklyPlans: { listWeeklyPlanWeeks: async () => [{ week_start: WEEK, materialized:true,master_plan_id: MASTER_ID, revision: 1, plan_id: "plan-1" }] },
     },
   });
   const response = await app.request(`/api/admin/users/${USER_ID}/coach/plan-jobs/job-1?week_start=${WEEK}`, { headers: { authorization: "Bearer x" } });

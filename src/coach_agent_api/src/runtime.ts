@@ -132,6 +132,7 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
         ? {
             scan: createRollingScanRunner({
               store: dataProvider,
+              findByKey: planJobs.findByKey,
               weeklyPlans,
               enqueue: async (input) => {
                 const receipt = await enqueuePlanJob(input);

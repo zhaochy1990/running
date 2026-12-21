@@ -37,7 +37,7 @@ import {
 import { type InjuryStateRow, rollingMasterIdOf, snapshotLastGeneratedWeek, type WeeklyPlanWeekRow, weeklyMaxWeek } from "@stride/coach-agent-worker";
 import { getLogger } from "@stride/common";
 import { addDays, mondayOnOrBefore, type RollingScope, RollingScopeSchema, shanghaiDay, type WeeklyPlan } from "@stride/contract";
-import { blockKeyOf, blockScopeOf, residualWeekOmittable, type ScopePlanFacts } from "./rollingScope.js";
+import { blockKeyOf, blockScopeOf, hasPublicationHole, residualWeekOmittable, type ScopePlanFacts } from "./rollingScope.js";
 
 const logger = getLogger("coachApi:rollingScan");
 
@@ -193,7 +193,13 @@ export function judgeUserScan(args: { plan: ScanPlanRef; context: ScanUserContex
   let rollingWindow: RollingWindow | null = null;
   let rollingNote = "";
   const openWindow =
-    windowDecision.kind === "window" && addDays(asOfDay, 1) <= addDays(addDays(master.planStartMonday, (windowDecision.window.endWeek - 1) * 7), 6)
+    !hasPublicationHole(
+      context.weeklyRows.map((w) => w.week_start),
+      master.planStartMonday,
+      currentWeek + 1,
+    ) &&
+    windowDecision.kind === "window" &&
+    addDays(asOfDay, 1) <= addDays(addDays(master.planStartMonday, (windowDecision.window.endWeek - 1) * 7), 6)
       ? windowDecision.window
       : null;
   if (openWindow !== null) {
@@ -326,6 +332,7 @@ export interface RollingScanRunner {
 
 export function createRollingScanRunner(deps: {
   store: RollingScanStore;
+  findByKey?: import("../routes/planJobs.js").PlanJobKeyLookup["findByKey"];
   weeklyPlans: Pick<import("@stride/coach-agent-worker").RollingWeeklyChannel, "listWeeklyPlanWeeks" | "getInjuryState">;
   enqueue: (input: {
     userId: string;
@@ -377,6 +384,13 @@ export function createRollingScanRunner(deps: {
           const enqueued: string[] = [];
           if (dispatch) {
             for (const action of decision.actions) {
+              if (action.kind === "rolling" && action.input.scope.start_week === decision.currentWeek + 1 && deps.findByKey) {
+                const prior = await deps.findByKey(plan.userId, blockKeyOf(plan.userId, masterId, decision.currentWeek, asOfDay));
+                if (prior) {
+                  summary.already_enqueued++;
+                  continue;
+                }
+              }
               enqueueing = action.jobType;
               const receipt = await deps.enqueue({
                 userId: plan.userId,

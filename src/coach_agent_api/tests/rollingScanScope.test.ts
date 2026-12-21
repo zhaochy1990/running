@@ -70,7 +70,7 @@ test("a catch-up scan marks a current week without remaining days as omittable",
   assert.deepEqual(rollingAction(sunday).input.scope.omittable, ["2026-09-28"]);
 
   const saturday = decisionOf(scanPlan(), "2026-10-03T00:10:00.000+08:00");
-  assert.deepEqual(rollingAction(saturday).input.scope.omittable, [], "a Sunday that can still be trained on is not omittable");
+  assert.deepEqual(rollingAction(saturday).input.scope.omittable, ["2026-09-28"], "only the worker may prove that the remaining Sunday cannot complete the week");
 
   const closedWeekend = decisionOf(scanPlan({ unavailableDays: ["saturday", "sunday"] }), "2026-10-03T00:10:00.000+08:00");
   assert.deepEqual(rollingAction(closedWeekend).input.scope.omittable, ["2026-09-28"]);

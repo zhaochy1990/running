@@ -40,7 +40,11 @@ export function blockScopeOf(args: {
   const omittable: string[] = [];
   weeks.forEach((week, index) => {
     const monday = weekStarts[index];
-    if (monday !== undefined && args.omittableWeeks.includes(week)) omittable.push(monday);
+    if (
+      monday !== undefined &&
+      (args.omittableWeeks.includes(week) || (index === 0 && weeks.length > 1 && args.day >= monday && args.day <= addDays(monday, 6)))
+    )
+      omittable.push(monday);
   });
   return {
     protocol: ROLLING_SCOPE_PROTOCOL_VERSION,

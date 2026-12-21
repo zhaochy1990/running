@@ -22,6 +22,9 @@ export interface PlanJobRollingBinding {
   week_start: string;
   state: PlanJobRollingState;
   scope_version?: string;
+  plan_id?: string;
+  revision?: number;
+  missing_day?: string;
 }
 
 /** POST /api/users/me/coach/plan-jobs 的响应（201）。 */

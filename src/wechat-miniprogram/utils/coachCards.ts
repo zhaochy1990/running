@@ -997,9 +997,9 @@ export function weeklyJobView(card: CoachCardView, job: PlanJobPollResponse, wee
   if (job.status === 'queued' || job.status === 'running' || rolling?.state === 'pending') {
     return { ...card, badge: job.status === 'queued' ? '排队中' : `生成中 ${job.progress_pct}%`, buttonText: '刷新进度' };
   }
-  if (job.status === 'failed' || rolling?.state === 'failed') {
+  if ((job.status === 'failed' && rolling?.state !== 'available' && rolling?.state !== 'stale') || rolling?.state === 'failed') {
     const code = job.error_code ?? '';
-    return { ...card, badge: '未完成', statusTone: 'warning', notes: [WEEKLY_FAILURE_NOTES[code] ?? '本次排课失败，请重新发送排课请求。'], buttonText: '' };
+    return { ...card, badge: '未完成', statusTone: 'warning', notes: [(rolling?.missing_day ? rolling.missing_day + ' ' : '') + (WEEKLY_FAILURE_NOTES[code] ?? '本次排课失败，请重新发送排课请求。')], buttonText: '' };
   }
   if (rolling?.state === 'stale') {
     return { ...card, badge: '计划已更新', statusTone: 'warning', notes: ['排课时的计划已经变化，请在「训练」里查看当前计划。'], buttonText: '查看训练计划', url: '/pages/training-plan/training-plan' };
@@ -1007,11 +1007,12 @@ export function weeklyJobView(card: CoachCardView, job: PlanJobPollResponse, wee
   if (rolling?.state === 'unverified') {
     return { ...card, badge: '待核实', statusTone: 'warning', notes: ['还没查到这一周的有效课表，请在「训练」里核实。'], buttonText: '' };
   }
-  const result = typeof job.result_json === 'string' ? JSON.parse(job.result_json) : job.result_json;
-  const planId = rolling !== undefined ? rolling.master_plan_id : result?.master_plan_id;
-  if (job.status !== 'done' || !week || !planId || planId !== week.master_plan_id ||
-      week.week_name !== weekFolderName(request.week_start) || week.status !== 'active' ||
-      !week.content || typeof week.content !== 'object' || !week.content.sessions?.length) {
+  if (!rolling || rolling.scope_version !== 'rolling-scope/1' || !week || !rolling.plan_id ||
+      (rolling.state !== 'available' && (rolling.state !== 'delivered' || job.status !== 'done')) ||
+      rolling.master_plan_id !== week.master_plan_id || rolling.plan_id !== week.plan_id || rolling.revision !== week.revision ||
+      week.week_name !== weekFolderName(request.week_start) || week.status !== 'active' || week.content_version !== 2 ||
+      !week.content || typeof week.content !== 'object' || !week.content.sessions?.some(s => s.kind === 'run' && s.spec?.date === s.date &&
+        s.date >= week.date_from && s.date <= week.date_to && 'blocks' in s.spec && s.spec.blocks.some(b => b.steps.length > 0))) {
     return { ...card, badge: '暂无课表', statusTone: 'warning', notes: ['未查到该计划的有效周课表，请核对当前训练计划。'] };
   }
   const notes = weeklySessionNotes(week.content);
