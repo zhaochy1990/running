@@ -293,8 +293,8 @@ func TestCustomTargetNameNeverAuthorizesDeletion(t *testing.T) {
 				device.deleteErr = errors.New("schedule unavailable")
 			}
 			r := h.postCustomPush(t, "u1", "w-custom", "")
-			if device.firstPush != (rows.prior == nil) {
-				t.Errorf("unexpected first push mode %t", device.firstPush)
+			if device.targetOnly != (mode != "moved") {
+				t.Errorf("unexpected target-only mode %t", device.targetOnly)
 			}
 			if r.Code != http.StatusConflict || device.runCalls != sends || len(device.deleteCalls) != deletes || len(rows.recorded) != 0 {
 				t.Errorf("status=%d sends=%d deletes=%v", r.Code, device.runCalls, device.deleteCalls)
@@ -310,5 +310,24 @@ func TestCustomTargetNameNeverAuthorizesDeletion(t *testing.T) {
 				t.Error("moved prior lost before target verified")
 			}
 		})
+	}
+}
+
+func TestCustomPushHistoryWithoutPendingDeletion(t *testing.T) {
+	for _, status := range []string{"completed", "skipped", "draft", "superseded", "unknown"} {
+		h, _, device, rows := newCustomPushHarness(t)
+		pushedPriorFor(rows, "2026-08-11")
+		rows.prior.Status = status
+		r := h.postCustomPush(t, "u1", "w-custom", "")
+		if len(device.deleteCalls) != 0 || rows.prior.Status != status {
+			t.Fatalf("%s: changed history", status)
+		}
+		if status == "unknown" {
+			if r.Code != http.StatusConflict || device.runCalls != 0 {
+				t.Fatal("unknown status allowed")
+			}
+		} else if r.Code != http.StatusOK || !device.targetOnly || device.runCalls != 1 || len(rows.recorded) != 1 || rows.recorded[0].PriorID != nil {
+			t.Fatalf("%s: expected read-only target check and one push", status)
+		}
 	}
 }

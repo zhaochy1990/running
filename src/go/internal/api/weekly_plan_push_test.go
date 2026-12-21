@@ -26,7 +26,7 @@ import (
 type fakePusher struct {
 	occupied    bool
 	checked     []string
-	firstPush   bool
+	targetOnly  bool
 	emptyDay    bool
 	absent      bool
 	onDelete    func()
@@ -317,7 +317,7 @@ func TestPushPlannedSessionRunSuccess(t *testing.T) {
 	}
 	// The delete sweep runs for the push date even without a tracked prior
 	// (clears stale untracked [STRIDE] entries).
-	if !h.pusher.firstPush || len(h.pusher.deleteCalls) != 0 || len(h.pusher.checked) != 1 {
+	if !h.pusher.targetOnly || len(h.pusher.deleteCalls) != 0 || len(h.pusher.checked) != 1 {
 		t.Errorf("unexpected deletes %v or target reads %v", h.pusher.deleteCalls, h.pusher.checked)
 	}
 }
@@ -484,7 +484,7 @@ func TestPushPlannedSessionRePushSupersedesPrior(t *testing.T) {
 	if resp.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
 	}
-	if h.pusher.firstPush || len(h.pusher.deleteCalls) != 1 || !strings.HasPrefix(h.pusher.deleteCalls[0], priorDate+"\x00") || len(h.pusher.checked) != 1 || h.pusher.checked[0] != target {
+	if h.pusher.targetOnly || len(h.pusher.deleteCalls) != 1 || !strings.HasPrefix(h.pusher.deleteCalls[0], priorDate+"\x00") || len(h.pusher.checked) != 1 || h.pusher.checked[0] != target {
 		t.Errorf("unexpected deletes %v or checks %v", h.pusher.deleteCalls, h.pusher.checked)
 	}
 	rec := h.swstore.recorded[0]
@@ -620,8 +620,8 @@ func (f *fakePusher) ClearCustomWorkout(ctx context.Context, user string, prior 
 	return deleted || f.emptyDay, err
 }
 
-func (f *fakePusher) WorkoutTargetAvailable(_ context.Context, _, date, name string, firstPush bool) (bool, error) {
-	f.firstPush = firstPush
+func (f *fakePusher) WorkoutTargetAvailable(_ context.Context, _, date, name string, targetOnly bool) (bool, error) {
+	f.targetOnly = targetOnly
 	f.checked = append(f.checked, date)
 	return !f.occupied, f.deleteErr
 }
