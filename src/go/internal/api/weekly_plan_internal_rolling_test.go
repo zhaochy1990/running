@@ -18,7 +18,7 @@ const (
 	rollingTestJobID  = "11111111-2222-3333-4444-555555555501"
 	rollingTestUserID = "d31c2cbc-c3f5-4a10-92d0-73fa3281a101"
 	rollingTestMaster = "937f592a-9354-4ee4-8a5c-5b2593511001"
-	rollingFullGuard  = `"mode":"insert_only","protocol":1,"job_id":"` + rollingTestJobID + `","claim_attempt":1,"expected_day":"2030-02-23","expected_master_revision":3,`
+	rollingFullGuard  = `"expected_inputs":"rolling/1:test","mode":"insert_only","protocol":1,"job_id":"` + rollingTestJobID + `","claim_attempt":1,"expected_day":"2030-02-23","expected_master_revision":3,`
 )
 
 type fakeRollingJobGetter struct{ jobs map[string]*job.Job }
@@ -255,7 +255,18 @@ func TestInternalBatchApplyInsertOnlyRejectsWritesOutsideScope(t *testing.T) {
 	blockGuard := strings.Replace(rollingFullGuard, "2030-02-23", "2030-01-12", 1)
 	for _, weeks := range [][]string{{"2030-01-14_01-20"}, {"2030-01-07_01-13", "2030-01-14_01-20"}} {
 		h = rollingHarnessFor(t, rollingJob(rollingBlockScope(), nil))
-		resp := rollingPost(h, rollingBatchBody(blockGuard, rollingTestMaster, weeks...))
+		body := rollingBatchBody(blockGuard, rollingTestMaster, weeks...)
+		if len(weeks) > 1 {
+			assertRollingRejected(t, "elapsed session", rollingPost(h, body), http.StatusConflict, "rolling_scope_violation")
+			doc := rollingWeeklyPlanDoc(weeks[0])
+			session := doc["sessions"].([]any)[0].(map[string]any)
+			session["date"] = "2030-01-13"
+			doc["sessions"] = []any{session}
+			raw, _ := json.Marshal(doc)
+			orig, _ := json.Marshal(rollingWeeklyPlanDoc(weeks[0]))
+			body = strings.Replace(body, string(orig), string(raw), 1)
+		}
+		resp := rollingPost(h, body)
 		if resp.Code != http.StatusCreated || len(h.store.plans[rollingTestUserID]) != len(weeks) {
 			t.Fatalf("block scope weeks=%v status=%d body=%s", weeks, resp.Code, resp.Body.String())
 		}

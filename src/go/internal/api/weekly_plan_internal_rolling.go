@@ -58,7 +58,7 @@ func rollingApplyMode(body batchApplyWeeklyPlansRequest) (string, bool) {
 }
 
 func rollingGuardFor(body batchApplyWeeklyPlansRequest) (*storage.RollingPublishGuard, *rollingPublishRejection) {
-	if body.Protocol != job.RollingScopeProtocol || body.JobID == "" || body.ClaimAttempt == nil || *body.ClaimAttempt < 1 ||
+	if body.ExpectedInputs == "" || body.Protocol != job.RollingScopeProtocol || body.JobID == "" || body.ClaimAttempt == nil || *body.ClaimAttempt < 1 ||
 		body.ExpectedMasterRevision == nil || *body.ExpectedMasterRevision < 0 {
 		return nil, &rollingPublishRejection{http.StatusBadRequest, "rolling_guard_required"}
 	}
@@ -119,6 +119,20 @@ func (w *weeklyPlanRoutes) rollingPublishGuard(
 	}
 	if scope.Day != body.ExpectedDay || *scope.MasterRevision != *body.ExpectedMasterRevision {
 		return nil, &rollingPublishRejection{http.StatusConflict, "rolling_scope_violation"}
+	}
+	guard.ExpectedInputs = body.ExpectedInputs
+	guard.JobID = body.JobID
+	guard.ClaimAttempt = *body.ClaimAttempt
+	guard.InputJSON = stored.InputJSON
+	for _, doc := range body.Weeks {
+		sessions, _ := doc["sessions"].([]any)
+		for _, raw := range sessions {
+			session, _ := raw.(map[string]any)
+			day, _ := session["date"].(string)
+			if day < scope.EarliestDate || day <= scope.Day {
+				return nil, &rollingPublishRejection{http.StatusConflict, "rolling_scope_violation"}
+			}
+		}
 	}
 	if !scope.Covers(weekStarts) {
 		return nil, &rollingPublishRejection{http.StatusConflict, "rolling_scope_violation"}

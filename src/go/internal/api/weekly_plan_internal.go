@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"sort"
@@ -27,6 +28,7 @@ type batchApplyWeeklyPlansRequest struct {
 	Protocol               int                         `json:"protocol"`
 	JobID                  string                      `json:"job_id"`
 	ClaimAttempt           *int                        `json:"claim_attempt"`
+	ExpectedInputs         string                      `json:"expected_inputs"`
 	ExpectedDay            string                      `json:"expected_day"`
 	ExpectedMasterRevision *int64                      `json:"expected_master_revision"`
 	Boundary               []weeklyPlanBoundaryRequest `json:"boundary"`
@@ -47,6 +49,7 @@ type batchApplyWeeklyPlansResponse struct {
 }
 
 type internalWeekRowResponse struct {
+	Materialized bool    `json:"materialized"`
 	WeekStart    string  `json:"week_start"`
 	MasterPlanID *string `json:"master_plan_id"`
 	PlanID       string  `json:"plan_id"`
@@ -54,6 +57,9 @@ type internalWeekRowResponse struct {
 }
 
 type listInternalWeeksResponse struct {
+	ExpectedInputs      string                    `json:"expected_inputs,omitempty"`
+	Scope               *job.RollingScope         `json:"scope,omitempty"`
+	Mode                string                    `json:"mode,omitempty"`
 	Weeks               []internalWeekRowResponse `json:"weeks"`
 	Protocol            int                       `json:"protocol"`
 	InsertOnlySupported bool                      `json:"insert_only_supported"`
@@ -277,6 +283,16 @@ func (w *weeklyPlanRoutes) listInternalWeeks(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, errorResponse{Error: "internal error"})
 		return
 	}
+	var materialized map[string]bool
+	if reader, ok := w.store.(interface {
+		MaterializedRuns(context.Context, string, []storage.WeeklyPlan) (map[string]bool, error)
+	}); ok {
+		materialized, err = reader.MaterializedRuns(c.Request.Context(), userID, plans)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, errorResponse{Error: "internal error"})
+			return
+		}
+	}
 	weeks := make([]internalWeekRowResponse, 0, len(plans))
 	for _, plan := range plans {
 		if plan.MasterPlanID == nil || *plan.MasterPlanID != masterPlanID {
@@ -289,9 +305,37 @@ func (w *weeklyPlanRoutes) listInternalWeeks(c *gin.Context) {
 			return
 		}
 		weeks = append(weeks, internalWeekRowResponse{
-			WeekStart: start.Format("2006-01-02"), MasterPlanID: plan.MasterPlanID, PlanID: plan.PlanID, Revision: plan.Revision,
+			Materialized: materialized[plan.PlanID], WeekStart: start.Format("2006-01-02"), MasterPlanID: plan.MasterPlanID, PlanID: plan.PlanID, Revision: plan.Revision,
 		})
 	}
 	sort.Slice(weeks, func(i, j int) bool { return weeks[i].WeekStart < weeks[j].WeekStart })
-	c.JSON(http.StatusOK, listInternalWeeksResponse{Weeks: weeks, Protocol: job.RollingScopeProtocol, InsertOnlySupported: w.jobs != nil})
+	result := listInternalWeeksResponse{Weeks: weeks, Protocol: job.RollingScopeProtocol, InsertOnlySupported: w.jobs != nil}
+	if id := c.Query("rolling_job_id"); id != "" && w.jobs != nil {
+		reader, ok := w.store.(interface {
+			RollingInputs(context.Context, string, *job.RollingScope) (string, error)
+		})
+		if !ok {
+			c.JSON(http.StatusConflict, errorResponse{Error: "rolling_guard_unsupported"})
+			return
+		}
+		stored, err := w.jobs.Get(c.Request.Context(), id)
+		if err != nil || stored == nil || stored.UserID != userID || stored.Type != job.RollingJobType || stored.Status != job.StatusRunning {
+			c.JSON(http.StatusConflict, errorResponse{Error: "rolling_job_mismatch"})
+			return
+		}
+		plan, scope, valid := job.DecodeRollingRequest(stored.InputJSON)
+		if !valid || plan != masterPlanID {
+			c.JSON(http.StatusConflict, errorResponse{Error: "rolling_scope_violation"})
+			return
+		}
+		result.Mode = rollingApplyModeInsertOnly
+		result.Scope = scope
+		result.ExpectedInputs, err = reader.RollingInputs(c.Request.Context(), userID, scope)
+		if err != nil {
+			w.log.Error("rolling inputs read failed", zapErr(err))
+			c.JSON(http.StatusInternalServerError, errorResponse{Error: "internal error"})
+			return
+		}
+	}
+	c.JSON(http.StatusOK, result)
 }

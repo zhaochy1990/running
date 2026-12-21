@@ -7,6 +7,7 @@ const INPUT = {
   masterPlanId: "master-1",
   jobId: "job-1",
   claimAttempt: 1,
+  expectedInputs: "rolling/1:" + "a".repeat(64),
   expectedDay: "2030-01-12",
   expectedMasterRevision: 3,
   boundary: [{ week_start: "2030-01-07", plan_id: "", revision: 0 }],
@@ -32,31 +33,26 @@ function client(responder: (request: Request) => Response | Promise<Response>, c
   return { go: new GoWeeklyPlanClient("http://go.test", "secret-token", fetchImpl), captured };
 }
 
-test("insert-only support is learned from the list handshake and never assumed", async () => {
-  const go = client(() => new Response("{}", { status: 200 })).go;
-  assert.equal(await go.insertOnlySupported(), false, "nothing was listed yet");
-  const legacyStore = client(() => new Response(JSON.stringify({ weeks: [] }), { status: 200 })).go;
-  await legacyStore.listWeeklyPlanWeeks("u-1", "m-1");
-  assert.equal(await legacyStore.insertOnlySupported(), false, "a plan store without the handshake fields");
-
-  const modern = client(
-    () =>
-      new Response(
-        JSON.stringify({
-          weeks: [{ week_start: "2030-01-07", master_plan_id: "m-1", revision: 2, plan_id: "plan-7" }],
-          protocol: 1,
-          insert_only_supported: true,
-        }),
-        { status: 200 },
-      ),
-  ).go;
-  const rows = await modern.listWeeklyPlanWeeks("u-1", "m-1");
-  assert.deepEqual(rows, [{ week_start: "2030-01-07", master_plan_id: "m-1", revision: 2, plan_id: "plan-7" }]);
-  assert.equal(await modern.insertOnlySupported(), true);
-
-  const advertisedOnly = client(() => new Response(JSON.stringify({ weeks: [], protocol: 1, insert_only_supported: "yes" }), { status: 200 })).go;
-  await advertisedOnly.listWeeklyPlanWeeks("u-1", "m-1");
-  assert.equal(await advertisedOnly.insertOnlySupported(), false, "only a boolean true advertises support");
+test("the insert-only handshake binds scope and digest per request", async () => {
+  const scope = {
+    protocol: 1 as const,
+    kind: "target_only" as const,
+    origin: "chat" as const,
+    day: INPUT.expectedDay,
+    master_revision: 3,
+    start_week: 3,
+    end_week: 3,
+    earliest_date: "2030-01-14",
+    week_starts: ["2030-01-14"],
+    targets: ["2030-01-14"],
+    omittable: [],
+  };
+  const modern = { protocol: 1, insert_only_supported: true, mode: "insert_only", scope, expected_inputs: INPUT.expectedInputs };
+  const { go } = client((req) => Response.json(req.url.includes("old") ? {} : modern));
+  assert.deepEqual(
+    await Promise.all(["ok", "old", "wrong"].map((id) => go.rollingInputs("u", "m", id, id === "wrong" ? { ...scope, master_revision: 4 } : scope))),
+    [INPUT.expectedInputs, null, null],
+  );
 });
 
 test("publishRollingWeeks sends the frozen guard and returns the verified receipt", async () => {
@@ -70,6 +66,7 @@ test("publishRollingWeeks sends the frozen guard and returns the verified receip
     protocol: 1,
     job_id: "job-1",
     claim_attempt: 1,
+    expected_inputs: INPUT.expectedInputs,
     expected_day: "2030-01-12",
     expected_master_revision: 3,
     boundary: INPUT.boundary,

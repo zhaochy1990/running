@@ -109,7 +109,7 @@ func (scope *RollingScope) Valid() bool {
 
 func (scope *RollingScope) Covers(weekStarts []string) bool {
 	for _, weekStart := range weekStarts {
-		if !slices.Contains(scope.WeekStarts, weekStart) {
+		if !slices.Contains(scope.Targets, weekStart) {
 			return false
 		}
 	}

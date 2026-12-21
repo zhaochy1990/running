@@ -22,8 +22,8 @@ func (s *jobStore) failUnclaimed(
 		return 0, nil
 	}
 	query := s.db.WithContext(ctx).
-		Where("status = ? AND attempts = 0 AND heartbeat_at IS NULL AND (stage IS NULL OR stage <> ?) AND created_at < ?",
-			string(job.StatusQueued), job.StagePublished, olderThan)
+		Where("status = ? AND attempts = 0 AND heartbeat_at IS NULL AND (stage IS NULL OR stage = '') AND created_at < ?",
+			string(job.StatusQueued), olderThan)
 	if len(jobTypes) > 0 {
 		query = query.Where("job_type IN ?", jobTypes)
 	}
@@ -38,8 +38,8 @@ func (s *jobStore) failUnclaimed(
 			continue
 		}
 		result := s.db.WithContext(ctx).Model(&jobModel{}).
-			Where("id = ? AND status = ? AND attempts = 0 AND (stage IS NULL OR stage <> ?)",
-				candidate.ID, string(job.StatusQueued), job.StagePublished).
+			Where("id = ? AND status = ? AND attempts = 0 AND heartbeat_at IS NULL AND created_at < ? AND (stage IS NULL OR stage = '')",
+				candidate.ID, string(job.StatusQueued), olderThan).
 			Updates(map[string]any{
 				"status":        string(job.StatusFailed),
 				"error_code":    errorCode,

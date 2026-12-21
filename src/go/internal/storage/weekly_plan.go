@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,9 +69,11 @@ type WeeklyPlanBoundaryExpectation struct {
 }
 
 type RollingPublishGuard struct {
-	ExpectedMasterRevision *int64
-	ExpectedDay            string
-	Boundary               []WeeklyPlanBoundaryExpectation
+	ExpectedInputs, JobID, InputJSON string
+	ClaimAttempt                     int
+	ExpectedMasterRevision           *int64
+	ExpectedDay                      string
+	Boundary                         []WeeklyPlanBoundaryExpectation
 }
 
 func (s *Store) AutoMigrateWeeklyPlan(ctx context.Context) error {
@@ -455,6 +458,10 @@ func (s *Store) applyWeeklyPlansBatch(
 	}
 	link := masterPlanID
 	results := make([]WeeklyPlanBatchResult, len(items))
+	var opts []*sql.TxOptions
+	if guard != nil && guard.JobID != "" {
+		opts = append(opts, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+	}
 	apply := func() error {
 		clear(results)
 		return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -488,6 +495,11 @@ func (s *Store) applyWeeklyPlansBatch(
 					return err
 				}
 			}
+			if guard != nil && guard.JobID != "" {
+				if err := checkRollingInputs(tx, uid, *guard, activeMaster, items); err != nil {
+					return err
+				}
+			}
 			for _, week := range prepared {
 				replacement := week.item.Replacement
 				if guard != nil {
@@ -502,8 +514,11 @@ func (s *Store) applyWeeklyPlansBatch(
 				}
 				results[week.index] = batchResultOf(created, replaced)
 			}
+			if guard != nil && guard.ExpectedDay != "" && timefmt.ShanghaiDayStr(time.Now()) != guard.ExpectedDay {
+				return ErrWeeklyPlanDayChanged
+			}
 			return nil
-		})
+		}, opts...)
 	}
 	err = apply()
 	if isDeadlock(err) {

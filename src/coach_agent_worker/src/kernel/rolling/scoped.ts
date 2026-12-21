@@ -38,8 +38,6 @@ interface ReceiptWeek {
 
 const logger = getLogger("plan-job/rolling-scoped");
 
-const MAX_SAME_DAY_PASSES = 2;
-
 function stateChanged(detail: string): never {
   throw newPermanentError(ERROR_CODES.ROLLING_STATE_CHANGED, new Error(detail));
 }
@@ -72,7 +70,7 @@ function rejectInfeasible(outcome: RollingOutcome): void {
   const first = outcome.failedChecks[0]?.id ?? "";
   const detail = `${outcome.reason}；failedChecks=${JSON.stringify(outcome.failedChecks)}`;
   if (first === "context_unavailable") throw new Error(`rolling evidence is temporarily unavailable: ${detail}`);
-  const code = ["no_current_capability_vdot", "phase_evidence_invalid"].includes(first)
+  const code = ["rolling_evidence_missing", "no_current_capability_vdot", "phase_evidence_invalid"].includes(first)
     ? ERROR_CODES.ROLLING_EVIDENCE_MISSING
     : ["rolling_day_changed", "rolling_scope_violation"].includes(first)
       ? ERROR_CODES.ROLLING_STATE_CHANGED
@@ -195,7 +193,7 @@ function receiptMatchesRows(receipt: WeeklyPlanAppliedWeek[], docs: WeeklyPlan[]
   return (
     receipt.length === docs.length &&
     receipt.every((week) =>
-      rows.some((row) => row.week_start === week.week_start && row.revision === week.revision && (row.plan_id === undefined || row.plan_id === week.plan_id)),
+      rows.some((row) => row.week_start === week.week_start && row.revision === week.revision && row.plan_id === week.plan_id && row.materialized !== false),
     )
   );
 }
@@ -224,8 +222,16 @@ export async function runScopedRollingJob(
   }
 
   const readRows = () => publish.listWeeklyPlanWeeks(job.userId, rollingMasterId);
+  const readInputs = () => publish.rollingInputs(job.userId, rollingMasterId, job.jobId, scope);
+  const expectedInputs = await readInputs();
   const rowsBefore = await readRows();
-  if (!(await publish.insertOnlySupported())) {
+  if (
+    rowsBefore.some(
+      (r) => r.materialized === false && (scope.targets.includes(r.week_start) || (r.week_start <= scope.day && addDays(r.week_start, 6) >= scope.day)),
+    )
+  )
+    stateChanged("the materialized calendar differs from the active weekly plan");
+  if (!expectedInputs) {
     throw newPermanentError(ERROR_CODES.ROLLING_PUBLISH_UNSUPPORTED, new Error("the plan store does not advertise insert-only rolling publish"));
   }
   let master: RollingMasterInput;
@@ -240,31 +246,25 @@ export async function runScopedRollingJob(
   }
 
   const run = rollingRunOf(deps);
-  const rollingDeps = observedRollingDeps(deps, stages, job.userId);
-  let fixedWeeks = activeMondaysOf(rowsBefore, scope.targets);
-  let rowsAtGeneration = rowsBefore;
-  let outcome: RollingOutcome = { decision: "no_op", reason: "projection did not run" };
-  for (let pass = 1; ; pass += 1) {
-    const projectionScope = {
-      kind: scope.kind,
-      day: scope.day,
-      earliestDate: scope.earliest_date,
-      weekStarts: scope.week_starts,
-      targets: scope.targets,
-      omittable: scope.omittable,
-      fixedWeeks,
-    };
-    outcome = await run(rollingDeps, { userId: job.userId, master, asOf: now().toISOString(), scope: projectionScope });
-    rejectInfeasible(outcome);
-    const rowsNow = await readRows();
-    const fixedNow = activeMondaysOf(rowsNow, scope.targets);
-    if (sameMondays(fixedNow, fixedWeeks)) {
-      rowsAtGeneration = rowsNow;
-      break;
-    }
-    if (pass >= MAX_SAME_DAY_PASSES) stateChanged("published weeks kept changing during this run");
-    fixedWeeks = fixedNow;
+  const rollingDeps = observedRollingDeps(deps, stages, job.userId, true);
+  const fixedWeeks = activeMondaysOf(rowsBefore, scope.targets);
+  const rowsAtGeneration = rowsBefore;
+  const projectionScope = {
+    kind: scope.kind,
+    day: scope.day,
+    earliestDate: scope.earliest_date,
+    weekStarts: scope.week_starts,
+    targets: scope.targets,
+    omittable: scope.omittable,
+    fixedWeeks,
+  };
+  const outcome = await run(rollingDeps, { userId: job.userId, master, asOf: now().toISOString(), scope: projectionScope });
+  const rowsNow = await readRows();
+  if (!sameMondays(activeMondaysOf(rowsNow, scope.targets), fixedWeeks) || (await readInputs()) !== expectedInputs) {
+    if (retryOnConflict && serviceDay() === scope.day) return runScopedRollingJob(deps, request, job, hb, now, false);
+    stateChanged("published weeks or training inputs kept changing during this run");
   }
+  rejectInfeasible(outcome);
 
   const openMondays = scope.targets.filter((monday) => !fixedWeeks.includes(monday));
   if (outcome.decision === "no_op") return resultOf(noOpBody(rollingMasterId, scope, outcome.reason, readBackWeeks(rowsAtGeneration, scope.targets)));
@@ -281,6 +281,7 @@ export async function runScopedRollingJob(
       jobId: job.jobId,
       claimAttempt: job.attempts,
       expectedDay: scope.day,
+      expectedInputs,
       expectedMasterRevision: scope.master_revision,
       boundary: boundaryExpectations(rowsAtGeneration, docs, scope),
       weeks: docs,

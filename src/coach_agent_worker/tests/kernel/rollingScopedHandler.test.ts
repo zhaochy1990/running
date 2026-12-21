@@ -119,8 +119,8 @@ class FakePublishChannel implements RollingPublishChannel {
     throw new Error("a scoped job must never use the replacing batch apply");
   }
 
-  async insertOnlySupported(): Promise<boolean> {
-    return this.supported;
+  async rollingInputs(): Promise<string | null> {
+    return this.supported ? "rolling/1:test" : null;
   }
 
   async publishRollingWeeks(_userId: string, input: RollingPublishInput): Promise<RollingPublishOutcome> {
@@ -584,4 +584,13 @@ test("a handler that abandons its run leaves the dispatcher transitions untouche
   assert.ok(stored);
   assert.equal(stored.status, "running");
   assert.equal(store.transitions.length, 1, "only the claim was written");
+});
+
+test("a dose-only conflict consumes the same retry budget as a concurrent week", async () => {
+  const h = harness({ projection: () => completed([3, 4]) });
+  let reads = 0;
+  h.publish.rollingInputs = async () => String(++reads);
+  await assert.rejects(createRollingJobHandler(h.deps, NOW)(h.job, heartbeat), (e: unknown) => permanentCode(e) === "rolling_state_changed");
+  assert.equal(h.observed.length, 2);
+  assert.equal(h.publish.publishes.length, 0);
 });

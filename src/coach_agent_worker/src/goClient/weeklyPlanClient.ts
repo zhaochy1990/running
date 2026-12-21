@@ -1,3 +1,4 @@
+import { type RollingScope, RollingScopeSchema } from "@stride/contract";
 import { newPermanentError } from "../job/errors.js";
 
 /**
@@ -16,6 +17,7 @@ export interface WeeklyPlanWeekRow {
   master_plan_id: string | null;
   revision: number;
   plan_id?: string | null;
+  materialized?: boolean;
 }
 
 export interface RollingPublishInput {
@@ -23,6 +25,7 @@ export interface RollingPublishInput {
   jobId: string;
   claimAttempt: number;
   expectedDay: string;
+  expectedInputs: string;
   expectedMasterRevision: number;
   boundary: Array<{ week_start: string; plan_id: string; revision: number }>;
   weeks: unknown[];
@@ -49,7 +52,7 @@ export class RollingPublishRejectedError extends Error {
 
 export interface RollingPublishChannel {
   listWeeklyPlanWeeks(userId: string, masterPlanId: string): Promise<WeeklyPlanWeekRow[]>;
-  insertOnlySupported(): Promise<boolean>;
+  rollingInputs(userId: string, masterPlanId: string, jobId: string, scope: RollingScope): Promise<string | null>;
   publishRollingWeeks(userId: string, input: RollingPublishInput): Promise<RollingPublishOutcome>;
 }
 
@@ -127,7 +130,7 @@ interface BatchApplyResponse {
 }
 
 interface ListWeeksResponse {
-  weeks?: Array<{ week_start?: unknown; master_plan_id?: unknown; revision?: unknown; plan_id?: unknown }>;
+  weeks?: Array<{ week_start?: unknown; master_plan_id?: unknown; revision?: unknown; plan_id?: unknown; materialized?: boolean }>;
   protocol?: unknown;
   insert_only_supported?: unknown;
 }
@@ -240,16 +243,30 @@ function parseAdjustmentRow(raw: AdjustmentResponseShape): PendingAdjustmentRow 
  * 是基础设施瞬态 → 抛普通错误走重试。
  */
 export class GoWeeklyPlanClient implements RollingWeeklyChannel, RollingPublishChannel {
-  private handshake: { protocol: number; insertOnlySupported: boolean } = { protocol: 0, insertOnlySupported: false };
-
   constructor(
     private readonly baseUrl: string,
     private readonly internalToken: string,
     private readonly fetchImpl: typeof fetch = fetch,
   ) {}
 
-  async insertOnlySupported(): Promise<boolean> {
-    return this.handshake.protocol === ROLLING_PUBLISH_PROTOCOL && this.handshake.insertOnlySupported;
+  async rollingInputs(userId: string, masterPlanId: string, jobId: string, scope: RollingScope): Promise<string | null> {
+    const response = await this.call(
+      "GET",
+      `/api/internal/users/${encodeURIComponent(userId)}/plan/weeks?master_plan_id=${encodeURIComponent(masterPlanId)}&rolling_job_id=${encodeURIComponent(jobId)}`,
+    );
+    if (response.status === 409 || response.status === 404) return null;
+    if (!response.ok) throw await this.describe("rolling inputs", response);
+    const body = (await response.json()) as ListWeeksResponse & { scope?: unknown; expected_inputs?: unknown; mode?: unknown };
+    const echo = RollingScopeSchema.safeParse(body.scope);
+    if (
+      body.protocol !== ROLLING_PUBLISH_PROTOCOL ||
+      body.insert_only_supported !== true ||
+      body.mode !== "insert_only" ||
+      !echo.success ||
+      JSON.stringify(echo.data) !== JSON.stringify(RollingScopeSchema.parse(scope))
+    )
+      return null;
+    return typeof body.expected_inputs === "string" && /^rolling\/1:[a-f0-9]{64}$/.test(body.expected_inputs) ? body.expected_inputs : null;
   }
 
   async publishRollingWeeks(userId: string, input: RollingPublishInput): Promise<RollingPublishOutcome> {
@@ -262,6 +279,7 @@ export class GoWeeklyPlanClient implements RollingWeeklyChannel, RollingPublishC
       job_id: input.jobId,
       claim_attempt: input.claimAttempt,
       expected_day: input.expectedDay,
+      expected_inputs: input.expectedInputs,
       expected_master_revision: input.expectedMasterRevision,
       boundary: input.boundary,
     });
@@ -310,11 +328,12 @@ export class GoWeeklyPlanClient implements RollingWeeklyChannel, RollingPublishC
     }
     const body = (await response.json()) as ListWeeksResponse;
     if (!Array.isArray(body.weeks)) throw new Error("go weekly list returned no weeks array");
-    this.handshake = { protocol: Number(body.protocol ?? 0), insertOnlySupported: body.insert_only_supported === true };
+
     return body.weeks.map((row) => ({
       week_start: String(row.week_start ?? ""),
       master_plan_id: typeof row.master_plan_id === "string" ? row.master_plan_id : null,
       revision: Number(row.revision ?? 0),
+      ...(typeof row.materialized === "boolean" ? { materialized: row.materialized } : {}),
       ...(typeof row.plan_id === "string" ? { plan_id: row.plan_id } : {}),
     }));
   }

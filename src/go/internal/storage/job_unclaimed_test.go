@@ -68,6 +68,7 @@ func TestFailUnclaimedQueuedJobsClosesOnlyUnpublishedScopedRequests(t *testing.T
 	legacy := `{"request_id":"req-01","master_plan_id":"937f592a-9354-4ee4-8a5c-5b2593511001"}`
 	futureProtocol := `{"request_id":"req-01","scope":{"protocol":2,"kind":"block"}}`
 	seedUnclaimedRows(t, store, userID, []unclaimedRow{
+		{id: "ru-publishing", status: job.StatusQueued, stage: "publishing", key: "rolling:u:m:7:20300101", createdAt: old},
 		{id: "ru-published", status: job.StatusQueued, stage: job.StagePublished, key: "rolling:u:m:7:20300112", createdAt: old},
 		{id: "ru-unpublished", status: job.StatusQueued, key: "rolling:u:m:7:20300113", createdAt: old},
 		{id: "ru-recent", status: job.StatusQueued, key: "rolling:u:m:7:20300114", createdAt: now.Add(-time.Minute)},
@@ -92,7 +93,7 @@ func TestFailUnclaimedQueuedJobsClosesOnlyUnpublishedScopedRequests(t *testing.T
 	if closed.Status != job.StatusFailed || closed.ErrorCode != job.RollingQueueUnclaimedCode || closed.CompletedAt == nil {
 		t.Fatalf("closed row = %+v", closed)
 	}
-	for _, id := range []string{"ru-published", "ru-recent", "ru-retry", "ru-legacy", "ru-protocol", "ru-backoff", "ru-heartbeat", "ru-other-type"} {
+	for _, id := range []string{"ru-publishing", "ru-published", "ru-recent", "ru-retry", "ru-legacy", "ru-protocol", "ru-backoff", "ru-heartbeat", "ru-other-type"} {
 		if kept := unclaimedJobState(t, store, id); kept.Status != job.StatusQueued || kept.ErrorCode != "" {
 			t.Fatalf("%s after = %+v, want still queued without error", id, kept)
 		}
