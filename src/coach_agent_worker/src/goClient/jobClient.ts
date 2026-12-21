@@ -114,6 +114,7 @@ export class GoJobClient implements PlanJobStore {
       from: "queued",
       to: "queued",
       stage: PUBLISHED_STAGE,
+      attempts_lt: 1,
     });
     if (response.status === 409 || response.status === 404) return;
     if (response.status !== 200) {

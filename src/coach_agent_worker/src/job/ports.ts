@@ -42,6 +42,8 @@ export class JobStateChangedError extends Error {
 }
 
 /** Broker publisher for the three queues (mirrors Go `job.Publisher`). */
+export class PublishRejectedError extends Error {}
+
 export interface QueuePublisher {
   publishWork(message: PlanJobMessage): Promise<void>;
   publishRetry(message: PlanJobMessage, delayMs: number): Promise<void>;

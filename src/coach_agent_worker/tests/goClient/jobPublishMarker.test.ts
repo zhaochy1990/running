@@ -18,7 +18,7 @@ test("markPublished posts a queued-to-queued transition carrying the published s
   assert.equal(captured.url, "http://go-api:8080/api/internal/jobs/job%2F1/transition");
   assert.equal(captured.init.method, "POST");
   assert.equal((captured.init.headers as Record<string, string>)["x-internal-token"], "secret-token");
-  assert.deepEqual(JSON.parse(String(captured.init.body)), { from: "queued", to: "queued", stage: "published" });
+  assert.deepEqual(JSON.parse(String(captured.init.body)), { from: "queued", to: "queued", attempts_lt: 1, stage: "published" });
 });
 
 test("markPublished accepts a lost race and a missing row, and classifies real failures", async () => {

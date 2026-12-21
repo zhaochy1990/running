@@ -23,6 +23,7 @@ const scopedInput = (week: number) =>
       kind: "block",
       origin: "scan",
       day: "2030-02-23",
+      master_row_id: "row",
       master_revision: 3,
       start_week: week,
       end_week: week + 1,
@@ -345,4 +346,61 @@ test("the stale-running sweep and the unclaimed sweep share one window and keep 
   assert.deepEqual(outcome, { staleRunning: 1, unclaimed: 1 });
   assert.equal(rowOf(store, "stale").errorCode, ERROR_CODES.HEARTBEAT_TIMEOUT);
   assert.equal(rowOf(store, "orphan").errorCode, ERROR_CODES.ROLLING_QUEUE_UNCLAIMED);
+});
+
+test("S8 a lost broker confirmation neither fails a received pointer nor closes its backoff", async () => {
+  for (const backoff of [false, true]) {
+    const store = new FakePlanJobStore();
+    const publisher = new FakePublisher();
+    publisher.publishWork = async (message) => {
+      publisher.work.push(message);
+      if (backoff) {
+        await store.transition(message.jobId, { from: "queued", to: "running", attemptsDelta: 1, heartbeatAt: NIGHT });
+        await store.transition(message.jobId, { from: "running", to: "queued", errorCode: "retryable" });
+      }
+      throw new Error("channel closed");
+    };
+    const e = new PlanJobEnqueuer(
+      store,
+      publisher,
+      () => NIGHT,
+      async () => {},
+    );
+    const receipt = await e.enqueue(
+      { jobType: "generate_rolling_block", userId: "user-a", inputJson: scopedInput(7), idempotencyKey: "rolling:user-a:m:7:20300223" },
+      300,
+    );
+    const row = rowOf(store, receipt.jobId);
+    assert.equal(row.status, "queued");
+    assert.equal(row.attempts, backoff ? 1 : 0);
+    assert.equal(row.errorCode, backoff ? "retryable" : null);
+    assert.equal(publisher.work.length, 1);
+  }
+});
+
+test("S8 re-request after a crash before send recovers the same job, once", async () => {
+  const store = new FakePlanJobStore();
+  const publisher = new FakePublisher();
+  const job = queuedRolling({ jobId: "crashed", userId: "user-a", stage: "publishing", createdAt: NIGHT, updatedAt: NIGHT });
+  await store.create(job);
+  const e = new PlanJobEnqueuer(
+    store,
+    publisher,
+    () => new Date(NIGHT.getTime() + WINDOW_MS + 1),
+    async () => {},
+  );
+  const spec = { jobType: "generate_rolling_block" as const, userId: job.userId, inputJson: job.inputJson, idempotencyKey: job.idempotencyKey! };
+  for (let i = 0; i < 2; i++) assert.equal((await e.enqueue(spec, 300)).jobId, job.jobId);
+  assert.deepEqual(publisher.work, [{ jobId: job.jobId, userId: job.userId }]);
+  assert.equal(store.rows.size, 1);
+});
+
+test("redelivered rolling duplicate cannot steal the active claim", async () => {
+  const store = new FakePlanJobStore();
+  const holder = queuedRolling({ jobId: "owner", userId: "user-a", status: "running", heartbeatAt: NIGHT, attempts: 1 });
+  await store.create(holder);
+  const calls: string[] = [];
+  await recordingDispatcher(store, new FakePublisher(), () => NIGHT, calls).dispatch({ jobId: holder.jobId, userId: holder.userId }, true);
+  assert.deepEqual(calls, []);
+  assert.equal(rowOf(store, holder.jobId).attempts, 1);
 });

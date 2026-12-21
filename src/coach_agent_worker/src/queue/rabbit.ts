@@ -2,6 +2,7 @@ import { getLogger } from "@stride/common";
 import { type Channel, type ChannelModel, type ConfirmChannel, connect, type Message } from "amqplib";
 import type { PlanJobMessage } from "../job/model.js";
 import type { QueuePublisher } from "../job/ports.js";
+import { PublishRejectedError } from "../job/ports.js";
 import { decodeMessage, encodeMessage } from "./codec.js";
 
 const logger = getLogger("plan-job/queue");
@@ -140,21 +141,23 @@ export class RabbitPublisher implements QueuePublisher {
 
   private async publish(routingKey: string, message: PlanJobMessage, expiration?: string): Promise<void> {
     const ch = this.requireChannel();
-    ch.publish("", routingKey, encodeMessage(message), {
-      contentType: "application/json",
-      deliveryMode: 2, // persistent
-      ...(expiration !== undefined ? { expiration } : {}),
+    await new Promise<void>((resolve, reject) => {
+      ch.publish(
+        "",
+        routingKey,
+        encodeMessage(message),
+        { contentType: "application/json", deliveryMode: 2, ...(expiration !== undefined ? { expiration } : {}) },
+        (error: Error | null) => {
+          if (!error) resolve();
+          else reject(error.message === "message nacked" ? new PublishRejectedError(error.message) : error);
+        },
+      );
     });
-    try {
-      await ch.waitForConfirms();
-    } catch (error) {
-      throw new Error(`mq: broker nacked publish to ${routingKey}: ${error instanceof Error ? error.message : String(error)}`);
-    }
   }
 
   private requireChannel(): ConfirmChannel {
     if (this.ch === null || this.closed) {
-      throw new Error("mq: publisher channel is closed");
+      throw new PublishRejectedError("mq: publisher channel is closed");
     }
     return this.ch;
   }

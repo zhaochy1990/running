@@ -1,7 +1,7 @@
 import { RollingJobRequest } from "@stride/contract";
 import type { JobTransition, PlanJob, PlanJobMessage } from "../../src/job/model.js";
 import { isTerminal } from "../../src/job/model.js";
-import { JobStateChangedError, type PlanJobStore, type QueuePublisher } from "../../src/job/ports.js";
+import { JobStateChangedError, type PlanJobStore, PublishRejectedError, type QueuePublisher } from "../../src/job/ports.js";
 
 export const PUBLISHED_STAGE = "published";
 
@@ -100,7 +100,7 @@ export class FakePlanJobStore implements PlanJobStore {
     this.markAttempts += 1;
     if (this.markRace) throw new JobStateChangedError(jobId);
     if (this.markAttempts <= this.markFailures) throw new Error("go api unavailable");
-    await this.transition(jobId, { from: "queued", to: "queued", stage: PUBLISHED_STAGE });
+    await this.transition(jobId, { from: "queued", to: "queued", stage: PUBLISHED_STAGE, attemptsLt: 1 });
     this.marks.push(jobId);
   }
 
@@ -149,17 +149,17 @@ export class FakePublisher implements QueuePublisher {
   failPublish = false;
 
   async publishWork(message: PlanJobMessage): Promise<void> {
-    if (this.failPublish) throw new Error("broker unavailable");
+    if (this.failPublish) throw new PublishRejectedError("broker unavailable");
     this.work.push(structuredClone(message));
   }
 
   async publishRetry(message: PlanJobMessage, delayMs: number): Promise<void> {
-    if (this.failPublish) throw new Error("broker unavailable");
+    if (this.failPublish) throw new PublishRejectedError("broker unavailable");
     this.retries.push({ message: structuredClone(message), delayMs });
   }
 
   async publishPoison(message: PlanJobMessage): Promise<void> {
-    if (this.failPublish) throw new Error("broker unavailable");
+    if (this.failPublish) throw new PublishRejectedError("broker unavailable");
     this.poisons.push(structuredClone(message));
   }
 }

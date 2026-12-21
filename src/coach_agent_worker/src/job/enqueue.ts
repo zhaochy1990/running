@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { getLogger } from "@stride/common";
+import { RollingJobRequest, shanghaiDay } from "@stride/contract";
 import type { PlanJob, PlanJobType } from "./model.js";
-import { JobStateChangedError, type PlanJobStore, type QueuePublisher } from "./ports.js";
+import { JobStateChangedError, type PlanJobStore, PublishRejectedError, type QueuePublisher } from "./ports.js";
 
 const logger = getLogger("plan-job/enqueue");
 const publishMarkAttempts = 3;
@@ -23,11 +24,6 @@ export interface EnqueueResult {
   published: boolean;
 }
 
-/**
- * Store-first enqueuer: the job row is durably `queued` before the pointer is
- * published (mirrors Go `store.Enqueuer`). A failed publish fail-closes the
- * row to `failed` so an ambiguous broker delivery can never execute it later.
- */
 export class PlanJobEnqueuer {
   constructor(
     private readonly store: PlanJobStore,
@@ -59,17 +55,36 @@ export class PlanJobEnqueuer {
     };
     const created = await this.store.create(job);
     if (!created.created) {
-      // A repeated idempotency key already has a row and, in the normal case, a
-      // pointer in flight or done: publishing again would double-run the kernel.
-      return { jobId: created.jobId, estimatedDurationSeconds, published: false };
-    }
-    if (spec.jobType === "generate_rolling_block") {
+      const receipt = { jobId: created.jobId, estimatedDurationSeconds, published: false };
+      if (spec.jobType !== "generate_rolling_block") return receipt;
+      const prior = await this.store.get(created.jobId);
+      if (
+        !prior ||
+        prior.userId !== spec.userId ||
+        prior.jobType !== spec.jobType ||
+        prior.status !== "queued" ||
+        prior.attempts !== 0 ||
+        prior.stage !== "publishing" ||
+        now.getTime() - prior.updatedAt.getTime() < 900000
+      )
+        return receipt;
+      const original = RollingJobRequest.parse(JSON.parse(prior.inputJson));
+      const next = RollingJobRequest.parse(JSON.parse(spec.inputJson));
+      if (
+        !original.scope ||
+        original.scope.day !== shanghaiDay(now.toISOString()) ||
+        original.master_plan_id !== next.master_plan_id ||
+        JSON.stringify(original.scope) !== JSON.stringify(next.scope)
+      )
+        return receipt;
+    } else if (spec.jobType === "generate_rolling_block") {
       await this.store.transition(created.jobId, { from: "queued", to: "queued", attemptsLt: 1, stage: "publishing" });
     }
     try {
       await this.publisher.publishWork({ jobId: created.jobId, userId: spec.userId });
     } catch (error) {
-      await this.failClosed(created.jobId, error);
+      if (spec.jobType !== "generate_rolling_block" || (created.created && error instanceof PublishRejectedError)) await this.failClosed(created.jobId, error);
+      return { jobId: created.jobId, estimatedDurationSeconds, published: false };
     }
     await this.markPublished(created.jobId);
     return { jobId: created.jobId, estimatedDurationSeconds, published: true };
@@ -96,7 +111,7 @@ export class PlanJobEnqueuer {
   private async failClosed(jobId: string, publishError: unknown): Promise<void> {
     const reason = publishError instanceof Error ? publishError.message : String(publishError);
     try {
-      await this.store.transition(jobId, { from: "queued", to: "failed", errorCode: "publish_failed", errorMessage: reason });
+      await this.store.transition(jobId, { from: "queued", to: "failed", attemptsLt: 1, errorCode: "publish_failed", errorMessage: reason });
     } catch (closeError) {
       throw new Error(`job publish failure could not be durably closed: ${reason}; ${closeError instanceof Error ? closeError.message : String(closeError)}`);
     }

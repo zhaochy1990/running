@@ -33,7 +33,7 @@ export class PlanJobDispatcher {
       logger.warn({ jobId: message.jobId }, "dropping orphan plan-job message");
       return;
     }
-    if (job.status === "running" && !redelivered) return;
+    if (job.status === "running" && (!redelivered || job.jobType === "generate_rolling_block")) return;
     if (isTerminal(job.status)) {
       logger.debug({ jobId: job.jobId, status: job.status }, "job already terminal, dropping duplicate");
       return;
