@@ -281,7 +281,7 @@ func TestInternalBatchApplyInsertOnlyRejectsWritesOutsideScope(t *testing.T) {
 func TestInternalBatchApplyInsertOnlyAppliesTargetWeekAndEchoesHandshake(t *testing.T) {
 	h := rollingHarnessFor(t, rollingJob(rollingTargetScope("2030-02-23", "2030-02-25", 3), nil))
 	raw, _ := json.Marshal(rollingWeeklyPlanDoc("2030-02-25_03-03"))
-	body := fmt.Sprintf(`{%s"master_plan_id":%q,"weeks":[%s],"boundary":[{"week_start":"2030-02-18","plan_id":"plan-boundary","revision":2}]}`,
+	body := fmt.Sprintf(`{%s"master_plan_id":%q,"rolling_weeks":[%s],"boundary":[{"week_start":"2030-02-18","plan_id":"plan-boundary","revision":2}]}`,
 		rollingFullGuard, rollingTestMaster, raw)
 
 	resp := rollingPost(h, body)
@@ -394,9 +394,9 @@ func TestInternalBatchApplyExplicitReplaceModeKeepsReplacement(t *testing.T) {
 
 func TestInternalBatchApplyInsertOnlyRejectsInvalidWeekBeforeWriting(t *testing.T) {
 	h := rollingHarnessFor(t, rollingJob(rollingTargetScope("2030-02-23", "2030-02-25", 3), nil))
-	malformed := `{"master_plan_id":"` + rollingTestMaster + `","mode":"insert_only","protocol":1,"job_id":"` + rollingTestJobID + `","claim_attempt":1,"expected_day":"2030-02-23","expected_master_revision":3,"weeks":[{"week_name":"2030-02-26_03-04"}]}`
+	malformed := `{"master_plan_id":"` + rollingTestMaster + `","mode":"insert_only","protocol":1,"job_id":"` + rollingTestJobID + `","claim_attempt":1,"expected_day":"2030-02-23","expected_master_revision":3,"rolling_weeks":[{"week_name":"2030-02-26_03-04"}]}`
 	assertRollingRejected(t, "malformed week", rollingPost(h, malformed), http.StatusUnprocessableEntity, "invalid_content")
-	empty := `{"master_plan_id":"` + rollingTestMaster + `","mode":"insert_only","protocol":1,"job_id":"` + rollingTestJobID + `","claim_attempt":1,"expected_day":"2030-02-23","expected_master_revision":3,"weeks":[]}`
+	empty := `{"master_plan_id":"` + rollingTestMaster + `","mode":"insert_only","protocol":1,"job_id":"` + rollingTestJobID + `","claim_attempt":1,"expected_day":"2030-02-23","expected_master_revision":3,"rolling_weeks":[]}`
 	assertRollingRejected(t, "empty weeks", rollingPost(h, empty), http.StatusBadRequest, "empty_weeks")
 	duplicated := rollingBatchBody(rollingFullGuard, rollingTestMaster, "2030-02-25_03-03", "2030-02-25_03-03")
 	assertRollingRejected(t, "duplicated week", rollingPost(h, duplicated), http.StatusConflict, "rolling_scope_violation")
