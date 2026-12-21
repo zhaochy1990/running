@@ -267,6 +267,7 @@ export async function runScopedRollingJob(
     return since >= active.createdAt.getTime() ? [{ monday: row.week_start, since }] : [];
   });
   const projectionScope = {
+    ...(rowsBefore.some((r) => r.week_start <= scope.day && addDays(r.week_start, 6) >= scope.day) ? { currentPublished: true } : {}),
     ...(historicalWeeks.length ? { historicalWeeks } : {}),
     kind: scope.kind,
     day: scope.day,

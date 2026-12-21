@@ -4,6 +4,8 @@ import {
   currentWeekOf,
   fromStoredContent,
   type RollingWindow,
+  residualDays,
+  schedulingAvailabilityOf,
   type WeekRequestBinding,
   type WeekRequestMode,
   type WeekRequestReply,
@@ -152,7 +154,11 @@ async function dependencyMessage(
   args: { userId: string; masterId: string; day: string; facts: PlanFacts; window: RollingWindow; currentWeek: number; weeklyRows: WeeklyPlanWeekRow[] },
 ): Promise<WeekRequestReply | null> {
   const currentMonday = addDays(args.facts.planStartMonday, (args.currentWeek - 1) * 7);
-  if (args.day === addDays(currentMonday, 6) || args.weeklyRows.some((row) => row.week_start === currentMonday)) return null;
+  if (
+    !residualDays(currentMonday, args.day, schedulingAvailabilityOf(args.facts.master.availability.detail).availableWeekdays).length ||
+    args.weeklyRows.some((row) => row.week_start === currentMonday)
+  )
+    return null;
   const key = blockKeyOf(args.userId, args.masterId, args.window.startWeek, args.day);
   const batch = await deps.planJobs.findByKey?.(args.userId, key);
   if (!batch) return null;

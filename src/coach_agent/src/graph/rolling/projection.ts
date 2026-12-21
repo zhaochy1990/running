@@ -48,7 +48,7 @@ import type { AdjustRecipe } from "./adjust/recipes.js";
 import { type ExistingWeekRef, evaluateAdjustWindow } from "./adjust/window.js";
 import { cannotCompleteWeek, completedWork, pendingRuns, seasonPeak, verifyRollingFacts } from "./facts.js";
 import { loadChecks, measuredWeeks, reducedCourses, repairLoad, reviewLoad } from "./recheck.js";
-import { mondaySlotOpen, type RollingProjectionScope, scopedPublishableDocs, scopedRollingWindow } from "./scope.js";
+import { mondaySlotOpen, type RollingProjectionScope, residualDays, scopedPublishableDocs, scopedRollingWindow } from "./scope.js";
 import { buildWeeklyDocs, freezePastSessions, mergeAdjustedWeekDocs } from "./weeklyDocs.js";
 import { currentWeekOf, evaluateRollingWindow, type RollingWindow } from "./window.js";
 
@@ -300,7 +300,7 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
     !scope.fixedWeeks.includes(asOfDay) &&
     mondaySlotOpen(master.availability.detail, input.asOf);
   const settledThrough = todayOpen ? addDays(asOfDay, -1) : asOfDay;
-  const remainingDays = (availability.availableWeekdays ?? [0, 1, 2, 3, 4, 5, 6]).filter((d) => !facts || addDays(facts.monday, d) > settledThrough);
+  const remainingDays = facts ? residualDays(facts.monday, settledThrough, availability.availableWeekdays) : [];
   const runDays = new Set(facts?.runs.map((a) => a.shanghaiDay)).size;
   const remainingMax = Math.min(remainingDays.length, master.availability.weeklyRunDaysMax - runDays);
   const anchorWeek = scope || adjust ? Math.max(1, currentWeek) : 1;
@@ -371,7 +371,7 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
       } catch {
         return scopedInfeasible("context_unavailable", "已排周读取失败");
       }
-      if ((scope.fixedWeeks.includes(facts.monday) && !fixedDoc) || (scope.kind === "target_only" && !fixedDoc && !impossible))
+      if (!fixedDoc && (scope.currentPublished || scope.fixedWeeks.includes(facts.monday) || (!impossible && open.includes(addDays(facts.monday, 7)))))
         return scopedInfeasible("rolling_dependency_pending", "本周仍需核实已有安排，请先完成本周排课。");
       let km = facts.km;
       const today = fixedDoc?.sessions.filter((s) => s.kind === "run" && s.date === asOfDay) ?? [];

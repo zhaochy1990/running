@@ -5,6 +5,7 @@ export interface RollingProjectionScope {
   day: string;
   earliestDate: string;
   scan?: boolean;
+  currentPublished?: boolean;
   historicalWeeks?: { monday: string; since: number }[];
   weekStarts: string[];
   targets: string[];
@@ -157,4 +158,8 @@ export function mondaySlotOpen(detail: AvailabilityDetail | undefined, asOf: str
     .map((w) => w.start_time)
     .sort()[0];
   return start != null && local.slice(11, 16) < start;
+}
+
+export function residualDays(monday: string, through: string, available: readonly number[] | null) {
+  return (available ?? [0, 1, 2, 3, 4, 5, 6]).filter((d) => addDays(monday, d) > through);
 }

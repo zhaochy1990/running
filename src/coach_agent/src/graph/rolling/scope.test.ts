@@ -327,7 +327,7 @@ test("the rolling seed is taken from the four Mondays before the plan, each once
 
 test("a frozen block scope publishes the same calendar as the cursor-derived window", async () => {
   const { master } = storedPlan();
-  const scopedRun = deterministicDeps();
+  const scopedRun = deterministicDeps(async () => createTestWeeklyPlanDoc(12) as WeeklyPlan);
   const scoped = await runScoped(master, scopedRun.deps, scopeOf());
   assert.equal(scoped.decision, "completed", JSON.stringify(scoped));
   if (scoped.decision !== "completed") return;
@@ -346,7 +346,7 @@ test("a frozen block scope publishes the same calendar as the cursor-derived win
   }
   assert.equal(scoped.audit.summary.fail, 0);
 
-  const legacyRun = deterministicDeps();
+  const legacyRun = deterministicDeps(async () => createTestWeeklyPlanDoc(12) as WeeklyPlan);
   const legacy = await runRollingProjection(legacyRun.deps, { userId: "athlete-test", master, asOf: "2026-10-28T10:00:00+08:00" });
   assert.equal(legacy.decision, "completed");
   if (legacy.decision !== "completed") return;
@@ -362,7 +362,7 @@ test("a frozen block scope publishes the same calendar as the cursor-derived win
 
 test("a scoped run anchors pace bands at the current week instead of replaying past growth", async () => {
   const { master } = storedPlan(["thursday"], "2:25:00");
-  const run = deterministicDeps();
+  const run = deterministicDeps(async () => createTestWeeklyPlanDoc(12) as WeeklyPlan);
   const scoped = await runScoped(master, run.deps, scopeOf());
   assert.equal(scoped.decision, "completed", JSON.stringify(scoped));
   if (scoped.decision !== "completed") return;
@@ -763,4 +763,50 @@ test("S1 reclassification and S10 missing daily increment require trustworthy ca
   assert.deepEqual(read().pmc, { acute: last.acuteLoad, chronic: last.chronicLoad });
   f.coverage.readiness = { recentAnalysis: "running" } as NonNullable<RollingFacts["coverage"]>["readiness"];
   assert.equal(read().missing, day);
+});
+
+test("R2 Wednesday next week cannot assume an open current week was rest", async () => {
+  for (const kind of ["block", "target_only"] as const) {
+    const { master } = storedPlan();
+    const { deps, modelCalls } = deterministicDeps();
+    const result = await runScoped(master, deps, scopeOf({ kind, weekStarts: ["2026-11-02"], targets: ["2026-11-02"], earliestDate: "2026-11-02" }));
+    assert.equal(result.decision, "infeasible");
+    if (result.decision === "infeasible") assert.equal(result.failedChecks[0]?.id, "rolling_dependency_pending");
+    assert.deepEqual(modelCalls, []);
+  }
+});
+
+test("S10 a verified Wednesday quality segment leaves one M and one LR and no past session", async () => {
+  const day = "2026-11-04";
+  const monday = addDays(day, -2);
+  for (const verified of [true, false]) {
+    const { master } = storedPlan();
+    const h = deterministicDeps();
+    const read = h.deps.contextProvider.loadRollingFacts;
+    h.deps.contextProvider.loadRollingFacts = async (...args) => {
+      const f = await read(...args);
+      const q = f.activities.at(-1)!;
+      q.strideSessionClass = "quality";
+      if (verified)
+        q.laps = [
+          { lapIndex: 1, lapType: "work", durationS: 800, distanceM: 4000 },
+          { lapIndex: 2, lapType: "cooldown", durationS: 3200, distanceM: q.distanceM! - 4000 },
+        ];
+      return f;
+    };
+    const outcome = await runScoped(master, h.deps, scopeOf({ day, earliestDate: addDays(day, 1), targets: [monday], weekStarts: [monday] }));
+    if (!verified) {
+      assert.equal(outcome.decision, "infeasible");
+      assert.equal(h.modelCalls.length, 0);
+      continue;
+    }
+    assert.equal(outcome.decision, "completed");
+    if (outcome.decision !== "completed") continue;
+    const sessions = outcome.weeklyDocs[0]!.sessions;
+    assert.ok(sessions.every((s) => s.date > day));
+    assert.deepEqual(
+      sessions.filter((s) => s.kind === "run").map((s) => s.spec?.type),
+      ["M", "LR"],
+    );
+  }
 });

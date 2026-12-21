@@ -510,3 +510,10 @@ test("S5 one evidence retry preserves the exact scope",async()=>{
  await send(second.binding);
  assert.equal(h.jobs.size,2);
 });
+
+test("R2 a queued A with no remaining legal window does not block X",async()=>{
+ const h=harness({rows:weeksUpTo(7),active:activePlan({unavailableDays:["sunday"]}),batch:jobOf(A_KEY_SATURDAY,"running")});
+ const reply=await requestWeek(h.deps,USER_ID,W8_SATURDAY,"下周",at(W8_SATURDAY));
+ assert.equal(reply.job?.week_start,W9_MONDAY);
+ assert.deepEqual(scopeOf(h.enqueued[0]!).targets,[W9_MONDAY]);
+});
