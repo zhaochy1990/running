@@ -129,7 +129,7 @@ export async function resolveRollingWeek(
   if (active === null || active.status !== "active") return binding("stale");
   if (active.planId !== scope.master_row_id || rollingMasterIdOf(active.content, active.planId) !== masterPlanId || active.revision !== scope.master_revision)
     return binding("stale");
-  if (job.status === "queued" || job.status === "running") return binding("pending");
+  if (job.status === "queued" || job.status === "running") return binding(today > scope.day ? "stale" : "pending");
   const missing = job.status === "failed" ? "failed" : "unverified";
   const rows = await deps.weeklyPlans.listWeeklyPlanWeeks(userId, masterPlanId);
   const row = rows.find((candidate) => candidate.week_start === weekStart);

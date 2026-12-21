@@ -124,10 +124,10 @@ async function poll(app: ReturnType<typeof createApp>, query = `?week_start=${WE
   return { status: response.status, body: (await response.json()) as Record<string, any> };
 }
 
-test("a queued, running and failed rolling job reports its own state for the requested week", async () => {
+test("expired queued and running jobs are stale while a failure remains readable", async () => {
   for (const [status, state] of [
-    ["queued", "pending"],
-    ["running", "pending"],
+    ["queued", "stale"],
+    ["running", "stale"],
     ["failed", "failed"],
   ] as const) {
     const { status: http, body } = await poll(harness({ job: rollingJob(status), row: null }));

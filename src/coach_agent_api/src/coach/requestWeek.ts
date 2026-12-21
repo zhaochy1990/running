@@ -1,11 +1,14 @@
 import { randomUUID } from "node:crypto";
 import {
+  cannotCompleteWeek,
   computeRollingWindow,
   currentWeekOf,
   fromStoredContent,
+  type RollingFacts,
   type RollingWindow,
   residualDays,
   schedulingAvailabilityOf,
+  verifyRollingFacts,
   type WeekRequestBinding,
   type WeekRequestMode,
   type WeekRequestReply,
@@ -32,6 +35,8 @@ import type { CoachToolGateway } from "./toolGateway.js";
 const logger = getLogger("coachApi:requestWeek");
 
 interface WeekDeps {
+  latestCompute?: (userId: string, asOf: string) => Promise<"zero" | "running" | null>;
+  loadFacts?: (userId: string, start: string, end: string) => Promise<RollingFacts>;
   gateway: Pick<CoachToolGateway, "getMasterPlanMetadataForDate" | "getWeeklyPlan">;
   weeklyPlans: Pick<RollingWeeklyChannel, "listWeeklyPlanWeeks" | "getInjuryState">;
   planJobs: Pick<PlanJobsService, "enqueue" | "get"> & Partial<PlanJobKeyLookup>;
@@ -52,7 +57,7 @@ interface JobResult {
 const TRANSIENT_FAILURES = new Set(["publish_failed", "heartbeat_timeout", "rolling_queue_unclaimed"]);
 
 const FAILURE_HINTS: Record<string, string> = {
-  rolling_evidence_missing: "近期训练记录还不完整，请先完成同步并等待分析更新，再重新发送排课请求。",
+  rolling_evidence_missing: "目前无法确认所缺日期的负荷，请核对记录覆盖与分析结果后再试。",
   rolling_schedule_conflict: "按当前的可用训练日和训练约束，这次排不出安全的课表。请检查可用训练日或调整计划后再试。",
   rolling_state_changed: "计划状态在排课期间发生了变化，请刷新训练计划后重新发送排课请求。",
   rolling_dependency_pending: "请先核实或生成本周课表，再请求下周。",
@@ -85,6 +90,22 @@ function failureMessageOf(errorCode: string | null): string {
   return hint ?? "这次排课没有成功，请核对近期训练记录后重新发送排课请求。";
 }
 
+async function evidenceHint(deps: WeekDeps, userId: string, missing: string | undefined, asOf: string, raw?: RollingFacts) {
+  const day = shanghaiDay(asOf);
+  const facts = raw ?? (await deps.loadFacts?.(userId, addDays(mondayOnOrBefore(day), -28), day).catch(() => undefined));
+  const coverage = facts?.coverage;
+  const recent = coverage?.stages.find((s) => s.stage === "recent_raw");
+  if (missing && recent?.gaps.some((g) => g.kind !== "empty" && g.from <= missing && missing <= g.to)) return "该日原始数据覆盖不完整，请核对手表同步范围。";
+  if (coverage?.readiness?.recentData === "running" || coverage?.readiness?.recentData === "pending") return "近期记录仍在同步，请等待完成后核实负荷。";
+  const compute = await deps.latestCompute?.(userId, asOf);
+  if (compute === "running" || coverage?.recentAnalysisDetail?.refreshing || ["running", "pending"].includes(coverage?.readiness?.recentAnalysis ?? ""))
+    return "近期负荷仍在分析中，请等待结果更新。";
+  if (compute === "zero") return "最近一次分析未写入派生数据，所缺日期的负荷仍需核实。";
+  if (facts?.activities.some((a) => a.syncedAt && (a.strideDose == null || !a.algorithmVersion)))
+    return "已有运动记录，但负荷分析尚无法核实，请查看分析状态及日期覆盖。";
+  return FAILURE_HINTS.rolling_evidence_missing!;
+}
+
 async function finishedReply(
   deps: WeekDeps,
   userId: string,
@@ -94,6 +115,7 @@ async function finishedReply(
   range: string,
   existingMessage: string,
   day: string,
+  asOf: string,
 ): Promise<WeekEvaluation> {
   const resolution = await resolveRollingWeek(deps, userId, job, week, day);
   if (resolution.kind !== "binding" || resolution.binding.state === "stale") return { message: FAILURE_HINTS.rolling_state_changed! };
@@ -101,7 +123,7 @@ async function finishedReply(
   if (resolution.binding.state === "available") return { message: existingMessage };
   if (job.status === "failed")
     return {
-      message: `${target}课表没有生成。${resolution.binding.missing_day ? resolution.binding.missing_day + " 的负荷待核实。" : ""}${failureMessageOf(job.errorCode)}`,
+      message: `${target}课表没有生成。${resolution.binding.missing_day ? resolution.binding.missing_day + " 的负荷待核实。" : ""}${job.errorCode === "rolling_evidence_missing" ? await evidenceHint(deps, userId, resolution.binding.missing_day, asOf) : failureMessageOf(job.errorCode)}`,
     };
   const result = parseResult(job.resultJson);
   const omitted = Array.isArray(result?.omitted_weeks) ? result.omitted_weeks : [];
@@ -151,7 +173,16 @@ function crossBlockTarget(facts: PlanFacts, window: RollingWindow, currentWeek: 
 
 async function dependencyMessage(
   deps: WeekDeps,
-  args: { userId: string; masterId: string; day: string; facts: PlanFacts; window: RollingWindow; currentWeek: number; weeklyRows: WeeklyPlanWeekRow[] },
+  args: {
+    asOf: string;
+    userId: string;
+    masterId: string;
+    day: string;
+    facts: PlanFacts;
+    window: RollingWindow;
+    currentWeek: number;
+    weeklyRows: WeeklyPlanWeekRow[];
+  },
 ): Promise<WeekRequestReply | null> {
   const currentMonday = addDays(args.facts.planStartMonday, (args.currentWeek - 1) * 7);
   if (
@@ -174,6 +205,18 @@ async function dependencyMessage(
     !request.scope.targets.includes(currentMonday)
   )
     return null;
+  if (deps.loadFacts) {
+    const data = await deps.loadFacts(args.userId, addDays(currentMonday, -28), args.day);
+    const facts = verifyRollingFacts(data, args.asOf);
+    const plan = args.facts.master;
+    const days = residualDays(currentMonday, args.day, schedulingAvailabilityOf(plan.availability.detail).availableWeekdays);
+    if (
+      facts.pmc &&
+      plan.skeleton.weeks[args.currentWeek - 1]?.role !== "race" &&
+      cannotCompleteWeek(facts.runs, days, plan.availability.weeklyRunDaysMax, 0, true, args.day)
+    )
+      return null;
+  }
   return { message: `本周（${rangeOf(currentMonday)}）的排课进行中，完成后可再请求下周。` };
 }
 
@@ -230,7 +273,7 @@ async function evaluateWeekRequest(
           return { message: `${target}课表（${range}）还在排课，完成后可在「训练」里查看。`, job: { job_id: job.jobId, week_start: week } };
         }
 
-        return finishedReply(deps, userId, job, target, week, range, existing.message, day);
+        return finishedReply(deps, userId, job, target, week, range, existing.message, day, asOf);
       }
     }
     const published = await deps.gateway.getWeeklyPlan(userId, weekFolder(week));
@@ -239,7 +282,11 @@ async function evaluateWeekRequest(
     const masterId = rollingMasterIdOf(active.content, active.planId);
     const stale = { message: FAILURE_HINTS.rolling_state_changed! };
     let retry: PlanJob | null = null;
-    if (options.mode === "retry" || options.mode === "carry_over") {
+    if (
+      options.mode === "retry" ||
+      options.mode === "carry_over" ||
+      (options.mode === "status" && options.binding?.target === target && !options.binding.jobId)
+    ) {
       if (
         binding.weekStart !== week ||
         binding.day !== day ||
@@ -262,6 +309,30 @@ async function evaluateWeekRequest(
           !retry.idempotencyKey
         )
           return stale;
+        if (retry.status === "queued" && retry.stage === "publishing" && retry.attempts === 0) {
+          const restored = await deps.planJobs.enqueue({
+            userId,
+            jobType: "generate_rolling_block",
+            inputJson: retry.inputJson,
+            idempotencyKey: retry.idempotencyKey,
+          });
+          if (restored.jobId !== retry.jobId) return stale;
+          return { message: "已核对原任务，请稍后查询排课进度。", job: { job_id: retry.jobId, week_start: week } };
+        }
+        if (retry.status === "failed" && retry.errorCode === "rolling_evidence_missing") {
+          const missing = retry.errorMessage?.match(/rolling_evidence_missing：(\d{4}-\d{2}-\d{2}) /)?.[1];
+          const raw = missing && deps.loadFacts ? await deps.loadFacts(userId, addDays(monday, -28), day) : null;
+          const newer = (t?: Date) => !!t && t > retry!.updatedAt && t.getTime() <= Date.parse(asOf);
+          if (
+            !raw ||
+            !verifyRollingFacts(raw, asOf).pmc ||
+            !(
+              raw.loads.some((l) => l.date === missing && newer(l.computedAt)) ||
+              raw.activities.some((a) => a.shanghaiDay === missing && (newer(a.computedAt) || newer(a.syncedAt)))
+            )
+          )
+            return { message: await evidenceHint(deps, userId, missing, asOf, raw ?? undefined) };
+        }
         if (retry.status === "running" || retry.status === "queued")
           return { message: "原排课任务仍在进行中。", job: { job_id: retry.jobId, week_start: week } };
         if (
@@ -269,7 +340,7 @@ async function evaluateWeekRequest(
           retry.idempotencyKey.endsWith(":retry") ||
           ![...TRANSIENT_FAILURES, "rolling_dependency_pending", "rolling_evidence_missing"].includes(retry.errorCode ?? "")
         )
-          return finishedReply(deps, userId, retry, target, week, range, existing.message, day);
+          return finishedReply(deps, userId, retry, target, week, range, existing.message, day, asOf);
       }
     }
     Object.assign(binding, { masterId, masterRowId: active.planId, revision: active.revision });
@@ -327,7 +398,7 @@ async function evaluateWeekRequest(
     } else if (target === "下周" && window !== null) {
       const crossBlock = crossBlockTarget(facts, window, currentWeek, weeklyRows, asOf);
       if (crossBlock === null) return notCovered;
-      const blocked = await dependencyMessage(deps, { userId, masterId, day, facts, window, currentWeek, weeklyRows });
+      const blocked = await dependencyMessage(deps, { asOf, userId, masterId, day, facts, window, currentWeek, weeklyRows });
       if (blocked !== null) return blocked;
       scope = RollingScopeSchema.parse(targetScopeOf({ facts, day, targetWeek: crossBlock }));
       idempotencyKey = targetKeyOf(userId, masterId, active.revision, addDays(facts.planStartMonday, (crossBlock - 1) * 7), day);
@@ -374,7 +445,9 @@ async function evaluateWeekRequest(
       job = await submit(`${idempotencyKey}:retry`);
     }
     binding.jobId = job.jobId;
-    if (job.status === "failed" || job.status === "done") return finishedReply(deps, userId, job, target, week, range, existing.message, day);
+    if (job.status === "failed" || job.status === "done") return finishedReply(deps, userId, job, target, week, range, existing.message, day, asOf);
+    if (job.stage === "publishing" && job.status === "queued")
+      return { message: "原排课任务正在等待队列确认，请稍后查询进度。", job: { job_id: job.jobId, week_start: week } };
     const lead = targetOnly
       ? "系统会衔接本周的实际训练，单独排下一周。"
       : target === "本周"

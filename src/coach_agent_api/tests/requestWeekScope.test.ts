@@ -3,7 +3,7 @@ import test from "node:test";
 import { masterPlanToContent, type ActiveMasterPlanMetadata } from "@stride/coach-agent";
 import { createTestWeeklyPlanDoc,createTestCompletedOutcomeV3 } from "@stride/coach-agent/test-fixtures";
 import type { PlanJob, PlanJobStatus } from "@stride/coach-agent-worker";
-import type { Weekday } from "@stride/contract";
+import {addDays,type Weekday} from "@stride/contract";
 import { requestWeek } from "../src/coach/requestWeek.js";
 import type { PlanJobKeyLookup, PlanJobsService } from "../src/routes/planJobs.js";
 
@@ -499,10 +499,13 @@ test("S5 a refusal cannot be carried into another active row, and retry cannot m
 
 test("S5 one evidence retry preserves the exact scope",async()=>{
  const h=harness({rows:weeksUpTo(7)});
+ let refreshed=false;Object.assign(h.deps,{loadFacts:async()=>saturdayFacts(refreshed)});
  const send=(binding?:NonNullable<Awaited<ReturnType<typeof requestWeek>>["binding"]>)=>requestWeek(h.deps,USER_ID,W8_SATURDAY,"下周",at(W8_SATURDAY),binding?{mode:"retry",binding}:{});
  const first=await send();
- const fail=()=>{const j=[...h.jobs.values()].at(-1)!;j.status="failed";j.errorCode="rolling_evidence_missing";};
+ const fail=()=>{const j=[...h.jobs.values()].at(-1)!;j.status="failed";j.errorCode="rolling_evidence_missing";j.updatedAt=new Date(W8_SATURDAY+"T09:30:00+08:00");j.errorMessage="rolling_evidence_missing：2026-10-03 负荷待核实";};
  fail();
+ await send(first.binding);assert.equal(h.jobs.size,1);
+ refreshed=true;
  const second=await send(first.binding);
  assert.equal(second.job?.job_id,first.job?.job_id+":retry");
  assert.deepEqual(scopeOf(h.enqueued[0]!),scopeOf(h.enqueued[1]!));
@@ -516,4 +519,41 @@ test("R2 a queued A with no remaining legal window does not block X",async()=>{
  const reply=await requestWeek(h.deps,USER_ID,W8_SATURDAY,"下周",at(W8_SATURDAY));
  assert.equal(reply.job?.week_start,W9_MONDAY);
  assert.deepEqual(scopeOf(h.enqueued[0]!).targets,[W9_MONDAY]);
+});
+
+function saturdayFacts(refreshed:boolean,kind="quality"){
+ const stamp=new Date(W8_SATURDAY+(refreshed?"T10:00:00+08:00":"T08:00:00+08:00"));
+ const loads=Array.from({length:34},(_,i)=>({date:addDays(W8_SATURDAY,-i),trainingDose:40,acuteLoad:40,chronicLoad:40,coverageStatus:"complete",algorithmVersion:2,computedAt:stamp}));
+ const activities=loads.map(({date})=>({labelId:date,shanghaiDay:date,date:new Date(date+"T06:00:00+08:00"),sport:date===W8_SATURDAY?"run":"bike",strideSessionClass:kind,distanceM:6000,durationS:1800,strideDose:40,loadCoverage:"complete",algorithmVersion:2,computedAt:stamp}));
+ return {activities,loads};
+}
+test("S2 running A cannot block a provably omitted Saturday while easy remains dependent",async()=>{
+ for(const kind of ["quality","easy"]){
+ const h=harness({rows:weeksUpTo(7),batch:jobOf(A_KEY_SATURDAY,"running")});
+ Object.assign(h.deps,{loadFacts:async()=>saturdayFacts(true,kind)});
+ const r=await requestWeek(h.deps,USER_ID,W8_SATURDAY,"下周",at(W8_SATURDAY));
+ assert.equal(Boolean(r.job),kind==="quality");
+ }
+});
+test("S5 status never rebinds an old refusal to another row",async()=>{
+ const h=harness({rows:weeksUpTo(7),batch:jobOf(A_KEY_SATURDAY,"running")});
+ const first=await requestWeek(h.deps,USER_ID,W8_SATURDAY,"下周",at(W8_SATURDAY));
+ const other=harness({rows:weeksUpTo(7),active:{...activePlan(),planId:MASTER_ID}});
+ const status=await requestWeek(other.deps,USER_ID,W8_SATURDAY,"下周",at(W8_SATURDAY),{mode:"status",binding:first.binding});
+ await requestWeek(other.deps,USER_ID,W8_SATURDAY,"下周",at(W8_SATURDAY),{mode:"carry_over",binding:status.binding});
+ assert.equal(other.enqueued.length,0);
+});
+
+test("failed evidence feedback distinguishes raw gaps, pending compute, zero writes and unknown",async()=>{
+ for(const [reason,pattern] of [["raw",/覆盖不完整/],["running",/分析中/],["zero",/未写入/],["unknown",/无法确认/]] as const){
+ const h=harness({rows:weeksUpTo(7)});
+ const first=await requestWeek(h.deps,USER_ID,W8_SATURDAY,"下周",at(W8_SATURDAY));
+ const j=[...h.jobs.values()][0]!;
+ j.status="failed";j.errorCode="rolling_evidence_missing";j.errorMessage="rolling_evidence_missing：2026-10-03 负荷待核实";
+ const raw={...saturdayFacts(false),loads:[],coverage:reason==="raw"?{stages:[{stage:"recent_raw",gaps:[{from:W8_SATURDAY,to:W8_SATURDAY,kind:"failed"}]}]}:null};
+ Object.assign(h.deps,{loadFacts:async()=>raw,latestCompute:async()=>reason});
+ const reply=await requestWeek(h.deps,USER_ID,W8_SATURDAY,"下周",at(W8_SATURDAY),{mode:"status",binding:first.binding});
+ assert.match(reply.message,pattern);
+ assert.equal(h.jobs.size,1);
+ }
 });

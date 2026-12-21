@@ -465,7 +465,7 @@ eq(weeklyJobView(weeklyCard, done, { ...week, master_plan_id: 'new' }).badge, '�
 const rolling = (state: string, weekStart = '2026-12-14') => ({ ...poll, rolling: { master_plan_id: 'p', master_revision: 3, plan_id:'w',revision:2,scope_version:'rolling-scope/1', week_start: weekStart, state } });
 eq(weeklyJobView(weeklyCard, rolling('pending')).badge, '生成中 75%', '待处理按进度刷新');
 eq(weeklyJobView(weeklyCard, { ...rolling('pending'), status: 'queued', progress_pct: 0 }).badge, '排队中', '排队中');
-eq(weeklyJobView(weeklyCard, { ...rolling('failed'), status: 'failed', error_code: 'rolling_evidence_missing' }).notes, ['近期训练记录还不完整，请先完成同步并等待分析更新后重试。'], '失败原因按稳定错误码提示');
+eq(weeklyJobView(weeklyCard, { ...rolling('failed'), status: 'failed', error_code: 'rolling_evidence_missing' }).notes, ['训练负荷尚未核实，请查看同步覆盖和分析进度。'], '失败原因按稳定错误码提示');
 eq(weeklyJobView(weeklyCard, { ...rolling('failed'), status: 'failed', error_code: 'poison' }).notes, ['本次排课失败，请重新发送排课请求。'], '未知失败用通用提示');
 eq(weeklyJobView(weeklyCard, { ...rolling('stale'), status: 'done' }).badge, '计划已更新', '计划变化不采用新季周');
 eq(weeklyJobView(weeklyCard, { ...rolling('unverified'), status: 'done' }).badge, '待核实', '无法核实不报成功');

@@ -1,4 +1,4 @@
-import { type CoachAgentConfig, createSkillTrialRunner, getAgentConfig } from "@stride/coach-agent";
+import { type CoachAgentConfig, createSkillTrialRunner, DataProviderMasterPlanContextProvider, getAgentConfig } from "@stride/coach-agent";
 import {
   createStridePool,
   GoJobClient,
@@ -56,6 +56,13 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
   // is the user-facing coach API, unavailable means coach chat is down.
   const planJobQueue = await PlanJobQueue.connectWithRetry(apiConfig.planJobs.amqpUrl);
   let planJobPublisher: RabbitPublisher | undefined;
+  const closeQueue = async () => {
+    try {
+      await planJobPublisher?.close();
+    } finally {
+      await planJobQueue.close();
+    }
+  };
   try {
     const qaSkills = apiConfig.qaSkills;
     persistence = await createPersistence(apiConfig.persistenceDatabase, {
@@ -110,11 +117,26 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
       },
     };
 
+    const factsProvider = new DataProviderMasterPlanContextProvider(dataProvider);
     const weeklyPlans = new GoWeeklyPlanClient(apiConfig.goApi.baseUrl, apiConfig.goApi.internalToken);
     const rollingAttribution: RollingAttributionDeps | undefined = gateway === undefined ? undefined : { gateway: coachData, weeklyPlans };
     await coachInvoker.initialize(
       gateway
-        ? (userId, day, target, mode, binding) => requestWeek({ gateway, weeklyPlans, planJobs }, userId, day, target, undefined, { mode, binding })
+        ? (userId, day, target, mode, binding) =>
+            requestWeek(
+              {
+                gateway,
+                weeklyPlans,
+                planJobs,
+                latestCompute: planJobStore.latestCompute.bind(planJobStore),
+                loadFacts: factsProvider.loadRollingFacts.bind(factsProvider),
+              },
+              userId,
+              day,
+              target,
+              undefined,
+              { mode, binding },
+            )
         : undefined,
     );
 
@@ -206,17 +228,10 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
             : {}),
         },
       }),
-      close: () =>
-        Promise.all([dataProvider.close(), watchPool.end(), persistence?.close(), planJobPublisher?.close(), planJobQueue.close()]).then(() => undefined),
+      close: () => Promise.all([dataProvider.close(), watchPool.end(), persistence?.close(), closeQueue()]).then(() => undefined),
     };
   } catch (error) {
-    await Promise.allSettled([
-      dataProvider.close(),
-      watchPool.end(),
-      ...(persistence ? [persistence.close()] : []),
-      planJobPublisher?.close(),
-      planJobQueue.close(),
-    ]);
+    await Promise.allSettled([dataProvider.close(), watchPool.end(), ...(persistence ? [persistence.close()] : []), closeQueue()]);
     throw error;
   }
 }
