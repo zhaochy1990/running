@@ -282,6 +282,20 @@ async function finishedReply(
   if (resolution.kind !== "binding" || resolution.binding.state === "stale") return { message: FAILURE_HINTS.rolling_state_changed! };
   if (resolution.binding.state === "delivered") return { message: `${target}课表已生成（${range}）。可以在「训练」里查看。` };
   if (resolution.binding.state === "available") return { message: existingMessage };
+  if (job.status === "failed" && job.idempotencyKey?.endsWith(":retry")) {
+    const history =
+      job.errorCode === "rolling_fixed_session_conflict"
+        ? "上次排课时已有课程冲突。"
+        : job.errorCode === "publish_failed"
+          ? "上次排课任务没能进入队列。"
+          : "上次排课未成功。";
+    const nextDay = addDays(scopedRequestOf(job)?.scope.day ?? day, 1);
+    const recovery =
+      nextDay >= addDays(week, 6)
+        ? "次日起已无法补排这周，请在「训练」里核对已有安排。"
+        : `${nextDay > day ? "明天" : "今天"}如仍需排课，请发起新请求「帮我生成${nextDay >= week ? "本周" : "下周"}的课表」。`;
+    return { message: `${history}目前还没查到 ${range} 的有效课表，本次排课的重试次数已用完。${recovery}` };
+  }
   if (job.status === "failed" && (job.errorCode === "rolling_evidence_missing" || job.errorCode === "rolling_fixed_session_conflict")) {
     const gap = evidenceGap(job);
     if (gap.day && gap.kind !== "负荷") return { message: target + "课表没有生成。" + gap.hint };
@@ -489,10 +503,6 @@ async function evaluateWeekRequest(
           if (restored.jobId !== retry.jobId) return stale;
           return { message: "已核对原任务，请稍后查询排课进度。", job: { job_id: retry.jobId, week_start: week } };
         }
-        if (retry.status === "failed" && (retry.errorCode === "rolling_evidence_missing" || retry.errorCode === "rolling_fixed_session_conflict")) {
-          const message = await repairedEvidence(deps, userId, retry, asOf, prior.scope, masterId);
-          if (message) return { message };
-        }
         if (retry.status === "running" || retry.status === "queued")
           return { message: "原排课任务仍在进行中。", job: { job_id: retry.jobId, week_start: week } };
         if (
@@ -507,6 +517,10 @@ async function evaluateWeekRequest(
           ].includes(retry.errorCode ?? "")
         )
           return finishedReply(deps, userId, retry, target, week, range, existing.message, day, asOf);
+        if (retry.errorCode === "rolling_evidence_missing" || retry.errorCode === "rolling_fixed_session_conflict") {
+          const message = await repairedEvidence(deps, userId, retry, asOf, prior.scope, masterId);
+          if (message) return { message };
+        }
       }
     }
     Object.assign(binding, { masterId, masterRowId: active.planId, revision: active.revision });

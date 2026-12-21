@@ -324,6 +324,9 @@ test("only transient failures use the single daily retry", async () => {
   const exhausted = harness({ rows: weeksUpTo(7), seeded: [jobOf(key, "failed", { errorCode: "publish_failed", inputJson: input }), jobOf(`${key}:retry`, "failed", { errorCode: "publish_failed", inputJson: input })] });
   const givenUp = await requestWeek(exhausted.deps, USER_ID, W8_SUNDAY, "下周", at(W8_SUNDAY));
   assert.match(givenUp.message, /没能进入队列/);
+  assert.match(givenUp.message, /重试.*用完/);
+  assert.match(givenUp.message, /明天.*生成本周/);
+  assert.doesNotMatch(givenUp.message, /稍后|再试/);
 });
 
 test("a finished job is reported from the stored week and its own receipt", async () => {
@@ -961,4 +964,55 @@ test("work repair rechecks the credited long before excluding it from the remain
   await retry();
   assert.equal(h.jobs.size, 2);
   assert.deepEqual(scopeOf(h.enqueued[0]!), scopeOf(h.enqueued[1]!));
+});
+
+test("after the only retry fails, show the limit instead of reporting the old conflict as current", async () => {
+  const publishedWeeks: string[] = [];
+  const h = harness({ rows: weeksUpTo(8), publishedWeeks });
+  const raw = saturdayFacts(true);
+  const reserved = [{ id: "course", date: W9_MONDAY, kind: "run" }];
+  Object.assign(h.deps, { loadFacts: async () => ({ ...raw, reserved, fixed: [] }) });
+  const send = (mode: "retry" | "status", binding: Awaited<ReturnType<typeof requestWeek>>["binding"]) =>
+    requestWeek(h.deps, USER_ID, W8_SATURDAY, "下周", at(W8_SATURDAY), { mode, binding });
+  const first = await requestWeek(h.deps, USER_ID, W8_SATURDAY, "下周", at(W8_SATURDAY));
+  Object.assign([...h.jobs.values()][0]!, {
+    status: "failed",
+    errorCode: "rolling_evidence_missing",
+    errorMessage: "rolling_evidence_missing：2026-10-03 分类待核实",
+    updatedAt: new Date(W8_SATURDAY + "T09:30:00+08:00"),
+  });
+  const second = await send("retry", first.binding);
+  assert.equal(second.job?.job_id, first.job?.job_id + ":retry");
+  Object.assign([...h.jobs.values()][1]!, {
+    status: "failed",
+    errorCode: "rolling_fixed_session_conflict",
+    errorMessage: "rolling_fixed_session_conflict：2026-10-05 保留的自建或手表课 [reserved:course:2026-10-05]",
+  });
+  for (const mode of ["retry", "retry", "status"] as const) {
+    const reply = await send(mode, second.binding);
+    assert.match(reply.message, /上次.*冲突/);
+    assert.match(reply.message, /10-05 至 10-11.*重试.*用完/);
+    assert.match(reply.message, /明天.*生成下周/);
+    assert.doesNotMatch(reply.message, /2026-10-05|再试|稍后|调整安排|当前.*冲突/);
+    assert.equal(reply.job, undefined);
+    reserved.length = 0;
+  }
+  publishedWeeks.push(W9_MONDAY);
+  assert.match((await send("retry", second.binding)).message, /已有课表/);
+  assert.equal(h.jobs.size, 2);
+  assert.equal(h.enqueued.length, 2);
+  assert.deepEqual(scopeOf(h.enqueued[0]!), scopeOf(h.enqueued[1]!));
+});
+
+test("exhausting this week's request on Saturday does not suggest generating a past week on Sunday", async () => {
+  const h = harness({ rows: weeksUpTo(7) });
+  const first = await requestWeek(h.deps, USER_ID, W8_SATURDAY, "本周", at(W8_SATURDAY));
+  const fail = () => Object.assign([...h.jobs.values()].at(-1)!, { status: "failed", errorCode: "heartbeat_timeout" });
+  fail();
+  const second = await requestWeek(h.deps, USER_ID, W8_SATURDAY, "本周", at(W8_SATURDAY), { mode: "retry", binding: first.binding });
+  fail();
+  const exhausted = await requestWeek(h.deps, USER_ID, W8_SATURDAY, "本周", at(W8_SATURDAY), { mode: "retry", binding: second.binding });
+  assert.match(exhausted.message, /重试.*用完.*无法补排/);
+  assert.doesNotMatch(exhausted.message, /帮我生成|再试/);
+  assert.equal(h.enqueued.length, 2);
 });
