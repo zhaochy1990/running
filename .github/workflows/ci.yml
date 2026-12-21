@@ -364,6 +364,13 @@ jobs:
           go test ./internal/storage/...
           -run 'TestApplyStructuredWeeklyPlansBatch|TestAcceptPlanAdjustment'
           -count=1 -v
+      - name: Rolling plan delivery and workout identity tests (MySQL)
+        env:
+          STRIDE_WORKER_TEST_MYSQL_DSN: "root:root@tcp(127.0.0.1:3306)/stride_test?parseTime=true&loc=UTC&charset=utf8mb4"
+        run: >-
+          go test ./internal/storage
+          -run '^Test(Rolling|ApplyRollingWeeklyPlans|FailUnclaimed|ScheduledWorkout|UpdateCustomWorkoutDate|WatchWorkout)'
+          -count=1 -v
       # Season activation (#955): the candidate artifact check, the season
       # switch, the first batch of weeks/workouts and the old-season cleanup
       # are one transaction. Rollback on a later week, the apply-token replay,
