@@ -1,6 +1,6 @@
 import { storedWeeklyDocOf } from "@stride/coach-agent";
 import { type PlanJob, type RollingWeeklyChannel, rollingMasterIdOf } from "@stride/coach-agent-worker";
-import { ROLLING_SCOPE_VERSION, type RollingJobRequest, type RollingScope, shanghaiDay, weekFolder } from "@stride/contract";
+import { ROLLING_SCOPE_VERSION, RollingJobRequest, type RollingScope, shanghaiDay, weekFolder } from "@stride/contract";
 import type { CoachToolGateway } from "./toolGateway.js";
 
 export type RollingWeekState = "pending" | "delivered" | "available" | "stale" | "unverified" | "failed";
@@ -25,6 +25,7 @@ export type ScopedRollingJob = PlanJob & { request: RollingJobRequest & { scope:
 interface JobResult {
   decision?: unknown;
   master_plan_id?: unknown;
+  master_revision?: unknown;
   publish_verified?: unknown;
   weekly_weeks?: unknown;
 }
@@ -40,7 +41,7 @@ function weekReceiptsOf(result: JobResult): Array<Record<string, unknown>> {
 export function scopedRequestOf(job: PlanJob): ScopedRollingJob["request"] | null {
   if (job.jobType !== "generate_rolling_block") return null;
   try {
-    const parsed: unknown = JSON.parse(job.inputJson);
+    const parsed = RollingJobRequest.parse(JSON.parse(job.inputJson));
     if (!isRecord(parsed) || !isRecord(parsed.scope)) return null;
     return parsed as ScopedRollingJob["request"];
   } catch {
@@ -59,24 +60,35 @@ function resultOf(job: PlanJob): JobResult | null {
 }
 
 function verifiedWeeksOf(job: PlanJob, result: JobResult | null): Array<Record<string, unknown>> {
-  if (result === null || result.decision !== "completed" || result.publish_verified === false) return [];
+  const request = scopedRequestOf(job);
+  if (
+    !request ||
+    result?.decision !== "completed" ||
+    result.publish_verified !== true ||
+    result.master_plan_id !== request.master_plan_id ||
+    result.master_revision !== request.scope.master_revision
+  )
+    return [];
   return weekReceiptsOf(result);
 }
 
-export function resultJsonForClients(job: PlanJob): string | null {
+export function resultJsonForClients(job: PlanJob, delivered = false): string | null {
   if (job.status !== "done" || job.resultJson === null) return null;
   const result = resultOf(job);
-  if (result === null || scopedRequestOf(job) === null || verifiedWeeksOf(job, result).length > 0) return job.resultJson;
+  if (result === null || scopedRequestOf(job) === null || delivered) return job.resultJson;
   const projected = { ...result, delivery_unverified: true };
   delete projected.master_plan_id;
   return JSON.stringify(projected);
 }
 
-async function hasUsableRun(deps: RollingAttributionDeps, userId: string, weekStart: string): Promise<boolean> {
+async function hasUsableRun(deps: RollingAttributionDeps, userId: string, weekStart: string, index: number): Promise<boolean> {
   const raw = await deps.gateway.getWeeklyPlan(userId, weekFolder(weekStart));
   if (raw === null) return false;
   try {
-    return storedWeeklyDocOf(raw, weekStart).sessions.some((session) => session.kind === "run" && session.spec !== null);
+    const doc = storedWeeklyDocOf(raw, weekStart);
+    return (
+      doc.week_name === weekFolder(weekStart) && doc.week_index === index && doc.sessions.some((session) => session.kind === "run" && session.spec !== null)
+    );
   } catch {
     return false;
   }
@@ -108,11 +120,24 @@ export async function resolveRollingWeek(
   if (active === null || active.status !== "active") return binding("stale");
   if (rollingMasterIdOf(active.content, active.planId) !== masterPlanId || active.revision !== scope.master_revision) return binding("stale");
   if (job.status === "queued" || job.status === "running") return binding("pending");
-  if (job.status === "failed") return binding("failed");
+  const missing = job.status === "failed" ? "failed" : "unverified";
   const rows = await deps.weeklyPlans.listWeeklyPlanWeeks(userId, masterPlanId);
   const row = rows.find((candidate) => candidate.week_start === weekStart);
-  if (row === undefined || row.plan_id == null) return binding("unverified");
-  if (!(await hasUsableRun(deps, userId, weekStart))) return binding("unverified");
+  if (row === undefined || !row.plan_id || row.master_plan_id !== masterPlanId) return binding(missing);
+  if (!(await hasUsableRun(deps, userId, weekStart, scope.start_week + scope.week_starts.indexOf(weekStart)))) return binding(missing);
+  const [updated, latest] = await Promise.all([
+    deps.gateway.getMasterPlanMetadataForDate(userId, today),
+    deps.weeklyPlans.listWeeklyPlanWeeks(userId, masterPlanId),
+  ]);
+  if (
+    updated?.status !== "active" ||
+    updated.planId !== active.planId ||
+    updated.revision !== active.revision ||
+    rollingMasterIdOf(updated.content, updated.planId) !== masterPlanId
+  )
+    return binding("stale");
+  if (!latest.some((w) => w.week_start === weekStart && w.plan_id === row.plan_id && w.revision === row.revision && w.master_plan_id === masterPlanId))
+    return binding("unverified");
   const delivered = verifiedWeeksOf(job, resultOf(job)).some(
     (week) => week.week_start === weekStart && week.plan_id === row.plan_id && week.revision === row.revision,
   );

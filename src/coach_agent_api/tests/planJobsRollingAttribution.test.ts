@@ -130,7 +130,7 @@ test("a queued, running and failed rolling job reports its own state for the req
     ["running", "pending"],
     ["failed", "failed"],
   ] as const) {
-    const { status: http, body } = await poll(harness({ job: rollingJob(status) }));
+    const { status: http, body } = await poll(harness({ job: rollingJob(status), row: null }));
     assert.equal(http, 200);
     assert.deepEqual(body.rolling, { master_plan_id: MASTER_ID, master_revision: 3, week_start: WEEK, state, scope_version: "rolling-scope/1" });
     assert.equal(body.rolling.state, state);
@@ -237,4 +237,16 @@ test("the admin surface resolves the same binding for the athlete in the path", 
   const response = await app.request(`/api/admin/users/${USER_ID}/coach/plan-jobs/job-1?week_start=${WEEK}`, { headers: { authorization: "Bearer x" } });
   assert.equal(response.status, 200);
   assert.equal((((await response.json()) as Record<string, any>).rolling as { state: string }).state, "delivered");
+});
+
+test("parallel polls isolate the owner and recover an available week after lost acknowledgement", async () => {
+  const [foreign, failed, wrong] = await Promise.all([
+    poll(harness({job: rollingJob("done", {userId:"other",resultJson:DELIVERED})})),
+    poll(harness({job:rollingJob("failed")})),
+    poll(harness({job:rollingJob("done",{resultJson:DELIVERED.replace(MASTER_ID,ROW_PLAN_ID)})})),
+  ]);
+  assert.equal(foreign.status,404);
+  assert.equal(failed.body.rolling.state,"available");
+  assert.equal(wrong.body.rolling.state,"available");
+  assert.equal(JSON.parse(wrong.body.result_json).master_plan_id,undefined);
 });

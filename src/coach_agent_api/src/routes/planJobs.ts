@@ -84,12 +84,15 @@ async function pollFor(context: Context<AuthEnv>, dependencies: PlanJobRouteDepe
   const weekStart = context.req.query("week_start");
   if (weekStart !== undefined && !WEEK_START_RE.test(weekStart)) return context.json({ error: "invalid_week_start" }, 400);
   const job = await dependencies.planJobs.get(userId, jobId);
-  if (job === null) return context.json({ error: "plan_job_not_found" }, 404);
+  if (job === null || job.userId !== userId || job.jobId !== jobId) return context.json({ error: "plan_job_not_found" }, 404);
   const body = toPollResponse(job);
   if (weekStart !== undefined && dependencies.rolling !== undefined && job.jobType === "generate_rolling_block") {
     const resolution = await resolveRollingWeek(dependencies.rolling, userId, job, weekStart, shanghaiDay(new Date().toISOString()));
     if (resolution.kind === "outside_scope") return context.json({ error: "week_not_in_scope" }, 400);
-    if (resolution.kind === "binding") body.rolling = resolution.binding;
+    if (resolution.kind === "binding") {
+      body.rolling = resolution.binding;
+      if (resolution.binding.state === "delivered") body.result_json = resultJsonForClients(job, true);
+    }
   }
   return context.json(body);
 }

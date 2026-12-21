@@ -111,7 +111,7 @@ export async function createCoachApiRuntime(apiConfig: ApiConfig, coachConfig: C
     };
 
     const weeklyPlans = new GoWeeklyPlanClient(apiConfig.goApi.baseUrl, apiConfig.goApi.internalToken);
-    const rollingAttribution: RollingAttributionDeps | undefined = gateway === undefined ? undefined : { gateway, weeklyPlans };
+    const rollingAttribution: RollingAttributionDeps | undefined = gateway === undefined ? undefined : { gateway: coachData, weeklyPlans };
     await coachInvoker.initialize(
       gateway
         ? (userId, day, target, mode, binding) => requestWeek({ gateway, weeklyPlans, planJobs }, userId, day, target, undefined, { mode, binding })
