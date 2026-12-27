@@ -1,4 +1,5 @@
 import { normalizeRunWorkout, type RunWorkout } from "@stride/contract";
+import { activationWindowOf } from "../../racePolicy.js";
 import { allocateRaceWeek } from "../allocate.js";
 import { hasQualitySegment } from "../derive.js";
 import type { ContentRaceContext, ContentWeekRow } from "../doctrine.js";
@@ -420,9 +421,13 @@ function placeRaceWeek(bag: WeekBag, row: ContentWeekRow, ctx: SingleWeekContext
   if (raceCourse == null) throw new Error(`schedule: 第${row.week}周赛周无结构课（比赛课缺失）`);
   dayCourses[raceWd]!.push(raceCourse);
   // 激活课=原书周二位优先（2026-11-01 校准，raceWd-5 起最早空日；#825 偏 2 天口径由原书取代）
-  const activationWindow = [raceWd - 5, raceWd - 4, raceWd - 3, raceWd - 2].filter((wd) => wd >= 0);
-  const activationWd = row.daniels && structured.length === 1 ? null : (activationWindow.find((wd) => isAvailable(wd)) ?? null);
+  const activationWindow = activationWindowOf(raceWd);
   const others = structured.filter((c) => c !== raceCourse);
+  const minutes = row.daniels && others[0] ? elapsedMinutes(materializeCourse(others[0], ctx.race!.date), easyMidOf(row)) : null;
+  const activationWd =
+    row.daniels && !others.length
+      ? null
+      : (activationWindow.find((wd) => isAvailable(wd) && (minutes == null || minutes <= (windowLimitOf(ctx.availability, wd) ?? Infinity))) ?? null);
   if (activationWd == null && others.length > 0) {
     // 激活窗内没有可跑日（devops#1043）：激活课不能挪到通勤日/赛前隔日——用户
     // 可用度与既有赛周位型的硬冲突，带具体冲突上浮（无可跑日声明时走不到这里：
@@ -447,8 +452,10 @@ function placeRaceWeek(bag: WeekBag, row: ContentWeekRow, ctx: SingleWeekContext
   const shakeBudget = Math.max(0, daysMax - (row.daniels || ctx.race?.distance === "HM" ? structured.length : 2));
   const placed: number[] = [];
   for (const slot of slots.slice(0, shakeBudget)) {
-    const hint = allocShakes.find((x) => !placed.includes(x.weekday) && isAvailable(x.weekday))?.weekday;
-    const wd = hint ?? earlyDays.find((d) => d !== travelWd && dayCourses[d]!.length === 0);
+    const wd = row.daniels
+      ? earlyDays.find((day) => raceWd - day <= 3 && (ctx.race?.distance === "HM" || day !== travelWd) && dayCourses[day]!.length === 0)
+      : (allocShakes.find((x) => !placed.includes(x.weekday) && isAvailable(x.weekday))?.weekday ??
+        earlyDays.find((d) => d !== travelWd && dayCourses[d]!.length === 0));
     if (wd == null || (ctx.race?.distance !== "HM" && wd === travelWd)) repairs.push(`W${row.week} 赛周 E 槽位无空日——剪除`);
     else {
       dayCourses[wd]!.push(slot);
@@ -500,13 +507,13 @@ function placeNormalWeek(
   };
   const deadlineOf = (di: number, lastQ: number, remaining: number) => remaining > qSlotsFrom(di + 1, lastQ);
   // E 日预算（P1 训练日帽前置）：daysMax − LR日 − 质量课日；溢出槽位走双练/剪除（后置处置）
-  const eDayBudget = Math.max(0, daysMax - (row.completedLongKm ? 0 : 1) - bag.courses.filter((c) => c.kind === "course" && c.type !== "LR").length);
+  const eDayBudget = Math.max(0, daysMax - Number(lr != null) - bag.courses.filter((c) => c.kind === "course" && c.type !== "LR").length);
   let eDaysUsed = 0;
   let lastQ = -10;
   let state = { ...pmc };
   // 周六=LR 前日轻量 E 前置钉入（#825 拍板；allocator 几何对齐——其 eSlots 集恒含
   // 周六，低量周靠它的 [0,8km] 弹性补天花板；interval 倾向槽优先）
-  if (lr != null && es.length > 0 && eDayBudget > 0 && isAvailable(5)) {
+  if (!row.completedLongKm && es.length > 0 && eDayBudget > 0 && isAvailable(5)) {
     const idx = es.findIndex((s) => s.band === "interval");
     dayCourses[5]!.push(es.splice(idx >= 0 ? idx : 0, 1)[0]!);
     eDaysUsed++;
@@ -628,7 +635,7 @@ function bagCapacityConflictOf(count: number, row: ContentWeekRow, ctx: SingleWe
  */
 function eFlavorOf(di: number, qualityWds: Set<number>, row: ContentWeekRow, raceWd: number | null): EFlavor {
   if (raceWd != null && di < raceWd && raceWd - di <= 3) return "shake";
-  if (di === 5 && !row.completedLongKm) return "lrEve";
+  if (di === 5 && !row.completedLongKm) return row.longRunKm == null && row.role !== "race" ? "shake" : "lrEve";
   if (row.phase === "recovery") return "regen";
   // taper 周 E 全短带（2026-11-01 原书校准）：减量从单课体积出——E 多而短、保持频率
   if (row.role === "taper") return "interval";

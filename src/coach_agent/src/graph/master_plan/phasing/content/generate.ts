@@ -1,7 +1,17 @@
 import { buildModel, type PromptMessage } from "@stride/common";
-import { normalizeRunWorkout, type RunWorkout, RunWorkoutTypeSchema, StepRestSchema, WorkoutDurationSchema, WorkoutTargetSchema } from "@stride/contract";
+import {
+  addDays,
+  mondayOnOrBefore,
+  normalizeRunWorkout,
+  type RunWorkout,
+  RunWorkoutTypeSchema,
+  StepRestSchema,
+  WorkoutDurationSchema,
+  WorkoutTargetSchema,
+} from "@stride/contract";
 import { z } from "zod/v4";
 import type { ModelConfig } from "../../../../config/config.js";
+
 import { buildContentMessages, type ContentGeneratorInput, type ContentWeekRow, easyMid, isRegeneration } from "./doctrine.js";
 import { templateFallback } from "./fallback.js";
 import { effectiveDaysMaxOf } from "./schedule/availability.js";
@@ -17,7 +27,7 @@ import {
   type WeekDistributionAudit,
   type WeekValidator,
 } from "./schedule/scheduler.js";
-import { type ContentValidation, E_DURATION_INTERVAL_BAND, E_DURATION_NORMAL_BAND, validateWeekContent } from "./validators.js";
+import { type ContentValidation, E_DURATION_INTERVAL_BAND, E_DURATION_NORMAL_BAND, validateWeekContent, weekdayOf } from "./validators.js";
 
 /**
  * L4 内容与排位层编排（devops#799 两段制：L4a 内容生成 flash×1 + L4b 波浪排位
@@ -206,6 +216,7 @@ function weekValidatorOf(input: ContentGeneratorInput, templatePath = false): We
   return (sessions, row) =>
     validateWeekContent({
       templatePath,
+      preRaceWeekend: !!row.daniels && row.role !== "race" && row.longRunKm == null && !row.completedLongKm,
       sessions: sessions.map((workout) => ({ workout })),
       row: { total_km: row.totalKm, long_run_km: row.longRunKm, quality_sessions: row.qualitySessions, role: row.role },
       zones: row.zones,
@@ -324,13 +335,16 @@ function assertInput(input: ContentGeneratorInput): void {
     // #825：赛周 M 激活窗=赛前 2-3 天，须落在本周内（比赛日周三及以后）；周一/周二
     // 比赛的激活窗在上一周、周内模型不可表达（L3 无比赛日期不可先知）——fail fast
     // 逼上游处理，不静默产出 C3 结构性非法的课表
-    const raceWd = (new Date(`${input.race.date}T00:00:00Z`).getUTCDay() + 6) % 7;
+    const raceWd = weekdayOf(input.race.date);
     if (raceWd < 2 && !raceRow.daniels && input.race.distance !== "HM")
       throw new Error(`generateWeekContent: 比赛日 ${input.race.date} 落在周一/周二——赛前 2-3 天激活窗跨周，周内模型不可表达（上游须先解决跨周激活）`);
   }
   for (const row of input.rows) {
     if (row.zones.easy == null || row.zones.m == null) throw new Error(`generateWeekContent: 第${row.week}周 easy/m 投影带缺失`);
-    if (row.role !== "race" && row.longRunKm == null && !row.completedLongKm) throw new Error(`generateWeekContent: 第${row.week}周非赛周但 lr=null`);
+    const beforeRace = row.daniels && weekdayOf(input.race.date) < 2 && addDays(input.planStartMonday, row.week * 7) === mondayOnOrBefore(input.race.date);
+    if (beforeRace && row.longRunKm != null) throw new Error(`generateWeekContent: 第${row.week}周长跑紧邻目标比赛`);
+    if (!beforeRace && row.role !== "race" && row.longRunKm == null && !row.completedLongKm)
+      throw new Error(`generateWeekContent: 第${row.week}周非赛周但 lr=null`);
     if (row.qualitySessions > 2) throw new Error(`generateWeekContent: 第${row.week}周 q=${row.qualitySessions} 超域（L3 缺省 ∈{0,1,2}）`);
   }
 }

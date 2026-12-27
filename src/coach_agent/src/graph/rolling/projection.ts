@@ -19,7 +19,7 @@ import {
   type DanielsAudit,
   type LoadPlan,
   type MasterPlanGraphOutcome,
-  planningStartDate,
+  mondayOnOrBefore,
   RACE_DISTANCES_M,
   type RollingMasterInput,
   shanghaiDay,
@@ -42,6 +42,7 @@ import { advancePmc, type CalendarDay, DAY_LABELS, type LoadSeriesPoint } from "
 import { buildPhaseEvidence, type PhaseEvidence, type PhasingActivityInput } from "../master_plan/phasing/evidence.js";
 import { buildWeeklySeries, habitualBaseline, type WeeklySeries } from "../master_plan/phasing/load/baseline.js";
 import { buildLoadPlan } from "../master_plan/phasing/load/expand.js";
+import { MAX_SEASON_WEEKS } from "../master_plan/phasing/periodization.js";
 import { halfMarathonTrainingPace } from "../master_plan/phasing/racePolicy.js";
 import { longRunMaxKmOfZone } from "../master_plan/phasing/sessionCaps.js";
 import type { AdjustRecipe } from "./adjust/recipes.js";
@@ -68,7 +69,7 @@ import { currentWeekOf, evaluateRollingWindow, type RollingWindow } from "./wind
 /** 内容层外层重试上限（fallback 后整段再生成，同 master content 节点）。 */
 const MAX_OUTER_CONTENT_TRIES = 3;
 /** L1 活动回看窗（master initialize 同款：月度焦点 6 个月 + 余量）。 */
-const ACTIVITY_LOOKBACK_DAYS = 210;
+const ACTIVITY_LOOKBACK_DAYS = 7 * MAX_SEASON_WEEKS;
 
 const r1 = (x: number) => Math.round(x * 10) / 10;
 
@@ -229,7 +230,7 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
   let activities: PhasingActivityInput[];
   let facts: Extract<ReturnType<typeof verifyRollingFacts>, { pmc: unknown }> | undefined;
   try {
-    const windowStart = addDays(planningStartDate(asOfDay), -ACTIVITY_LOOKBACK_DAYS);
+    const windowStart = addDays(mondayOnOrBefore(asOfDay), -ACTIVITY_LOOKBACK_DAYS);
     if (scope) {
       const read = async () =>
         verifyRollingFacts(
@@ -289,7 +290,7 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
 
   // ② L3 滚动种子：近 4 实际完成周 + habitual 基线（actualKmScale 仅测试钩子）。
   const scale = input.actualKmScale ?? 1;
-  const series = buildWeeklySeries(activities, asOfDay);
+  const series = buildWeeklySeries(activities, asOfDay, MAX_SEASON_WEEKS);
   const baselineRaw = habitualBaseline(series);
   const baseline =
     scale === 1
@@ -335,6 +336,7 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
   const raceEasyBand = projection.weeks.at(-1)!.zones.easy!;
   const historyKm = historyRaw.map((km) => r1(km * scale));
   const loadInput = {
+    availability,
     intent: master.policy,
     distance: master.race.distance ?? "FM",
     raceDate: master.race.date,
@@ -651,6 +653,7 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
     const rows: ContentWeekRow[] = batchWeeks.map((week) => {
       const projected = projectedZones(week.week);
       if (projected === undefined) throw new Error(`projectZones 缺第 ${week.week} 周带`);
+      const qualitySessions = Math.max(0, Math.min(week.q, qualityCap ?? week.q) - (week.week === currentWeek ? work.quality : 0));
       return {
         week: week.week,
         phase: week.canonical,
@@ -670,8 +673,8 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
           : {}),
         longRunKm: week.week === currentWeek && completedLongKm ? null : week.lr,
         ...(week.week === currentWeek && completedLongKm ? { completedLongKm } : {}),
-        qualitySessions: qualityCap != null ? Math.min(week.q, qualityCap) : week.q - (week.week === currentWeek ? work.quality : 0),
-        qualityFamily: qualityFamilyFor(week.canonical, week.q, week.role, master.race.distance === "HM", "periodization_version" in master.policy),
+        qualitySessions,
+        qualityFamily: qualityFamilyFor(week.canonical, qualitySessions, week.role, master.race.distance === "HM", "periodization_version" in master.policy),
         zones: projected.zones,
         ...(master.race.distance === "HM"
           ? { distance: "HM" as const, specificPaceSKm: halfMarathonTrainingPace(projected.vdot, targetSec / (RACE_DISTANCES_M.HM / 1000)) }
@@ -735,7 +738,7 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
       },
       planStartMonday: master.planStartMonday,
       provenSessions: buildProvenSessions(activities, asOfDay),
-      availability: schedulingAvailabilityOf(master.availability.detail),
+      availability,
       boundary,
     };
 

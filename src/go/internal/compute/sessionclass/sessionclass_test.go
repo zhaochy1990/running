@@ -189,3 +189,20 @@ func TestMarathonEffortWithThresholdLabelDoesNotGrantCredit(t *testing.T) {
 		t.Fatalf("marathon effort credited as threshold: %+v", result)
 	}
 }
+
+func TestShortRepsRespectStridesAndRaceEvidence(t *testing.T) {
+	in := Input{Sport: "run_outdoor", DistanceM: 400, DurationS: 90, AvgPaceSKm: fptr(225), AvgHR: fptr(160), ThresholdHR: fptr(170), Zones: &Zones{Threshold: &Zone{Slow: fptr(240)}}}
+	for _, tc := range []struct {
+		name string
+		race bool
+		want Class
+	}{
+		{"strides", false, ClassStrides}, {"快步", false, ClassStrides}, {"400m", true, ClassRace}, {"400m", false, ClassQuality},
+	} {
+		in.Name, in.RaceLinked = tc.name, tc.race
+		got := Classify(in)
+		if got.Class != tc.want || got.HasRITWork != (tc.want == ClassQuality) || (got.Subtype == SubRepetition) != got.HasRITWork {
+			t.Errorf("%s race=%t: %+v", tc.name, tc.race, got)
+		}
+	}
+}

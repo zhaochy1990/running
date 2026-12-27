@@ -2,7 +2,7 @@ import { addDays, mondayOnOrBefore } from "@stride/contract";
 import { z } from "zod/v4";
 import { isRunLikeActivity, normalizeSessionClass } from "../../../data/activityClassification.js";
 import type { PhaseEvidence, PhasingActivityInput } from "./evidence.js";
-import type { PhaseCanonical } from "./intent.js";
+import { PHASE_ORDER, type PhaseCanonical } from "./intent.js";
 
 export const RecentTrainingSchema = z.object({
   weekly_run_days_last6: z.array(z.int().min(0).max(7)).length(6),
@@ -57,7 +57,7 @@ export function recentTraining(rows: readonly PhasingActivityInput[], asOf: stri
   };
 }
 
-const phases = ["foundation", "early_quality", "transition_quality", "final_quality"] as const;
+const phases = PHASE_ORDER.filter((phase) => phase !== "recovery");
 const priority = [
   [1, 2, 3, 13, 21, 23, 25, 27, 29, 30],
   [7, 8, 9, 18, 19, 20],

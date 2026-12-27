@@ -332,6 +332,7 @@ export class MasterPlanNodes {
       const raceEasyPaceSKm = (raceEasyBand[0]! + raceEasyBand[1]!) / 2;
       const series = buildWeeklySeries(activities, asOfOf(request));
       const skeleton = buildLoadPlan({
+        availability: schedulingAvailabilityOf(masterPlanAvailabilityDetail(request.availability)),
         intent: policy,
         distance: goal.distance,
         raceDate: goal.race_date,

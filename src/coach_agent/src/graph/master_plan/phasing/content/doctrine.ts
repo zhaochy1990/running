@@ -261,7 +261,11 @@ function budgetHint(row: ContentWeekRow, maxTrainingDays: number, race: ContentR
     return `比赛42.2km + ${parts.join("+")} ≈ ${a.sumKm.toFixed(1)}km${warn}`;
   }
   const a = allocateWeek(row, maxTrainingDays, isRegeneration(row));
-  const parts = row.completedLongKm ? ["本周长跑已完成，禁止新增 LR"] : [`LR ${a.lr.toFixed(1)}km`];
+  const parts = row.completedLongKm
+    ? ["本周长跑已完成，禁止新增 LR"]
+    : row.longRunKm == null
+      ? ["临近比赛，周日休息，禁止新增 LR"]
+      : [`LR ${a.lr.toFixed(1)}km`];
   if (a.qualitySessions > 0) parts.push(`${a.qualitySessions}节质量课（热身${a.warmupMin}′+主体${a.mBodyKm.toFixed(1)}km+放松${a.cooldownMin}′）`);
   const normal = a.eSessions.filter((e) => !e.intervalDay && !e.lrEve).length;
   const interval = a.eSessions.filter((e) => e.intervalDay).length;
@@ -269,7 +273,7 @@ function budgetHint(row: ContentWeekRow, maxTrainingDays: number, race: ContentR
   const slotParts: string[] = [];
   if (normal > 0) slotParts.push(`${normal}×normal`);
   if (interval > 0) slotParts.push(`${interval}×interval`);
-  if (lrEve > 0) slotParts.push(`${lrEve}×interval（LR前日轻量）`);
+  if (lrEve > 0) slotParts.push(`${lrEve}×interval（周六轻量）`);
   if (slotParts.length > 0) parts.push(`E 槽位 ${slotParts.join("+")}`);
   return `${parts.join("+")} ≈ ${a.sumKm.toFixed(1)}km（骨架 ${row.totalKm}）`;
 }

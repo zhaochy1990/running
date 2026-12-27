@@ -125,7 +125,7 @@ var (
 	raceWordRe     = regexp.MustCompile(`马拉松|越野赛|锦标赛|冠军赛|邀请赛|欢乐跑|半马|全马|半程|全程|接力赛|比赛|marathon`)
 	trainWordRe    = regexp.MustCompile(`训练|备赛|课|测试|练习|模拟|配速|pace|prep|组|赛前|队员|团练|拉练|俱乐部|梯队|营`)
 	hikeNameRe     = regexp.MustCompile(`徒步|hiking|爬山`)
-	strideNameRe   = regexp.MustCompile(`快步|strides`)
+	strideNameRe   = regexp.MustCompile(`(?i)快步|strides`)
 	strideSuffixRe = regexp.MustCompile(`\+\s*\d*\s*(ST|st)\b`)
 	longNameRe     = regexp.MustCompile(`长距离|长跑|LSD|lsd|long\s*run|拉练`)
 
@@ -175,17 +175,8 @@ func Classify(in Input) Result {
 
 func classify(in Input) Result {
 	r := Result{Confidence: "low"}
-	if isRunningSport(in.Sport) && repFragment(in) {
-		// Sprint reps logged as their own sub-kilometre activities: the
-		// threshold-or-faster pace held with average HR at the sustained
-		// quality line carries the evidence (peak HR alone also matches
-		// warm-up fragments, so it is not used).
-		r.Class, r.Subtype, r.Confidence = ClassQuality, SubRepetition, "high"
-		r.HasRITWork = true
-		r.Signals = append(r.Signals, "short:rep-fragment")
-		return r
-	}
-	if in.DistanceM < 200 || in.DurationS < 120 {
+	rep := isRunningSport(in.Sport) && repFragment(in)
+	if !rep && (in.DistanceM < 200 || in.DurationS < 120) {
 		// warm-up fragments and GPS junk: never a workout, never long
 		r.Class = ClassEasy
 		if isRunningSport(in.Sport) {
@@ -240,6 +231,13 @@ func classify(in Input) Result {
 		r.Class = ClassStrides
 		r.Confidence = "high"
 		r.Signals = append(r.Signals, "name:strides")
+		return r
+	}
+
+	if rep {
+		r.Class, r.Subtype, r.Confidence = ClassQuality, SubRepetition, "high"
+		r.HasRITWork = true
+		r.Signals = append(r.Signals, "short:rep-fragment")
 		return r
 	}
 

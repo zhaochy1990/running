@@ -160,12 +160,20 @@ func schemaMessage(err error) string {
 	if !errors.As(err, &validation) {
 		return err.Error()
 	}
-	leaf := validation
-	for len(leaf.Causes) > 0 {
-		leaf = leaf.Causes[0]
+	return mostSpecificCause(validation).Error()
+}
+
+func mostSpecificCause(err *jsonschema.ValidationError) *jsonschema.ValidationError {
+	if len(err.Causes) == 0 {
+		return err
 	}
-	// A leaf's Error() is "jsonschema validation … at '/instance/path'".
-	return leaf.Error()
+	best := mostSpecificCause(err.Causes[0])
+	for _, cause := range err.Causes[1:] {
+		if leaf := mostSpecificCause(cause); len(leaf.InstanceLocation) > len(best.InstanceLocation) {
+			best = leaf
+		}
+	}
+	return best
 }
 
 // StaticRuleCheck runs one frozen JavaScript rule (`run(input)`) in an

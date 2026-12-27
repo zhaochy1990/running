@@ -69,7 +69,7 @@ const mondayOf = (day: string) => {
  * 只计 as_of 之前、≥0.5km 的活动；完成周=周一+7d ≤ as_of 由窗口保证
  * （末桶=as_of 周的前一个周一）。
  */
-export function buildWeeklySeries(activities: PhasingActivityInput[], asOf: string): WeeklySeries {
+export function buildWeeklySeries(activities: PhasingActivityInput[], asOf: string, weeksBack = SERIES_WEEKS_BACK): WeeklySeries {
   const byWeek = new Map<string, number>();
   const races: Array<{ date: string; km: number }> = [];
   for (const a of activities.filter(isRunLikeActivity)) {
@@ -83,7 +83,7 @@ export function buildWeeklySeries(activities: PhasingActivityInput[], asOf: stri
   }
   const start = new Date(`${mondayOf(asOf)}T00:00:00Z`);
   const weeks: SeriesWeek[] = [];
-  for (let i = SERIES_WEEKS_BACK; i >= 1; i--) {
+  for (let i = weeksBack; i >= 1; i--) {
     const x = new Date(start);
     x.setUTCDate(x.getUTCDate() - i * 7);
     const key = x.toISOString().slice(0, 10);
@@ -144,7 +144,7 @@ const median = (xs: number[]) => {
  * 回退近 4 完成周均值；R3 过期衰减；R4 五档场景门（按序短路）；R5 硬安全门。
  */
 export function habitualBaseline(series: WeeklySeries): HabitualBaseline {
-  const weeks = series.weeks;
+  const weeks = series.weeks.slice(-SERIES_WEEKS_BACK);
   const valid = weeks.filter((w) => !w.race && !w.postRace && !w.gap && !w.taperLike);
   const within = (win: number) => {
     const cutoff = weeks[weeks.length - win]?.weekStart ?? weeks[0]?.weekStart ?? "9999";

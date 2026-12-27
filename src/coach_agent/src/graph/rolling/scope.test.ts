@@ -5,7 +5,9 @@ import { masterPlanToContent } from "../../agents/training/content.js";
 import { FrozenMasterPlanContextProvider } from "../master_plan/context.js";
 import { projectZones } from "../master_plan/phasing/content/project.js";
 import { advancePmc } from "../master_plan/phasing/content/schedule/scheduler.js";
+import { tableFallback } from "../master_plan/phasing/fallback.js";
 import { validateLoad } from "../master_plan/phasing/load/gates.js";
+import { makeEvidence } from "../master_plan/phasing/testSupport.js";
 import { createAssessmentSnapshot, createTestCompletedOutcomeV3, createTestWeeklyPlanDoc } from "../master_plan/testFixtures.js";
 import { type RollingFacts, seasonPeak, verifyRollingFacts } from "./facts.js";
 import { prePlanSeedKm, runRollingProjection } from "./projection.js";
@@ -98,8 +100,10 @@ function stableActivities() {
 
 function deterministicDeps(existingWeeklyDoc?: (weekStart: string) => Promise<WeeklyPlan | null>) {
   const modelCalls: number[] = [];
+  const modelRows: { qualitySessions: number; qualityFamily: string }[] = [];
   return {
     modelCalls,
+    modelRows,
     deps: {
       contextProvider: Object.assign(new FrozenMasterPlanContextProvider(createAssessmentSnapshot(), stableActivities()), {
         async loadRollingFacts(_id: string, start: string, end: string, _fixedThrough?: string): Promise<RollingFacts> {
@@ -145,7 +149,8 @@ function deterministicDeps(existingWeeklyDoc?: (weekStart: string) => Promise<We
           },
         },
         contentModel: {
-          invoke: async (input: { rows: Array<{ week: number }> }) => {
+          invoke: async (input: { rows: Array<{ week: number; qualitySessions: number; qualityFamily: string }> }) => {
+            modelRows.push(...input.rows);
             modelCalls.push(...input.rows.map((row) => row.week));
             throw new Error("使用既有确定性模板兜底");
           },
@@ -808,8 +813,14 @@ test("R2 Wednesday next week cannot assume an open current week was rest", async
 test("S10 a verified Wednesday quality segment leaves one M and one LR and no past session", async () => {
   const day = "2026-11-04";
   const monday = addDays(day, -2);
-  for (const verified of [true, false]) {
+  for (const verified of [true, false, "daniels"] as const) {
     const { master } = storedPlan();
+    if (verified === "daniels") {
+      master.policy = tableFallback(makeEvidence(), 18);
+      const band = master.policy.volume_bands.find((b) => b.phase === "transition_quality")!;
+      band.weekly_km_min = 60;
+      band.weekly_km_max = 65;
+    }
     const h = deterministicDeps();
     const read = h.deps.contextProvider.loadRollingFacts;
     h.deps.contextProvider.loadRollingFacts = async (...args) => {
@@ -832,6 +843,11 @@ test("S10 a verified Wednesday quality segment leaves one M and one LR and no pa
     }
     assert.equal(outcome.decision, "completed");
     if (outcome.decision !== "completed") continue;
+    if (verified === "daniels") {
+      assert.equal(h.modelRows[0]?.qualitySessions, 0);
+      assert.match(h.modelRows[0]!.qualityFamily, /仅 E/);
+      continue;
+    }
     const sessions = outcome.weeklyDocs[0]!.sessions;
     assert.ok(sessions.every((s) => s.date > day));
     assert.deepEqual(
@@ -1525,4 +1541,31 @@ test("W0 reads both calendar sources through the frozen end and propagates eithe
       assert.equal(run.modelCalls.length, 0);
     }
   }
+});
+
+test("第30周可按保存分期续排含恢复周的第31周比赛", async () => {
+  const { master } = storedPlan([]);
+  master.planStartMonday = addDays(START_DATE, -18 * 7);
+  master.totalWeeks = 31;
+  master.lastGeneratedWeek = 30;
+  master.policy = tableFallback(makeEvidence({ last_race: { date: "2026-10-25", days_ago: 1, distance_km: 42.195 } }), 31);
+  const monday = addDays(master.planStartMonday, 30 * 7);
+  master.race.date = addDays(monday, 6);
+  const h = deterministicDeps(async () => ({ ...createTestWeeklyPlanDoc(12), week_index: 30 }) as WeeklyPlan);
+  const read = h.deps.contextProvider.loadRollingFacts;
+  const peakWeek = addDays(monday, -14);
+  h.deps.contextProvider.loadRollingFacts = async (...args) => {
+    const f = await read(...args);
+    const long = f.activities.find((a) => a.shanghaiDay === peakWeek)!;
+    long.strideSessionClass = "long_easy";
+    long.distanceM = 24000;
+    return f;
+  };
+  const outcome = await runScoped(
+    master,
+    h.deps,
+    scopeOf({ historicalWeeks: [{ monday: peakWeek, since: 0 }], kind: "target_only", weekStarts: [monday], targets: [monday] }),
+  );
+  assert.equal(outcome.decision, "completed", outcome.decision === "infeasible" ? JSON.stringify(outcome.failedChecks) : outcome.decision);
+  if (outcome.decision === "completed") assert.ok(runDates(outcome.weeklyDocs[0]!).includes(master.race.date));
 });

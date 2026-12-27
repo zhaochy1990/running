@@ -1,8 +1,9 @@
 import type { LoadBlock, LoadPlan, LoadRole, LoadWeek, MilestoneAlignment, RecoveryScenarioPolicy, StrengthPhasePolicy } from "@stride/contract";
 import { RACE_DISTANCES_M } from "@stride/contract";
+import { type AvailabilityConstraints, isAvailableDay, windowLimitOf } from "../content/schedule/availability.js";
 import type { PhaseDivisionIntent } from "../intent.js";
 import { phaseRefMatches } from "../intent.js";
-import { HM_LONG_RUN_MAX_KM, HM_TAPER_LONG_RUN_MAX_KM, halfMarathonDailyKm } from "../racePolicy.js";
+import { activationWindowOf, HM_LONG_RUN_MAX_KM, HM_TAPER_LONG_RUN_MAX_KM, halfMarathonDailyKm, weekdayOf } from "../racePolicy.js";
 import { LONG_RUN_MAX_KM } from "../sessionCaps.js";
 import type { HabitualBaseline } from "./baseline.js";
 import { validateLoad } from "./gates.js";
@@ -89,6 +90,7 @@ export interface LoadInput {
    */
   longRunMaxKm?: number;
   weeklyRunDaysMax?: number;
+  availability?: AvailabilityConstraints;
   intent: PhaseDivisionIntent;
   runwayWeeks: number;
   /** R0-R5 常态基线（evidence.habitual）。 */
@@ -172,6 +174,30 @@ export function rollingSeed(baseline: HabitualBaseline, recentWeeksKm: number[])
   return [s, s, s, s];
 }
 
+function raceBudget(input: LoadInput, phase: LoadWeek["canonical"], rollMean: number) {
+  const { raceDate, raceEasyPaceSKm: pace, availability, intent } = input;
+  const hm = input.distance === "HM";
+  const distance = hm ? RACE_DISTANCES_M.HM / 1000 : RACE_KM;
+  if (!raceDate || !pace) return { km: distance, q: 1 };
+  const weekday = weekdayOf(raceDate);
+  const days = input.weeklyRunDaysMax ?? 7;
+  const budget = Math.min(halfMarathonDailyKm(rollMean, raceDate, days), hm ? Infinity : 12, Math.max(0, rollMean * BUILD_CAP - distance));
+  const warmupCooldownKm = 1500 / pace;
+  const activationKm = Math.min(budget, 4 + warmupCooldownKm);
+  const canActivate = phase === "final_quality" && "limit_to_easy" in intent && !intent.limit_to_easy && weekday >= 3 && activationKm >= 2.1 + warmupCooldownKm;
+  const available = availability?.availableWeekdays ?? null;
+  const activation = canActivate
+    ? activationWindowOf(weekday).find((day) => isAvailableDay(available, day) && (windowLimitOf(availability, day) ?? Infinity) >= (activationKm * pace) / 60)
+    : undefined;
+  const q = activation == null ? 1 : 2;
+  const easyKm = [1, 2, 3]
+    .map((offset) => weekday - offset)
+    .filter((day) => day >= 0 && day !== activation && (hm || day !== 5) && isAvailableDay(available, day))
+    .slice(0, Math.max(0, days - q))
+    .reduce((sum, day) => sum + Math.min(5, ((windowLimitOf(availability, day) ?? Infinity) * 60) / pace), 0);
+  return { km: distance + Math.min(budget, (activation == null ? 0 : activationKm) + easyKm), q };
+}
+
 function weekQualityBudget(input: LoadInput, phase: LoadWeek["canonical"], km: number, race: boolean, taper: boolean): number {
   const { intent, raceDate, raceEasyPaceSKm } = input;
   const days = input.weeklyRunDaysMax ?? 7;
@@ -179,11 +205,9 @@ function weekQualityBudget(input: LoadInput, phase: LoadWeek["canonical"], km: n
   const hm = input.distance === "HM";
   if (phase === "recovery") return 0;
   if (race) {
-    if (!modern && !hm) return 2;
-    if (modern && (intent.limit_to_easy || phase !== "final_quality")) return 1;
-    const weekday = raceDate ? (new Date(raceDate).getUTCDay() + 6) % 7 : 0;
-    const trainingKm = km - (hm ? RACE_DISTANCES_M.HM / 1000 : RACE_KM);
-    return raceEasyPaceSKm && days >= 2 && weekday >= 3 && trainingKm >= (modern ? 2.1 : 2) + 1500 / raceEasyPaceSKm ? 2 : 1;
+    if (!hm) return 2;
+    const weekday = raceDate ? weekdayOf(raceDate) : 0;
+    return raceEasyPaceSKm && days >= 2 && weekday >= 3 && km - 21.0975 >= 2 + 1500 / raceEasyPaceSKm ? 2 : 1;
   }
   if (modern && intent.limit_to_easy) return 0;
   if (taper) return km >= TAPER_Q2_MIN_KM ? 2 : 1;
@@ -250,15 +274,14 @@ export function expandLoad(input: LoadInput): { weeks: LoadWeek[]; blocks: LoadB
     const prev4 = [...actual4, ...weeks.slice(input.returnSeed ? historyKm?.length : 0).map((x) => x.km)].slice(-4);
     const rollMean = prev4.reduce((s, x) => s + x, 0) / Math.max(1, prev4.length);
 
+    const race = modern && isRace ? raceBudget(input, p.canonical, rollMean) : null;
     let km: number;
     let role: LoadRole;
     if (p.canonical === "recovery") {
       km = Math.min(lo, Math.max(RECOVERY_FLOOR_KM, baseline.week_km * RECOVERY_FACTOR));
       role = "progress";
-    } else if (modern && isRace) {
-      const daily = input.raceDate ? halfMarathonDailyKm(rollMean, input.raceDate, input.weeklyRunDaysMax) : 0;
-      const distance = hm ? RACE_DISTANCES_M.HM / 1000 : RACE_KM;
-      km = distance + Math.min(daily, hm ? Infinity : 12, Math.max(0, rollMean * BUILD_CAP - distance));
+    } else if (race) {
+      km = race.km;
       role = "race";
     } else if (inTaper) {
       const tIdx = taperW - fromEnd;
@@ -313,10 +336,11 @@ export function expandLoad(input: LoadInput): { weeks: LoadWeek[]; blocks: LoadB
       const base = Math.max(Math.min(LR_MIN_KM, km * lrCap), lrTarget);
       lr = r1(role === "taper" ? Math.min(base, hm ? HM_TAPER_LONG_RUN_MAX_KM : TAPER_LR_MAX_KM - 5 * (taperW - fromEnd - 1)) : base);
     }
-    // 赛周 q=2（#825）：比赛课+赛前激活短课各算一节（规则③⑧维持原则）；taper 周
-    // q=2（2026-11-01 丹尼尔斯原书口径校准）：倒数第二周仍 2Q 足量（原书 2Q 计划
-    // W17 两节质量课合计约 17mi 阈值跑），减量从 E 里程里出而非砍质量课
-    const q = weekQualityBudget(input, p.canonical, km, isRace, inTaper);
+    if (modern && w === N - 1 && input.raceDate && weekdayOf(input.raceDate) < 2) {
+      if (w > (historyKm?.length ?? 0)) km -= lr ?? 0;
+      lr = null;
+    }
+    const q = race?.q ?? weekQualityBudget(input, p.canonical, km, isRace, inTaper);
     if (input.rolling && historyKm && w <= historyKm.length) lr = null;
     weeks.push({ week: w, canonical: p.canonical, block: blockId, role, km: r1(km), lr, q });
     if (absorb) blockPendingCut = true;

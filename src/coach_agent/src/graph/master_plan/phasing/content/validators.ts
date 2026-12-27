@@ -1,4 +1,5 @@
 import type { RunWorkout, RunWorkoutType } from "@stride/contract";
+import { weekdayOf } from "../racePolicy.js";
 import {
   easyMidOfZones,
   hasCooldown,
@@ -41,6 +42,7 @@ export interface WeekContentInput {
   sessions: SessionUnderTest[];
   /** L3 周骨架行（load 层 LoadWeek 的 {km, lr, q} 投影）。 */
   danielsPhase?: string;
+  preRaceWeekend?: boolean;
   row: { total_km: number; long_run_km: number | null; quality_sessions: number; role?: string };
   zones: PaceZones;
   /** 运动员每周跑步日上限（C4 按 date 去重）。 */
@@ -153,7 +155,7 @@ export function sessionKm(workout: RunWorkout, eMidSPerKm?: number | null): numb
 }
 
 /** date（ISO）→ 周内位（周一=0…周日=6，UTC 口径）。 */
-export const weekdayOf = (date: string) => (new Date(`${date}T00:00:00Z`).getUTCDay() + 6) % 7;
+export { weekdayOf };
 
 /**
  * C9 的「质量课日」集（周内位，周一=0）：含质量段（判定表 derive）或比赛课的课
@@ -743,7 +745,7 @@ export function validateWeekContent(input: WeekContentInput): ContentValidation[
     // 赛周激活课豁免窗：同周内、比赛日前 1-3 天——豁免下限（短激活可 <30min），
     // 仍受短带上限 60min 约束（①拍板语义=「短」E 激活，80min 摇晃腿不是激活课）
     const wd = weekdayOf(workout.date);
-    if (raceWd != null && wd < raceWd && raceWd - wd <= RACE_WEEK_ACTIVATION_DAYS) {
+    if ((raceWd != null && wd < raceWd && raceWd - wd <= RACE_WEEK_ACTIVATION_DAYS) || (input.preRaceWeekend && wd === 5)) {
       if (durationMin > E_DURATION_INTERVAL_BAND[1] + 1e-6)
         eBad.push(`${workout.name} 赛周激活 ${durationMin.toFixed(0)}min 超短带上限${E_DURATION_INTERVAL_BAND[1]}min`);
       continue;

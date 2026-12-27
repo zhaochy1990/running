@@ -170,16 +170,17 @@ func displayPhaseIDForWeek(phases []map[string]any, week int) string {
 }
 
 func validateDisplayPhaseReferences(content map[string]any, totalWeeks int) error {
+	policy, _ := content["policy"].(map[string]any)
+	modern := asString(policy["periodization_version"]) == "daniels_10_2_v1"
 	raw, present := content["display_phases"]
-	if !present {
+	if !present && !modern {
 		return nil
 	}
 	phases := parseDisplayPhases(raw, totalWeeks)
 	if len(phases) == 0 {
 		return errors.New("display phases must cover all plan weeks in order")
 	}
-	policy, _ := content["policy"].(map[string]any)
-	if asString(policy["periodization_version"]) == "daniels_10_2_v1" {
+	if modern {
 		expected, _ := historicalDisplayPhases(content, totalWeeks)
 		if len(expected) != len(phases) {
 			return errors.New("display phases must match Daniels policy")

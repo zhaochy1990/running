@@ -173,3 +173,15 @@ func TestDanielsRaceWeekStaysInTrainingPhase(t *testing.T) {
 		}
 	}
 }
+
+func TestApplyRequiresDisplayPhasesForDanielsOnly(t *testing.T) {
+	content := mustAppliedContent(t, uuid.NewString())
+	delete(content, "display_phases")
+	if _, _, err := validateAppliedMasterPlan(content); err != nil {
+		t.Fatal(err)
+	}
+	content["policy"] = map[string]any{"periodization_version": "daniels_10_2_v1", "limit_to_easy": true}
+	if _, _, err := validateAppliedMasterPlan(content); err == nil || !strings.Contains(err.Error(), "display phases") {
+		t.Fatalf("missing Daniels display phases: %v", err)
+	}
+}

@@ -290,29 +290,33 @@ interface PhasingIntentInput {
 
 ```typescript
 type Canonical = "recovery" | "foundation" | "early_quality" | "transition_quality" | "final_quality";
-type Goal = "recovery" | "aerobic_base" | "speed" | "threshold" | "race_specificity";
+type Goal = "recovery" | "aerobic_base" | "speed" | "aerobic_power" | "threshold" | "race_specificity";
 type BlockMode = "light" | "progressive" | "progressive_quality" | "plateau";
 
-interface PhaseDivisionIntent {
+type PhaseDivisionIntent = PhaseIntentBase & (
+  | { periodization_version: "daniels_10_2_v1"; limit_to_easy: boolean }
+  | { taper_weeks: 1 | 2 | 3 }
+);
+
+interface PhaseIntentBase {
   phases: Array<{             // 1-6 个；按周区间升序、首尾相接覆盖 1..runwayWeeks
     canonical: Canonical;     // 五值枚举（顺序律：可坍缩不可倒置、不重复）
     name: string;             // 中文显示名，如「第一阶段·基础期（压缩）」
     start_week: number;       // 1-based 周序号（起止日期由 as_of+周序号确定性推导，不重复输出）
     end_week: number;
     primary_goal: Goal;       // 能力重点（缺省映射 recovery→recovery/foundation→aerobic_base/
-                              //   early_quality→speed/transition_quality→threshold/final_quality→race_specificity）
+                              //   early_quality→speed/transition_quality→aerobic_power（旧版 threshold）/final_quality→race_specificity）
     training_goal: string;    // 本阶段训练目标自然语言（练到什么算数）
     block_mode: BlockMode;    // 块形状指派，L3 消费（期望映射 I9 门：recovery→light、foundation→progressive、
                               //   early/transition_quality→progressive_quality、final_quality→plateau）
     rationale: string;        // 必须引用 Evidence 具体字段（月份/km/E份额/Q次数/PB/CTL/比赛）
   }>;
-  taper_weeks: number;        // 1-3，final_quality 必填属性（结构参数归 L2；削减深度 30-50% 归 L3）
   milestones: Array<{         // 1-8 条；final_quality 之外每阶段 ≥1
     phase: string;            // 阶段引用（canonical 或 name；匹配走 phaseRefMatches 宽松三子句）
     signal: string;           // 可观察信号（词表：weekly_km/质量课计数/long_run_km/E份额/HRV/RPE体感/CTL/T·M配速课完成度）
     criterion: string;        // 判据，如「第 6 周末 E 份额≥70%」
   }>;
-  gates: Array<{              // 2-3 条阶段间 gate，供执行回路 R2 选择回补场景
+  gates: Array<{              // 新版单阶段 0 条、多阶段 1–4 条，旧版 2–3 条
     phase: string;
     signal: string;
     criterion: string;
@@ -338,7 +342,9 @@ interface PhaseDivisionOutcome {
 interface GateCheck { id: string; pass: boolean; detail: string; }   // 全管道通用的检查行结构
 ```
 
-**结构门清单**（确定性，`phasing/gates.ts`）：跑道闭合（周数和=跑道）/顺序律/赛后 14 天内完赛先恢复/FM 专项（N≥16 时 final_quality≥4 周；N≤2 退化跑道豁免）/taper 合法 1-3/里程碑覆盖且绑词表信号/gate 2-3 条含动作/体量带合法（帽+下限+recovery≤近期峰值 60%+伤后 foundation≤伤前 78%，比较留 0.5km 容差）/块模式一致/rationale 引证/最小有效周期（recovery 1、建设段 2、final_quality 3）+ 坍缩阶梯（≥10 全阶、7-9 ≤4 阶、≤6 final-only、≤3 赛前微周期）。
+**新版结构校验**根据有效周数与训练证据复算阶段区间及 `limit_to_easy`。里程碑和阶段检查点必须引用实际分配的阶段。单阶段没有阶段间检查点，多阶段有 1–4 条。新旧计划均校验阶段顺序、恢复条件、里程碑、可观察信号、体量带与可达性。滚动测评沿用同一份联合契约，使用 `pnpm --filter @stride/coach-agent run generate:plan-eval-schema` 同步 Go 的测评输入。
+
+**旧版结构门清单**（确定性，`phasing/gates.ts`）：跑道闭合（周数和=跑道）/顺序律/赛后 14 天内完赛先恢复/FM 专项（N≥16 时 final_quality≥4 周；N≤2 退化跑道豁免）/taper 合法 1-3/里程碑覆盖且绑词表信号/gate 2-3 条含动作/体量带合法（帽+下限+recovery≤近期峰值 60%+伤后 foundation≤伤前 78%，比较留 0.5km 容差）/块模式一致/rationale 引证/最小有效周期（recovery 1、建设段 2、final_quality 3）+ 坍缩阶梯（≥10 全阶、7-9 ≤4 阶、≤6 final-only、≤3 赛前微周期）。
 
 **刷新**：事件驱动（R3 重发）。**待定 ⏳**：带下限可达性校验回写（含布局因素，随 #793 遗留小票）。
 
@@ -350,8 +356,13 @@ interface GateCheck { id: string; pass: boolean; detail: string; }   // 全管�
 
 ```typescript
 interface LoadInput {
-  intent: PhaseDivisionIntent;   // L2 产物（阶段+体量带+块模式+taper_weeks）
+  intent: PhaseDivisionIntent;   // L2 产物（阶段、体量带、块模式和版本相应的约束）
   runwayWeeks: number;
+  availability?: AvailabilityConstraints;
+  weeklyRunDaysMax?: number;
+  raceDate?: string;
+  raceEasyPaceSKm?: number;
+  distance?: "FM" | "HM";
   baseline: HabitualBaseline;    // = evidence.habitual（R0-R5 常态基线，见 §1.4）
   recentWeeksKm: number[];       // 赛前实际完成周序列（补零口径，取末 4 周作滚动均值种子=rollingSeed）
 }
@@ -375,9 +386,9 @@ interface LoadWeek {                      // 周骨架行（实测定型结构�
   block: number;                          // 所属块号
   role: "progress" | "absorb" | "taper" | "race";
                                           // 建设周/吸收周（每第 4 周 ×0.75）/减量周/赛周
-  km: number;                             // 本周总跑量目标（赛周=42.2+日常量 clamp(平台×0.25,14,28)，2026-11-01 日常量口径；演进自 #806/#809）
-  lr: number | null;                      // 长跑 km（赛周 null——比赛本身不算训练长跑；G2 豁免依据）
-  q: number;                              // 质量课配额（recovery=0｜foundation km≥60→1 否则 0｜建设段 km≥70→2 否则 1｜taper km≥60→2 否则 1（2026-11-01 原书校准）｜赛周=2=比赛课+T 触感激活，#825；赛周量=42.2+日常 clamp(平台×0.25,14,28)——日常量口径）
+  km: number;
+  lr: number | null;
+  q: number;
 }
 
 interface LoadBlock {
@@ -410,7 +421,9 @@ interface MilestoneAlignment {
 }
 ```
 
-**六门**（`load/gates.ts`）：H1 ACWR≤1.3｜H2 单周尖峰≤4 周均值×1.5｜H3 块对块 ≤+25%（不跨 recovery 边界、豁免跨阶段进带）｜L1 带贴合（爬坡/taper/吸收豁免）｜L2 节奏 3+1（≥8 建设周才要求；短跑道豁免）｜L3 LR 曲线（峰下限 22、低量档随峰下调，上限=按能力派生的长跑上限 ≤40km（devops#1054）、份额 ≤36%/42%、赛周 null、期内单调；taper 周削减 25→20 在构造器侧非门，#809）｜L4 taper（赛周 ≥42.2 物理下限 + 0.35-0.72×峰 OR 非比赛日里程∈激活带 [10,15]（#809 低量档右支）、峰后弧单调（赛周不进弧）、削减 30-50%）｜L5 块内微阶梯（0.97/1/1.03 质感项）。
+新版比赛周的里程包含比赛和可安排的训练。比赛占 1 次质量课，满足阶段、配额、日历和时长要求才另排激活。比赛周长跑为空。周一或周二比赛时，前一周也不排长跑，扣除原长跑里程并保留周日休息。基础期和仅轻松跑的非比赛周不排质量课，滚动排课按剩余配额给出课型提示。
+
+**旧版六门**（`load/gates.ts`）：H1 ACWR≤1.3｜H2 单周尖峰≤4 周均值×1.5｜H3 块对块 ≤+25%（不跨 recovery 边界、豁免跨阶段进带）｜L1 带贴合（爬坡/taper/吸收豁免）｜L2 节奏 3+1（≥8 建设周才要求；短跑道豁免）｜L3 LR 曲线（峰下限 22、低量档随峰下调，上限=按能力派生的长跑上限 ≤40km（devops#1054）、份额 ≤36%/42%、赛周 null、期内单调；taper 周削减 25→20 在构造器侧非门，#809）｜L4 taper（赛周 ≥42.2 物理下限 + 0.35-0.72×峰 OR 非比赛日里程∈激活带 [10,15]（#809 低量档右支）、峰后弧单调（赛周不进弧）、削减 30-50%）｜L5 块内微阶梯（0.97/1/1.03 质感项）。
 
 **已落地 ✅ #806**（真人教练对比拍板三处，PR running#642）：① 吸收周不落 taper 前一周——短块形态=峰值后单调递减弧，配「峰后弧单调」门；② 赛周量公式弃 0.55×平台 → **比赛 42.2 + 激活 10-15km**（丹氏赛周激活原教义）；③ final_quality 的 quality_family 文案改强度谱（M 主+T 长间歇保留，跨周多样性指向 #798）。
 
@@ -627,7 +640,7 @@ RunWorkout 新增：
 | L1 → L1.5 | PhaseEvidence（improvement_pct/equivalents） | ✅ |
 | L1.5 → 编排/Chat | GoalVerdict（needs_confirmation 上浮，不代做决定） | 🟢 |
 | L1 → L2 | PhasingIntentInput（evidence 全量 + runwayWeeks + raceDate） | ✅ |
-| L2 → L3 | PhaseDivisionIntent（phases+taper_weeks+milestones+gates+volume_bands） | ✅ |
+| L2 → L3 | PhaseDivisionIntent（按 §3.2 区分新旧版本） | ✅ |
 | L2/L3 → 政策包 | intent + LoadPlan 序列化 | ⏳ #803 |
 | L3 → L4a | week_rows 投影（weeks+quality_family+block 位置）+ athlete（vdot/pace_zones/max_training_days/fitness=PMC 种子） | ✅ |
 | L3 → R2 | recovery_policy + blocks + milestones 周对齐 | 🟢骨架 ⏳触发表 |

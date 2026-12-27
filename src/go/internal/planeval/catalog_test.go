@@ -132,3 +132,19 @@ func TestGenerationRequestValidatesRollingCoverageAndAvailability(t *testing.T) 
 		}
 	})
 }
+
+func TestGenerationRequestSupportsDanielsRollingPolicy(t *testing.T) {
+	doc, content := testRollingSnapshot(t)
+	policy := content["policy"].(map[string]any)
+	delete(policy, "taper_weeks")
+	policy["periodization_version"] = "daniels_10_2_v1"
+	policy["limit_to_easy"] = false
+	policy["gates"] = []any{}
+	if _, _, e := generationRequest("weekly_plan_batch", string(mustJSON(doc)), "{}"); e != nil {
+		t.Fatal(e)
+	}
+	policy["taper_weeks"] = 1
+	if _, _, e := generationRequest("weekly_plan_batch", string(mustJSON(doc)), "{}"); e == nil {
+		t.Fatal("mixed policy accepted")
+	}
+}
