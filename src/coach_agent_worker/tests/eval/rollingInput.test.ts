@@ -488,7 +488,7 @@ test("the Go plan-eval fixtures are the real builder and derivation output", () 
       writeFileSync(target, `${serialized}\n`);
       continue;
     }
-    const committed = readFileSync(target, "utf8");
+    const committed = readFileSync(target, "utf8").replaceAll("\r\n", "\n");
     assert.equal(committed, `${serialized}\n`, `${name} differs from what the Worker produces today; regenerate with ${WRITE_GO_FIXTURES}`);
   }
 });

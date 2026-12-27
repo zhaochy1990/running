@@ -210,9 +210,9 @@ test("logging.file defaults to empty, resolves relative to the config directory,
       assert.equal(
         loadApiConfig({
           configFiles: apiConfigFiles(root, "dev"),
-          env: { STRIDE_COACH_ENV: "dev", STRIDE_COACH_LOG_FILE: "/abs/coach.log" },
+          env: { STRIDE_COACH_ENV: "dev", STRIDE_COACH_LOG_FILE: join(root, "absolute", "coach.log") },
         }).logFile,
-        "/abs/coach.log",
+        join(root, "absolute", "coach.log"),
       );
       assert.equal(loadApiConfig({ configFiles: apiConfigFiles(root, "local"), env: { STRIDE_COACH_ENV: "local" } }).logFile, "");
     },
