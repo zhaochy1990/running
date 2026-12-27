@@ -1,9 +1,9 @@
 import type { LoadBlock, LoadPlan, LoadRole, LoadWeek, MilestoneAlignment, RecoveryScenarioPolicy, StrengthPhasePolicy } from "@stride/contract";
 import { RACE_DISTANCES_M } from "@stride/contract";
-import { type AvailabilityConstraints, isAvailableDay, windowLimitOf } from "../content/schedule/availability.js";
+import type { AvailabilityConstraints } from "../content/schedule/availability.js";
 import type { PhaseDivisionIntent } from "../intent.js";
 import { phaseRefMatches } from "../intent.js";
-import { activationWindowOf, HM_LONG_RUN_MAX_KM, HM_TAPER_LONG_RUN_MAX_KM, halfMarathonDailyKm, weekdayOf } from "../racePolicy.js";
+import { allocateDanielsRace, HM_LONG_RUN_MAX_KM, HM_TAPER_LONG_RUN_MAX_KM, halfMarathonDailyKm, weekdayOf } from "../racePolicy.js";
 import { LONG_RUN_MAX_KM } from "../sessionCaps.js";
 import type { HabitualBaseline } from "./baseline.js";
 import { validateLoad } from "./gates.js";
@@ -179,23 +179,11 @@ function raceBudget(input: LoadInput, phase: LoadWeek["canonical"], rollMean: nu
   const hm = input.distance === "HM";
   const distance = hm ? RACE_DISTANCES_M.HM / 1000 : RACE_KM;
   if (!raceDate || !pace) return { km: distance, q: 1 };
-  const weekday = weekdayOf(raceDate);
   const days = input.weeklyRunDaysMax ?? 7;
   const budget = Math.min(halfMarathonDailyKm(rollMean, raceDate, days), hm ? Infinity : 12, Math.max(0, rollMean * BUILD_CAP - distance));
-  const warmupCooldownKm = 1500 / pace;
-  const activationKm = Math.min(budget, 4 + warmupCooldownKm);
-  const canActivate = phase === "final_quality" && "limit_to_easy" in intent && !intent.limit_to_easy && weekday >= 3 && activationKm >= 2.1 + warmupCooldownKm;
-  const available = availability?.availableWeekdays ?? null;
-  const activation = canActivate
-    ? activationWindowOf(weekday).find((day) => isAvailableDay(available, day) && (windowLimitOf(availability, day) ?? Infinity) >= (activationKm * pace) / 60)
-    : undefined;
-  const q = activation == null ? 1 : 2;
-  const easyKm = [1, 2, 3]
-    .map((offset) => weekday - offset)
-    .filter((day) => day >= 0 && day !== activation && (hm || day !== 5) && isAvailableDay(available, day))
-    .slice(0, Math.max(0, days - q))
-    .reduce((sum, day) => sum + Math.min(5, ((windowLimitOf(availability, day) ?? Infinity) * 60) / pace), 0);
-  return { km: distance + Math.min(budget, (activation == null ? 0 : activationKm) + easyKm), q };
+  const canActivate = phase === "final_quality" && "limit_to_easy" in intent && !intent.limit_to_easy && budget >= 2.1 + 1500 / pace;
+  const allocation = allocateDanielsRace({ date: raceDate, distance: hm ? "HM" : "FM" }, r1(distance + budget), pace, canActivate, days, availability);
+  return { km: allocation.sumKm, q: allocation.activation ? 2 : 1 };
 }
 
 function weekQualityBudget(input: LoadInput, phase: LoadWeek["canonical"], km: number, race: boolean, taper: boolean): number {

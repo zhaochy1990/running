@@ -216,8 +216,20 @@ test("比赛前没有可跑激活日时只保留比赛配额", async () => {
   for (const distance of ["FM", "HM"] as const) {
     const { load } = await raceReplay(distance, 6, [0, 5, 6]);
     assert.equal(load.weeks[0]?.q, 1);
-    assert.equal((await raceReplay(distance, 6, [1, 4, 6])).load.weeks[0]?.q, 2);
+    const active = await raceReplay(distance, 6, [1, 4, 6]);
+    assert.equal(active.load.weeks[0]?.q, 2);
+    assert.ok(active.output.weeks[0]!.sessions.every((s) => !s.note?.includes("strides")));
     assert.equal((await raceReplay(distance, 6, [1, 4, 6], [0, 15, 0, 0, 20, 0, 180])).load.weeks[0]?.q, 1);
     assert.equal((await raceReplay(distance, 6, [1, 4, 6], [0, 15, 0, 0, 60, 0, 180])).load.weeks[0]?.q, 2);
+  }
+});
+
+test("三个短时窗分别计入赛前轻松跑容量", async () => {
+  for (const [distance, days, available, windows] of [
+    ["HM", 6, [3, 4, 5, 6], [0, 0, 0, 20, 20, 20, 240]],
+    ["FM", 3, [0, 1, 2, 3], [20, 20, 20, 240, 0, 0, 0]],
+  ] as const) {
+    const { output } = await raceReplay(distance, days, [...available], [...windows]);
+    assert.equal(output.weeks[0]!.sessions.filter((s) => s.type === "E").length, 3);
   }
 });

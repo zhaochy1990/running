@@ -43,7 +43,7 @@ import { buildPhaseEvidence, type PhaseEvidence, type PhasingActivityInput } fro
 import { buildWeeklySeries, habitualBaseline, type WeeklySeries } from "../master_plan/phasing/load/baseline.js";
 import { buildLoadPlan } from "../master_plan/phasing/load/expand.js";
 import { MAX_SEASON_WEEKS } from "../master_plan/phasing/periodization.js";
-import { halfMarathonTrainingPace } from "../master_plan/phasing/racePolicy.js";
+import { allocateDanielsRace, halfMarathonTrainingPace } from "../master_plan/phasing/racePolicy.js";
 import { longRunMaxKmOfZone } from "../master_plan/phasing/sessionCaps.js";
 import type { AdjustRecipe } from "./adjust/recipes.js";
 import { type ExistingWeekRef, evaluateAdjustWindow } from "./adjust/window.js";
@@ -578,6 +578,16 @@ export async function runProjectionCore(deps: RollingDeps, input: RollingProject
       if (completed.quality > current.q || current.km <= facts.km)
         return scopedInfeasible("rolling_schedule_conflict", "本周实绩无法核实完整课包，不能重复补课。");
       work = completed;
+      if (current.role === "race" && "periodization_version" in master.policy && requested) {
+        if (work.quality >= current.q) return scopedInfeasible("rolling_schedule_conflict", "已完成的质量课占满配额，无法保留比赛。");
+        const rest = allocateDanielsRace(master.race, current.km - facts.km, loadInput.raceEasyPaceSKm, current.q - work.quality > 1, remainingMax, {
+          ...availability,
+          availableWeekdays: remainingDays,
+        });
+        current.q = work.quality + (rest.activation ? 2 : 1);
+        current.km = r1(facts.km + rest.sumKm);
+        skeletonNew.checks = loadChecks(loadInput, skeletonNew.weeks);
+      }
     }
   }
   if (facts && scope?.historicalWeeks && loadInput.distance === "FM") {

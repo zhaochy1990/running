@@ -79,7 +79,7 @@ function raceWeekCourses(row: ContentWeekRow, input: ContentGeneratorInput): Wee
   const race = input.race;
   const goal = race.goalPaceSKm;
   const goalBand: [number, number] = [Math.max(1, Math.round(goal - 5)), Math.round(goal + 5)];
-  const alloc = allocateRaceWeek(row, race);
+  const alloc = allocateRaceWeek(row, race, input.availability);
   const courses: WeekBag["courses"] = [
     course(
       `${race.name} ${race.distance === "HM" ? "21.1" : "42.2"}km`,
@@ -100,7 +100,11 @@ function raceWeekCourses(row: ContentWeekRow, input: ContentGeneratorInput): Wee
           : race.distance === "HM"
             ? `赛前激活：${r1(alloc.activation.bodyKm)}km 半马专项段保持节奏触感，为${race.name}保留状态。`
             : `赛前激活：M 配速主体 ${r1(alloc.activation.bodyKm)}km 保持比赛节奏触感（减量期保强度即可维持），加 4×100m strides 唤醒神经肌肉，为${race.name}保持兴奋性。`,
-        race.distance === "HM" ? "主体按当周半马专项配速执行，保留热身与放松。" : "主体按 M 带执行不追强度；每组 strides 后充分恢复再起下一组。",
+        race.distance === "HM"
+          ? "主体按当周半马专项配速执行，保留热身与放松。"
+          : row.daniels
+            ? "主体按 M 带执行，保留热身与放松。"
+            : "主体按 M 带执行不追强度；每组 strides 后充分恢复再起下一组。",
         [
           {
             repeat: 1,

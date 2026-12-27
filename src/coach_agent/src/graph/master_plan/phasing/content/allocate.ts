@@ -1,4 +1,6 @@
+import { activationWindowOf, allocateDanielsRace } from "../racePolicy.js";
 import type { ContentGeneratorInput, ContentWeekRow } from "./doctrine.js";
+import type { AvailabilityConstraints } from "./schedule/availability.js";
 import { E_DURATION_INTERVAL_BAND, E_DURATION_NORMAL_BAND, LR_EVE_MAX_KM } from "./validators.js";
 
 /**
@@ -176,15 +178,26 @@ const M_ACTIVATION_STRIDES_M = 400;
 /** 比赛周分配（2026-11-01 原书校准）：比赛 42.195km + 周二位 T 触感激活短课
  * （原书 2Q 计划赛周唯一 Q=2×1-2km@T+strides；窗=raceWd-5 起最早空日，周二优先）
  * + 窗内短 E 激活。主体量级带 [3,5] 不变（2×1.6-2km@T 形态），配速口径 T 带。 */
-export function allocateRaceWeek(row: ContentWeekRow, race: ContentGeneratorInput["race"]): RaceWeekAllocation {
-  if (race.distance === "HM" || row.daniels) return allocateFlexibleRaceWeek(row, race);
+export function allocateRaceWeek(row: ContentWeekRow, race: ContentGeneratorInput["race"], availability?: AvailabilityConstraints): RaceWeekAllocation {
+  if (row.daniels)
+    return allocateDanielsRace(
+      race,
+      row.totalKm,
+      easyMidOf(row),
+      row.qualitySessions > 1,
+      row.remainingMax ?? 7,
+      row.remainingDays
+        ? { availableWeekdays: row.remainingDays, windowMinutes: availability?.windowMinutes ?? null, allowsDoubleSessions: false }
+        : availability,
+    );
+  if (race.distance === "HM") return allocateFlexibleRaceWeek(row, race);
   const eMid = easyMidOf(row);
   const kmOf = (minutes: number) => (minutes * 60) / eMid;
   const raceWd = (new Date(`${race.date}T00:00:00Z`).getUTCDay() + 6) % 7;
   const remaining = row.totalKm - 42.195;
 
   // T 触感激活窗=原书周二位优先（raceWd-5 起最早空日；raceWd≥2 入口保证）；E 激活=窗内其余日子（偏赛前 1 天起）
-  const activationWd = [raceWd - 5, raceWd - 4, raceWd - 3, raceWd - 2].find((wd) => wd >= 0) ?? null;
+  const activationWd = activationWindowOf(raceWd)[0] ?? null;
   let left = remaining;
   // 热身 15min+放松 10min（E 折算）+strides 400m 的固定形状；主体=T 触感（2×1.6-2km@T 形态）量级带 [3,5] 缺省 4、按预算向下收
   const fixedKm = kmOf(15 + 10) + M_ACTIVATION_STRIDES_M / 1000;
@@ -236,7 +249,7 @@ function allocateFlexibleRaceWeek(row: ContentWeekRow, race: ContentGeneratorInp
   if (activation) remaining -= fixedKm + activation.bodyKm;
   const shakes: RaceWeekShake[] = [];
   for (let day = weekday - 1; day >= 0 && remaining > 0.1; day--) {
-    if (day === activation?.weekday || (row.daniels && race.distance !== "HM" && day === (race.travelDay === "friday" ? 4 : 5))) continue;
+    if (day === activation?.weekday) continue;
     const minutes = Math.min(30, (remaining * eMid) / 60);
     shakes.push({ weekday: day, minutes });
     remaining -= (minutes * 60) / eMid;

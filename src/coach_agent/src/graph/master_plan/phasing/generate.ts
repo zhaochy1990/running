@@ -36,7 +36,7 @@ export function createPhasingModel(config: ModelConfig): PhasingModel {
         ...config,
         structured: { schema: DanielsIntentSchema, name: "submit_phase_intent" },
       });
-      return DanielsIntentSchema.parse(await runnable.invoke(messages));
+      return runnable.invoke(messages);
     },
   };
 }

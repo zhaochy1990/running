@@ -171,7 +171,11 @@ func displayPhaseIDForWeek(phases []map[string]any, week int) string {
 
 func validateDisplayPhaseReferences(content map[string]any, totalWeeks int) error {
 	policy, _ := content["policy"].(map[string]any)
-	modern := asString(policy["periodization_version"]) == "daniels_10_2_v1"
+	version, modern := policy["periodization_version"]
+	_, hasLimit := policy["limit_to_easy"]
+	if (modern && version != "daniels_10_2_v1") || (!modern && hasLimit) {
+		return errors.New("invalid periodization version")
+	}
 	raw, present := content["display_phases"]
 	if !present && !modern {
 		return nil
@@ -181,13 +185,34 @@ func validateDisplayPhaseReferences(content map[string]any, totalWeeks int) erro
 		return errors.New("display phases must cover all plan weeks in order")
 	}
 	if modern {
-		expected, _ := historicalDisplayPhases(content, totalWeeks)
-		if len(expected) != len(phases) {
+		_, hasTaper := policy["taper_weeks"]
+		if _, ok := policy["limit_to_easy"].(bool); !ok || hasTaper {
+			return errors.New("Daniels policy requires limit_to_easy and excludes taper_weeks")
+		}
+		intervals, _ := policy["phases"].([]any)
+		if len(intervals) != len(phases) {
 			return errors.New("display phases must match Daniels policy")
 		}
-		for i, p := range expected {
-			if asString(p["id"]) != asString(phases[i]["id"]) || asInt(p["end_week"]) != asInt(phases[i]["end_week"]) {
+		for i, p := range phases {
+			interval, _ := intervals[i].(map[string]any)
+			start, _ := asFloat(interval["start_week"])
+			end, _ := asFloat(interval["end_week"])
+			if p["id"] == "taper" || p["id"] != interval["canonical"] || start != float64(asInt(p["start_week"])) || end != float64(asInt(p["end_week"])) || asString(interval["training_goal"]) == "" {
 				return errors.New("display phases must match Daniels policy")
+			}
+		}
+		skeleton, _ := content["skeleton"].(map[string]any)
+		weeks, _ := skeleton["weeks"].([]any)
+		if len(weeks) != totalWeeks {
+			return errors.New("Daniels skeleton must cover all weeks")
+		}
+		for i, raw := range weeks {
+			week, _ := raw.(map[string]any)
+			index, _ := asFloat(week["week"])
+			role := asString(week["role"])
+			_, valid := displayTaperRoles[role]
+			if index != float64(i+1) || asString(week["canonical"]) != displayPhaseIDForWeek(phases, i+1) || !valid || role == "taper" || (role == "race") != (i+1 == totalWeeks) {
+				return fmt.Errorf("invalid Daniels skeleton week %d", i+1)
 			}
 		}
 	}

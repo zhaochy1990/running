@@ -98,7 +98,7 @@ function stableActivities() {
   ).flat();
 }
 
-function deterministicDeps(existingWeeklyDoc?: (weekStart: string) => Promise<WeeklyPlan | null>) {
+function deterministicDeps(existingWeeklyDoc?: (weekStart: string) => Promise<WeeklyPlan | null>, restFrom?: string) {
   const modelCalls: number[] = [];
   const modelRows: { qualitySessions: number; qualityFamily: string }[] = [];
   return {
@@ -108,7 +108,7 @@ function deterministicDeps(existingWeeklyDoc?: (weekStart: string) => Promise<We
       contextProvider: Object.assign(new FrozenMasterPlanContextProvider(createAssessmentSnapshot(), stableActivities()), {
         async loadRollingFacts(_id: string, start: string, end: string, _fixedThrough?: string): Promise<RollingFacts> {
           const activities = stableActivities()
-            .filter((a) => a.shanghaiDay >= start && a.shanghaiDay <= end)
+            .filter((a) => a.shanghaiDay >= start && a.shanghaiDay <= end && (!restFrom || a.shanghaiDay < restFrom))
             .map((a) => ({
               ...a,
               labelId: a.shanghaiDay,
@@ -1551,7 +1551,7 @@ test("第30周可按保存分期续排含恢复周的第31周比赛", async () =
   master.policy = tableFallback(makeEvidence({ last_race: { date: "2026-10-25", days_ago: 1, distance_km: 42.195 } }), 31);
   const monday = addDays(master.planStartMonday, 30 * 7);
   master.race.date = addDays(monday, 6);
-  const h = deterministicDeps(async () => ({ ...createTestWeeklyPlanDoc(12), week_index: 30 }) as WeeklyPlan);
+  const h = deterministicDeps(async () => ({ ...createTestWeeklyPlanDoc(12), week_index: 30 }) as WeeklyPlan, monday);
   const read = h.deps.contextProvider.loadRollingFacts;
   const peakWeek = addDays(monday, -14);
   h.deps.contextProvider.loadRollingFacts = async (...args) => {
@@ -1568,4 +1568,13 @@ test("第30周可按保存分期续排含恢复周的第31周比赛", async () =
   );
   assert.equal(outcome.decision, "completed", outcome.decision === "infeasible" ? JSON.stringify(outcome.failedChecks) : outcome.decision);
   if (outcome.decision === "completed") assert.ok(runDates(outcome.weeklyDocs[0]!).includes(master.race.date));
+  master.availability.detail = { unavailable_days: [], available_training_windows: [], allows_double_sessions: false };
+  const friday = addDays(monday, 4);
+  const catchup = await runScoped(
+    master,
+    h.deps,
+    scopeOf({ day: friday, earliestDate: addDays(friday, 1), historicalWeeks: [{ monday: peakWeek, since: 0 }], weekStarts: [monday], targets: [monday] }),
+  );
+  assert.equal(catchup.decision, "completed", catchup.decision === "infeasible" ? JSON.stringify(catchup.failedChecks) : catchup.decision);
+  if (catchup.decision === "completed") assert.deepEqual(runDates(catchup.weeklyDocs[0]!), [master.race.date]);
 });

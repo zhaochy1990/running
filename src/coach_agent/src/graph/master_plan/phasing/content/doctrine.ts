@@ -245,9 +245,9 @@ export function easyMid(row: ContentWeekRow): number | null {
 export const isRegeneration = (row: ContentWeekRow) => row.phase === "recovery";
 
 /** budget_hint 渲染：allocate 可行解的量纲脚手架（量账参考；结构/配速/形态仍归 LLM）。 */
-function budgetHint(row: ContentWeekRow, maxTrainingDays: number, race: ContentRaceContext): string {
+function budgetHint(row: ContentWeekRow, maxTrainingDays: number, race: ContentRaceContext, availability?: AvailabilityConstraints): string {
   if (row.role === "race") {
-    const a = allocateRaceWeek(row, race);
+    const a = allocateRaceWeek(row, race, availability);
     const parts: string[] = [];
     if (row.daniels) return `目标比赛 + ${a.activation ? "一节专项短课及热身放松 + " : ""}${a.shakes.length} 个短 E 槽`;
     if (race.distance === "HM")
@@ -301,7 +301,7 @@ export function buildContentPayload(input: ContentGeneratorInput): Record<string
         ...(eMid != null ? { e_pace_mid_s_per_km: Math.round(eMid), e_km_per_60min: Math.round((3600 / eMid) * 10) / 10 } : {}),
         // 量纲按有效训练日给（devops#1054）：声明上限与可跑日数取小——多给的槽位排不进
         // 可跑日，固定课包装不下=结构性无解，不再是排位阶段悄悄剪掉
-        budget_hint: budgetHint(row, effectiveDaysMaxOf(athlete.weeklyRunDaysMax, input.availability), race),
+        budget_hint: budgetHint(row, effectiveDaysMaxOf(athlete.weeklyRunDaysMax, input.availability), race, input.availability),
       };
     }),
     athlete,

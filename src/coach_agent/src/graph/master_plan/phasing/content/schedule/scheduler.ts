@@ -421,13 +421,10 @@ function placeRaceWeek(bag: WeekBag, row: ContentWeekRow, ctx: SingleWeekContext
   if (raceCourse == null) throw new Error(`schedule: 第${row.week}周赛周无结构课（比赛课缺失）`);
   dayCourses[raceWd]!.push(raceCourse);
   // 激活课=原书周二位优先（2026-11-01 校准，raceWd-5 起最早空日；#825 偏 2 天口径由原书取代）
+  const allocation = allocateRaceWeek(row, ctx.race!, ctx.availability);
   const activationWindow = activationWindowOf(raceWd);
   const others = structured.filter((c) => c !== raceCourse);
-  const minutes = row.daniels && others[0] ? elapsedMinutes(materializeCourse(others[0], ctx.race!.date), easyMidOf(row)) : null;
-  const activationWd =
-    row.daniels && !others.length
-      ? null
-      : (activationWindow.find((wd) => isAvailable(wd) && (minutes == null || minutes <= (windowLimitOf(ctx.availability, wd) ?? Infinity))) ?? null);
+  const activationWd = row.daniels ? allocation.activation?.weekday : activationWindow.find(isAvailable);
   if (activationWd == null && others.length > 0) {
     // 激活窗内没有可跑日（devops#1043）：激活课不能挪到通勤日/赛前隔日——用户
     // 可用度与既有赛周位型的硬冲突，带具体冲突上浮（无可跑日声明时走不到这里：
@@ -446,16 +443,12 @@ function placeRaceWeek(bag: WeekBag, row: ContentWeekRow, ctx: SingleWeekContext
   // 周五 shakeout；周五通勤（travelDay=friday）=周五休、周六 shakeout。E 槽优先落
   // allocate 的确定性 weekday（通勤日前一天=shakeout 主课、周四=赛前 3 天短 E），
   // 多余槽（LLM 多给）按早空日、通勤日必空。
-  const raceCtxLike = { ...ctx.race, travelDay: ctx.race?.travelDay ?? ("saturday" as const) };
-  const allocShakes = allocateRaceWeek(row, raceCtxLike as never).shakes;
-  const travelWd = raceCtxLike.travelDay === "friday" ? 4 : 5;
+  const travelWd = ctx.race?.travelDay === "friday" ? 4 : 5;
   const shakeBudget = Math.max(0, daysMax - (row.daniels || ctx.race?.distance === "HM" ? structured.length : 2));
   const placed: number[] = [];
   for (const slot of slots.slice(0, shakeBudget)) {
-    const wd = row.daniels
-      ? earlyDays.find((day) => raceWd - day <= 3 && (ctx.race?.distance === "HM" || day !== travelWd) && dayCourses[day]!.length === 0)
-      : (allocShakes.find((x) => !placed.includes(x.weekday) && isAvailable(x.weekday))?.weekday ??
-        earlyDays.find((d) => d !== travelWd && dayCourses[d]!.length === 0));
+    const hint = allocation.shakes.find((x) => !placed.includes(x.weekday) && isAvailable(x.weekday))?.weekday;
+    const wd = hint ?? earlyDays.find((d) => d !== travelWd && (!row.daniels || raceWd - d <= 3) && dayCourses[d]!.length === 0);
     if (wd == null || (ctx.race?.distance !== "HM" && wd === travelWd)) repairs.push(`W${row.week} 赛周 E 槽位无空日——剪除`);
     else {
       dayCourses[wd]!.push(slot);
