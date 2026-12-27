@@ -23,6 +23,7 @@ package sessionclass
 import (
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -105,6 +106,7 @@ type Input struct {
 type Result struct {
 	Class      Class
 	Subtype    Subtype
+	HasRITWork bool
 	Long       bool   // met long criteria (absolute or relaxed)
 	Confidence string // high | medium | low
 	Signals    []string
@@ -154,6 +156,24 @@ var vendorEasyType = map[string]bool{"AEROBIC_BASE": true, "AEROBIC": true, "REC
 // Classify runs the deterministic pipeline. Laps and zones may be empty/nil;
 // the classifier degrades gracefully (TE + vendor + name rules) per ticket R5.
 func Classify(in Input) Result {
+	result := classify(in)
+	invalidSplit := func(l Lap) bool { return l.DistanceM > 100 && l.DurationS <= 0 }
+	if !result.HasRITWork || !slices.ContainsFunc(in.Laps, invalidSplit) {
+		return result
+	}
+	if result.Subtype == SubMixed {
+		result.HasRITWork = false
+		return result
+	}
+	in.Laps = slices.DeleteFunc(slices.Clone(in.Laps), invalidSplit)
+	if measured := classify(in); measured.Subtype != result.Subtype || !measured.HasRITWork {
+		result.Subtype = ""
+		result.HasRITWork = false
+	}
+	return result
+}
+
+func classify(in Input) Result {
 	r := Result{Confidence: "low"}
 	if isRunningSport(in.Sport) && repFragment(in) {
 		// Sprint reps logged as their own sub-kilometre activities: the
@@ -161,6 +181,7 @@ func Classify(in Input) Result {
 		// quality line carries the evidence (peak HR alone also matches
 		// warm-up fragments, so it is not used).
 		r.Class, r.Subtype, r.Confidence = ClassQuality, SubRepetition, "high"
+		r.HasRITWork = true
 		r.Signals = append(r.Signals, "short:rep-fragment")
 		return r
 	}
@@ -249,7 +270,14 @@ func Classify(in Input) Result {
 	// mLongQ: relaxed-long (20-23km) runs count as long_quality exactly when
 	// half the distance sits in the marathon band (adjudication line F2).
 	mLongQ := isLong && ls != nil && ls.MZoneFrac >= 0.5
+	r2 := ls != nil && km >= 5 && (ls.FastDistPct >= 0.30 || (ls.CV >= 0.20 && ls.FastDistPct >= 0.10 && !isTrail))
 	quality := func(sub Subtype, conf string, sig string, teHard bool) Result {
+		explicit := sub == SubRepetition || sub == SubInterval || sub == SubThreshold
+		measured := r2 || (pace != nil && *pace > 0 && tSlow != nil && *pace <= *tSlow) || (aneCredible && aneVal(ane) >= 2 && (aneVal(ane) >= 3 || (maxhr != nil && thrHr != nil && *maxhr >= *thrHr)))
+		if explicit && !measured {
+			sub = ""
+		}
+		r.HasRITWork = (explicit && measured) || (sub == SubMixed && r2)
 		if isLong && (absoluteLong || teHard) {
 			r.Class, r.Subtype, r.Confidence = ClassLongQuality, sub, conf
 			r.Long = true
@@ -294,16 +322,20 @@ func Classify(in Input) Result {
 	r4 := ls != nil && ls.TailRatio > 0 && ls.TailRatio <= 0.86 && ls.TailPace > 0 && mSlow != nil &&
 		ls.TailPace <= *mSlow && maxhr != nil && thrHr != nil && *maxhr >= *thrHr && ls.TailHR >= 0.93**thrHr
 	r5 := km <= 3.5 && pace != nil && tSlow != nil && *pace <= *tSlow && thrHr != nil && hr != nil && *hr >= 0.93**thrHr
-	r2 := ls != nil && km >= 5 && (ls.FastDistPct >= 0.30 || (ls.CV >= 0.20 && ls.FastDistPct >= 0.10 && !isTrail))
 
 	if nameQualitySub != "" {
 		// explicit workout name: needs any data corroboration (the plan may
 		// have been aborted — "Tempo 8km" jogged easy stays easy).
 		nameCorroborated := r1Hard || r1Variant || r2 || r3 || r4 || r5 ||
 			(aneCredible && aneVal(ane) >= 1.0) || vendorQualityCorroborated(in, paceInM, thrPct, ls, r4) ||
-			(isStrongQualityName(in.Name) && paceInM && thrPct >= 0.45) ||
-			((hr == nil || *hr == 0) && (ls != nil && ls.CV >= 0.30 || straplessVendorQuality(in)))
+			(isStrongQualityName(in.Name) && paceInM && thrPct >= 0.45)
 		if nameCorroborated {
+			return quality(nameQualitySub, "high", "name:quality", mLongQ)
+		}
+		if (hr == nil || *hr == 0) && (ls != nil && ls.CV >= 0.30 || straplessVendorQuality(in)) {
+			if nameQualitySub != SubMixed && nameQualitySub != SubMarathon {
+				nameQualitySub = ""
+			}
 			return quality(nameQualitySub, "high", "name:quality", mLongQ)
 		}
 		return easyClass("name:quality~noEffort")

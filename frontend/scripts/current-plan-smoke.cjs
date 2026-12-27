@@ -19,7 +19,7 @@ const host = "127.0.0.1";
 const port = 18083;
 const base = `http://${host}:${port}`;
 const distDir = path.join(frontendRoot, "dist");
-const systemChrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const systemChrome = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -105,6 +105,14 @@ const danielsPlan = {
   },
 };
 
+const noTaperPlan = {
+ ...structuredPlan,plan:{...structuredPlan.plan,current_week_number:23,display_phases:[
+ {id:"foundation",name:"第一阶段·基础期",start_week:1,end_week:6,focus:"建立基础"},
+ {id:"early_quality",name:"第二阶段·初级质量期",start_week:7,end_week:12,focus:"提高经济性"},
+ {id:"transition_quality",name:"第三阶段·过渡质量期",start_week:13,end_week:18,focus:"发展有氧能力"},
+ {id:"final_quality",name:"第四阶段·最终质量期",start_week:19,end_week:23,focus:"巩固比赛专项能力"}
+ ]},
+};
 const markdownPlan = {
   content_version: 1,
   status: "active",
@@ -166,6 +174,7 @@ function createAppServer() {
       if (req.method === "GET" && pathname === "/api/users/fixture-user/master-plan/current") {
         const mode = requestMode(req);
         if (mode === "structured") return json(res, 200, structuredPlan);
+        if (mode === "no-taper") return json(res,200,noTaperPlan);
         if (mode === "daniels") return json(res, 200, danielsPlan);
         if (mode === "markdown") return json(res, 200, markdownPlan);
         if (mode === "none") return json(res, 404, { detail: "not found" });
@@ -243,6 +252,10 @@ async function main() {
     await assertScenario(browser, "structured", async (page) => {
       await page.getByRole("heading", { name: "Fixture 结构化测试马拉松" }).waitFor();
       if (await page.getByText(/revision|修订号|v7/i).count()) throw new Error("structured: revision is visible");
+    });
+    await assertScenario(browser,"no-taper",async(page)=>{
+      await page.getByRole("button",{name:/^W23 .*第四阶段·最终质量期/}).waitFor();
+      if(await page.getByText("赛前减量期",{exact:true}).count()) throw new Error("race projected as taper");
     });
     await assertScenario(browser, "daniels", async (page) => {
       await page.getByRole("heading", { name: "赛前减量期", exact: true }).waitFor();

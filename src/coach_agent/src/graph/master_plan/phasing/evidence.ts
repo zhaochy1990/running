@@ -3,6 +3,7 @@ import { z } from "zod/v4";
 import { isRunLikeActivity, normalizeSessionClass } from "../../../data/activityClassification.js";
 import type { ContextSnapshot } from "../context.js";
 import { buildWeeklySeries, type HabitualBaseline, HabitualSchema, habitualBaseline } from "./load/baseline.js";
+import { RecentTrainingSchema, recentTraining } from "./periodization.js";
 import { equivalentsFromVdot, type RaceDistanceKey, vdotFromRace, vdotFromThresholdPace } from "./vdot.js";
 
 /**
@@ -12,6 +13,17 @@ import { equivalentsFromVdot, type RaceDistanceKey, vdotFromRace, vdotFromThresh
  * （session_class 消费 #745 双值归一）+ as_of；输出=判断层 payload 的 evidence
  * 段。不输入：单课明细/laps、PMC 仿真、聊天上下文（daniels.md §2.1 明确排除）。
  */
+
+export function lastRaceForRecovery(snapshot: ContextSnapshot, asOfDay: string): PhaseEvidence["last_race"] {
+  const lastRace = snapshot.race_history.find((r) => (r.distance_km ?? 0) >= 10) ?? null;
+  return lastRace
+    ? {
+        date: lastRace.date,
+        distance_km: lastRace.distance_km ?? 0,
+        days_ago: Math.round((new Date(asOfDay).getTime() - new Date(lastRace.date).getTime()) / 86400_000),
+      }
+    : null;
+}
 
 const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 
@@ -81,6 +93,7 @@ export const PhaseEvidenceSchema = z.object({
     gap_weeks_last16: z.number().int().nonnegative(),
   }),
   monthly_focus: z.array(MonthlyFocusSchema),
+  recent_training: RecentTrainingSchema.optional(),
   phase_credit: z.object({
     sustained_volume_months_ge40wk: z.number().int().nonnegative(),
     e_share_months_ge85: z.number().int().nonnegative(),
@@ -114,6 +127,8 @@ export interface PhasingActivityInput {
   sportName?: string | null;
   distanceM: number | null;
   strideSessionClass: string | null;
+  strideSessionSubtype?: string | null;
+  strideHasRitWork?: boolean;
   /** 整课时长（s，#837 训练进步推断用；缺省时该课不参与推断）。 */
   durationS?: number | null;
   /** STRIDE 剂量（devops#1043 边界日历的三日负荷用）；缺省=未知。 */
@@ -427,7 +442,7 @@ export function buildPhaseEvidence(snapshot: ContextSnapshot, activities: Phasin
     });
 
   // I3 赛后恢复门输入（devops#790）：5K 比赛不该触发「首阶段 recovery」，只认 ≥10km 的比赛行
-  const lastRace = snapshot.race_history.find((r) => (r.distance_km ?? 0) >= 10) ?? null;
+
   const pbs: Record<string, string> = {};
   for (const pb of snapshot.personal_bests) pbs[pb.distance] = `${Math.floor(pb.time_sec / 60)}:${String(Math.round(pb.time_sec % 60)).padStart(2, "0")}`;
   const targetSec = parseHms(goal.targetTime);
@@ -463,6 +478,7 @@ export function buildPhaseEvidence(snapshot: ContextSnapshot, activities: Phasin
       gap_weeks_last16: weeks.slice(-16).filter((w) => w.distance_km < 5).length,
     },
     monthly_focus,
+    recent_training: snapshot.sync_coverage && snapshot.sync_coverage.recent_data !== "ready" ? undefined : recentTraining(activities, asOfDay),
     phase_credit: {
       sustained_volume_months_ge40wk: monthly_focus.filter((m) => m.weekly_km >= 40).length,
       e_share_months_ge85: monthly_focus.filter((m) => m.e_share_pct >= 85).length,
@@ -470,13 +486,7 @@ export function buildPhaseEvidence(snapshot: ContextSnapshot, activities: Phasin
       months_with_ge4_quality: monthly_focus.filter((m) => m.quality_sessions >= 4).length,
       marathons_since_april: monthly_focus.flatMap((m) => m.race_like.filter((r) => r.km >= 40)).length,
     },
-    last_race: lastRace
-      ? {
-          date: lastRace.date,
-          distance_km: lastRace.distance_km ?? 0,
-          days_ago: Math.round((new Date(asOfDay).getTime() - new Date(lastRace.date).getTime()) / 86400_000),
-        }
-      : null,
+    last_race: lastRaceForRecovery(snapshot, asOfDay),
     injuries: snapshot.injuries.map((i) => ({ body_area: i.body_area, status: i.status })),
     injury_return: deriveInjuryReturn(snapshot, asOfDay),
     evidence_note:

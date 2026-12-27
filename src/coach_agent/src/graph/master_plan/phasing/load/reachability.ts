@@ -60,14 +60,14 @@ export function envelopeReachedKm(intent: PhaseDivisionIntent, seed: Reachabilit
   const N = phases.at(-1)?.end_week ?? 0;
   const reached = new Map<string, number>();
   if (N === 0 || !seed.acwrApplicable) return reached;
-  const taperW = Math.min(intent.taper_weeks, 3);
+  const taperW = "taper_weeks" in intent ? Math.min(intent.taper_weeks, 3) : 0;
   const window: number[] = [seed.seedAvg4Km, seed.seedAvg4Km, seed.seedAvg4Km, seed.seedAvg4Km];
   for (let w = 1; w <= N; w++) {
     const p = phases.find((x) => x.start_week <= w && w <= x.end_week) ?? phases.at(-1)!;
     const band = bandOf(intent, p);
     const lo = band?.weekly_km_min ?? 10;
     const hi = band?.weekly_km_max ?? 120;
-    const inTaper = p.canonical === "final_quality" && p.end_week - w < taperW;
+    const inTaper = taperW === 0 ? w === N : p.canonical === "final_quality" && p.end_week - w < taperW;
     let km: number;
     if (p.canonical === "recovery") {
       km = Math.min(lo, Math.max(RECOVERY_FLOOR_KM, seed.recoveryLevelKm * RECOVERY_FACTOR));
@@ -98,6 +98,7 @@ export function bandLoReachabilityIssues(intent: PhaseDivisionIntent, seed: Reac
     if (p.canonical !== "foundation" && p.canonical !== "early_quality" && p.canonical !== "transition_quality") continue;
     const band = bandOf(intent, p);
     const lo = band?.weekly_km_min ?? 0;
+    if (!("taper_weeks" in intent) && p.start_week === phases.at(-1)?.end_week) continue;
     if (lo > 0 && (reached.get(p.canonical) ?? 0) < lo - LO_TOLERANCE_KM) {
       issues.push(`${p.canonical} lo=${lo} 布局内最高爬至 ${Math.round(reached.get(p.canonical) ?? 0)}`);
     }

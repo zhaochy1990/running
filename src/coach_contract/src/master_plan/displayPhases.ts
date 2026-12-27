@@ -29,6 +29,11 @@ export const DisplayPhaseSchema = z.object({
 export type DisplayPhase = z.infer<typeof DisplayPhaseSchema>;
 
 export function buildDisplayPhases(policy: PhaseDivisionIntent, skeleton: LoadPlan): DisplayPhase[] {
+  if ("periodization_version" in policy)
+    return policy.phases.map((p) => ({
+      ...displayPhase(p.canonical, p.start_week, p.end_week, p.training_goal),
+      name: danielsPhaseName(p.canonical),
+    }));
   let taperStart: number | undefined;
   for (const week of skeleton.weeks) {
     if (week.canonical === "final_quality" && isTaperWeekRole(week.role) && (taperStart === undefined || week.week < taperStart)) {
@@ -54,6 +59,11 @@ function displayPhase(id: DisplayPhaseId, start_week: number, end_week: number, 
   return { id, name: PHASE_DISPLAY_NAME[id], start_week, end_week, focus };
 }
 
+export function danielsPhaseName(id: PhaseCanonicalForDisplay): string {
+  return id === "early_quality" ? "第二阶段·初级质量期" : PHASE_DISPLAY_NAME[id];
+}
+type PhaseCanonicalForDisplay = z.infer<typeof PHASE_CANONICAL>;
+
 export function displayPhaseAtWeek(phases: readonly DisplayPhase[], week: number): DisplayPhase | undefined {
   return phases.find((phase) => phase.start_week <= week && week <= phase.end_week);
 }
@@ -67,12 +77,17 @@ export function isTaperWeekRole(role: LoadRole): boolean {
 }
 
 export function isDisplayPhasePartition(phases: DisplayPhase[], totalWeeks: number): boolean {
-  if (phases.at(-1)?.id !== "taper" || phases.at(-1)?.end_week !== totalWeeks) return false;
+  if (phases.at(-1)?.end_week !== totalWeeks) return false;
   let previousOrder = -1;
   let nextWeek = 1;
   for (const phase of phases) {
     const order = DisplayPhaseIdSchema.options.indexOf(phase.id);
-    if (order <= previousOrder || phase.name !== PHASE_DISPLAY_NAME[phase.id] || phase.start_week !== nextWeek || phase.end_week < nextWeek) {
+    if (
+      order <= previousOrder ||
+      (phase.name !== PHASE_DISPLAY_NAME[phase.id] && (phase.id === "taper" || phase.name !== danielsPhaseName(phase.id))) ||
+      phase.start_week !== nextWeek ||
+      phase.end_week < nextWeek
+    ) {
       return false;
     }
     previousOrder = order;

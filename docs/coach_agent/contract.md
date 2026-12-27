@@ -1,5 +1,9 @@
 # 训练计划生成管道——L1-L5 契约总表（含数据结构定版）
 
+## 新分期契约
+
+在 master-plan/v3 内用 policy.periodization_version 区分新旧计划。新版 daniels_10_2_v1 要求 limit_to_easy，不含 taper_weeks。旧版继续读取 taper_weeks。所有阶段连续覆盖到比赛周，周文档与展示阶段通过 display_phase_id 对齐。规则与测试矩阵见 [图 10-2 分期](daniels-l2-phase-division.md)。下文中的强制减量和历史分档只适用于旧版。
+
 > 归属：[daniels.md 总览](./daniels.md) · 本文是总览 §4 层间契约表的**全层展开**（Epic [devops#795](https://github.com/zhaochy1990/stride-devops/issues/795) 终态契约整理，2026-10-27）。
 > 治理：同总览（只录已拍板决定）。**L1-L3 的数据结构按已合并代码的 zod/interface 逐字段转写**（来源：`src/coach_agent/src/graph/master_plan/phasing/` 及 `master_plan/context.ts`）；**L4 课表契约已拍板（2026-10-27 终审）= 扩展现网 run-workout/v1**（追加 `type`/`purpose` 两个可选字段，ADR 0043 追加路径；**弃 V2 段 schema**——V1 五值 step_kind+判别联合生产验证充分，判定表从 target 派生不依赖标签；`day` 不需要=date 由 L5 填、`km` 不需要=totals 派生，#796 待拍点①随之消解），落地票 #807；L4 编排与 L5 细节待拍（#796 剩 8weeks.md 用法/重试兜底 + #798/#799）；每层「待定」小节集中未定项并挂票号——待定项不是拍板结论。与总览正文冲突时以总览为准，拍板后同步本文。
 > 状态图例：✅ 已实现合并 ｜ 🟢 契约已拍板（daniels.md 拍板项）｜ 🟡 spike 实证/用户拍板、形态为草案 ｜ ⏳ grilling 中（挂票号）
@@ -49,8 +53,12 @@ interface PhasingActivityInput {
   sportName?: string | null;        // 同上的厂商名字段
   distanceM: number | null;         // 距离（米）；null 行不计里程
   strideSessionClass: string | null;// 生产 session_class（#743/#745 分类器产出，聚合前经双值归一）
+  strideSessionSubtype?: string | null;
+  strideHasRitWork?: boolean;
 }
 ```
+
+两项可选证据来自 Go 对实际跑步活动的分类。R、I、T 可计入早期质量课训练史，mixed 还需 `strideHasRitWork === true`。M、未知和缺失证据的混合课不计入。存储和回填步骤见[训练负荷文档](../training-load.md#实跑质量课子类型与最近六周回填)。
 
 ### 1.3 输入三：`ContextSnapshot`（master plan 规划 Kernel 的完整冻结快照，`master_plan/context.ts`；L1 只消费其中一部分——各字段标 ◎=L1 消费 / ○=kernel 其他节点消费）
 

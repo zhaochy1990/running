@@ -193,6 +193,17 @@ calibration。只有最后一片成功且实际写出 daily rows 后才能更新
 365 天扫描。诊断性 `/internal/training-load/backfill` 最多允许 90 天，避免单请求重新引入
 ACA 240 秒超时。
 
+### 实跑质量课子类型与最近六周回填
+
+Go `sessionclass` 在计算实际跑步活动时给出质量课子类型。`activity_training_load.session_subtype` 存储 `R`、`I`、`T`、`M` 或 `mixed`，`has_rit_work` 表示有无可确认的 R、I 或 T 训练。非跑步、未分类与尚未回填的记录保留空值。两列只供训练史判断使用，不改变 `session_class`、训练负荷公式和 PMC。
+
+Coach 在 `quality` 和 `long_quality` 中采信 R、I、T。混合课还需 `has_rit_work` 为真。Go 复用分类器的分段结构规则，按活动上海日的个人阈值配速判断达到或快于阈值的分段。计入统计的分段时长必须有效。只有课名、厂商标签、M 配速或缺少校准的混合课均不计入。Coach 不从旧标签反推子类型。
+
+1. 先部署 Go，确认 `AutoMigrateWatch` 已给 MySQL 增加可空的 `session_subtype VARCHAR(8)` 和 `has_rit_work BOOLEAN`，再部署 Coach API 和 Worker。旧快照允许缺少两项。回滚时保留这两列。
+2. 需要恢复历史证据时，在获得生产操作授权后逐用户执行。从计划锚点所在周的周一往前取六个完整上海自然周，找出窗口中最早的真实跑步活动 ID。没有跑步活动的用户跳过。使用内部令牌调用 Go `POST /jobs`，为用户与窗口设置唯一的 `Idempotency-Key`，请求体为 `{"type":"compute","user_id":"<用户 UUID>","input":{"mode":"incremental","label_ids":["<最早的跑步活动 ID>"]}}`。
+3. 增量计算从该活动的上海日持续到执行当天，同时重算这个区间的活动负荷、分区和每日 PMC，并检查所传活动的 PB。先在测试环境核对结果，再小范围执行。若源数据或校准有变化，历史数值也可能变化。无需回填时可等待正常同步积累证据。
+4. 用 `GET /jobs/{job_id}` 检查任务完成且结果为 `incremental`。若返回历史校准缺失，保留旧值并走已有历史校准流程。抽查同一用户的活动列表和详情，确认子类型一致，M 与证据不足的 mixed 不计入，未回填行仍可读取。
+
 ### Planned Load Estimate
 
 计划负荷解析结构化 warm-up、work、active recovery、passive rest、cooldown：

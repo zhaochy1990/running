@@ -107,11 +107,10 @@ func Load(ctx context.Context, r Reader, user, provider string, start, end time.
 			return nil, err
 		}
 		distanceM := watchmap.AsActivityDistanceMeters(a.DistanceM)
-		out = append(out, trainingload.ActivityInput{
+		input := trainingload.ActivityInput{
 			LabelID:      a.LabelID,
 			ActivityDate: timefmt.ShanghaiDay(a.Date),
 			Sport:        sportFromRow(a.Sport, a.SportType),
-			SessionClass: SessionClassWithEvidence(ctx, activityEvidence, a),
 			DurationS:    a.DurationS,
 			DistanceM:    distanceM,
 			AscentM:      a.AscentM,
@@ -122,7 +121,9 @@ func Load(ctx context.Context, r Reader, user, provider string, start, end time.
 			CaloriesKcal: watchmap.IntToFloat(a.CaloriesKcal),
 			Samples:      mapSamples(ts, distanceM, provider),
 			// RPE is filled from feedback in the daily-PMC sub-slice.
-		})
+		}
+		setSession(ctx, activityEvidence, a, &input)
+		out = append(out, input)
 	}
 	return out, nil
 }

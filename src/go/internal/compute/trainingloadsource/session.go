@@ -20,11 +20,23 @@ func SessionClass(a storage.Activity) trainingload.SessionClass {
 // SessionClassWithEvidence classifies one row with the evidence bundle Load
 // prepared for the window (zones, threshold HR, races, laps).
 func SessionClassWithEvidence(ctx context.Context, ev *evidence, a storage.Activity) trainingload.SessionClass {
-	sport := sportFromRow(a.Sport, a.SportType)
-	if !isRunningSport(sport) {
-		return legacyNonRunClass(a)
+	input := trainingload.ActivityInput{Sport: sportFromRow(a.Sport, a.SportType)}
+	setSession(ctx, ev, a, &input)
+	return input.SessionClass
+}
+
+func setSession(ctx context.Context, ev *evidence, a storage.Activity, input *trainingload.ActivityInput) {
+	if !isRunningSport(input.Sport) {
+		input.SessionClass = legacyNonRunClass(a)
+		return
 	}
-	return sessionClassFromResult(classifyActivity(ctx, ev, a))
+	result := classifyActivity(ctx, ev, a)
+	input.SessionClass = sessionClassFromResult(result)
+	if result.Subtype != "" {
+		subtype := string(result.Subtype)
+		input.SessionSubtype = &subtype
+		input.HasRITWork = &result.HasRITWork
+	}
 }
 
 func classifyActivity(ctx context.Context, ev *evidence, a storage.Activity) sessionclass.Result {
@@ -41,10 +53,6 @@ func classifyActivity(ctx context.Context, ev *evidence, a storage.Activity) ses
 	return sessionclass.Classify(sessionclass.FromStorage(a, laps, zones, thrHr, hrmax, raceLinked))
 }
 
-// sessionClassFromResult stores the classifier's own class verbatim (devops
-// #745 enum upgrade): quality subtypes no longer split into tempo/interval —
-// subtype never lands in storage, and TS consumers normalise the legacy
-// values that pre-upgrade rows still carry.
 func sessionClassFromResult(r sessionclass.Result) trainingload.SessionClass {
 	switch r.Class {
 	case sessionclass.ClassRace:

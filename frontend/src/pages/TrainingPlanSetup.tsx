@@ -34,7 +34,7 @@ const WEEKLY_DAY_OPTIONS: WeeklyTrainingDays[] = [3, 4, 5, 6];
 const GEN_STEPS: { title: string; hint?: string; stages: MasterPlanJobStage[] }[] = [
   { title: "读取训练历史", hint: "活动 · GPS 轨迹", stages: ["reading_history"] },
   { title: "评估当前体能", hint: "CTL / ATL / form", stages: ["evaluating"] },
-  { title: "规划周期阶段", hint: "base → build → peak → taper", stages: ["planning_phases"] },
+  { title: "规划周期阶段", hint: "根据训练基础和备赛时间划分阶段", stages: ["planning_phases"] },
   { title: "校验安全规则", hint: "周量爬升 · 长距占比 · 峰值长跑", stages: ["rule_filter", "outputting"] },
   { title: "完成", stages: [] },
 ];

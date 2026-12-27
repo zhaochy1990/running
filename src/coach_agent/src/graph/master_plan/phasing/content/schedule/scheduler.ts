@@ -320,7 +320,7 @@ function ePurpose(flavor: EFlavor, minutes: number, strides: boolean, slotPurpos
       : flavor === "lrEve"
         ? `LR 前日轻量：${Math.round(minutes)} 分钟短 E（≤8km）保持腿部活性，为明日长跑蓄力，不追距离。`
         : flavor === "shake"
-          ? `赛前激活：${Math.round(minutes)} 分钟短 E 慢跑保持腿部活性与血流量，为${raceName ?? "比赛"}减量到位。`
+          ? `赛前激活：${Math.round(minutes)} 分钟短 E 慢跑保持腿部活性，为${raceName ?? "比赛"}做准备。`
           : flavor === "regen"
             ? `恢复周轻松课：${Math.round(minutes)} 分钟 E 配速促进恢复，保持腿部活性，不追强度。`
             : `有氧轻松课：${Math.round(minutes)} 分钟 E 配速巩固有氧地基，全程可交谈。`);
@@ -421,7 +421,7 @@ function placeRaceWeek(bag: WeekBag, row: ContentWeekRow, ctx: SingleWeekContext
   dayCourses[raceWd]!.push(raceCourse);
   // 激活课=原书周二位优先（2026-11-01 校准，raceWd-5 起最早空日；#825 偏 2 天口径由原书取代）
   const activationWindow = [raceWd - 5, raceWd - 4, raceWd - 3, raceWd - 2].filter((wd) => wd >= 0);
-  const activationWd = activationWindow.find((wd) => isAvailable(wd)) ?? null;
+  const activationWd = row.daniels && structured.length === 1 ? null : (activationWindow.find((wd) => isAvailable(wd)) ?? null);
   const others = structured.filter((c) => c !== raceCourse);
   if (activationWd == null && others.length > 0) {
     // 激活窗内没有可跑日（devops#1043）：激活课不能挪到通勤日/赛前隔日——用户
@@ -444,7 +444,7 @@ function placeRaceWeek(bag: WeekBag, row: ContentWeekRow, ctx: SingleWeekContext
   const raceCtxLike = { ...ctx.race, travelDay: ctx.race?.travelDay ?? ("saturday" as const) };
   const allocShakes = allocateRaceWeek(row, raceCtxLike as never).shakes;
   const travelWd = raceCtxLike.travelDay === "friday" ? 4 : 5;
-  const shakeBudget = Math.max(0, daysMax - (ctx.race?.distance === "HM" ? structured.length : 2));
+  const shakeBudget = Math.max(0, daysMax - (row.daniels || ctx.race?.distance === "HM" ? structured.length : 2));
   const placed: number[] = [];
   for (const slot of slots.slice(0, shakeBudget)) {
     const hint = allocShakes.find((x) => !placed.includes(x.weekday) && isAvailable(x.weekday))?.weekday;
@@ -659,7 +659,7 @@ export function scheduleWeek(
   }
   // 周一/周二比赛：M 激活窗（赛前 2-3 天）跨周不可表达（generateWeekContent 入口
   // 断言同款；scheduleOnly 直调路径同守）——fail fast 不静默产出结构性非法赛周
-  if (raceWd != null && raceWd < 2 && ctx.race?.distance !== "HM") {
+  if (raceWd != null && raceWd < 2 && !row.daniels && ctx.race?.distance !== "HM") {
     return { failures: [`W${row.week} 比赛日 ${raceDate} 落在周一/周二——赛前激活窗跨周不可表达`] };
   }
 

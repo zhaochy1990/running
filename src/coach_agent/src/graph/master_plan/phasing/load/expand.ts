@@ -172,6 +172,26 @@ export function rollingSeed(baseline: HabitualBaseline, recentWeeksKm: number[])
   return [s, s, s, s];
 }
 
+function weekQualityBudget(input: LoadInput, phase: LoadWeek["canonical"], km: number, race: boolean, taper: boolean): number {
+  const { intent, raceDate, raceEasyPaceSKm } = input;
+  const days = input.weeklyRunDaysMax ?? 7;
+  const modern = "periodization_version" in intent;
+  const hm = input.distance === "HM";
+  if (phase === "recovery") return 0;
+  if (race) {
+    if (!modern && !hm) return 2;
+    if (modern && (intent.limit_to_easy || phase !== "final_quality")) return 1;
+    const weekday = raceDate ? (new Date(raceDate).getUTCDay() + 6) % 7 : 0;
+    const trainingKm = km - (hm ? RACE_DISTANCES_M.HM / 1000 : RACE_KM);
+    return raceEasyPaceSKm && days >= 2 && weekday >= 3 && trainingKm >= (modern ? 2.1 : 2) + 1500 / raceEasyPaceSKm ? 2 : 1;
+  }
+  if (modern && intent.limit_to_easy) return 0;
+  if (taper) return km >= TAPER_Q2_MIN_KM ? 2 : 1;
+  if (phase === "foundation") return !modern && !hm && km >= Q_FOUNDATION_KM ? 1 : 0;
+  const budget = km >= Q_BUILD_KM ? 2 : 1;
+  return modern ? Math.min(Math.max(0, days - 1), budget) : budget;
+}
+
 /** 展开主循环（全局贪心）：逐周前向构造，产出周骨架 + 块标记 + 里程碑对齐。 */
 export function expandLoad(input: LoadInput): { weeks: LoadWeek[]; blocks: LoadBlock[]; milestones: MilestoneAlignment[] } {
   const { intent, runwayWeeks: N, baseline, recentWeeksKm, historyKm } = input;
@@ -179,7 +199,8 @@ export function expandLoad(input: LoadInput): { weeks: LoadWeek[]; blocks: LoadB
   const phaseAt = (w: number) => phases.find((p) => p.start_week <= w && w <= p.end_week) ?? phases.at(-1)!;
   const hm = input.distance === "HM";
   if (hm && (!input.raceDate || !Number.isFinite(Date.parse(input.raceDate)))) throw new Error("半马载荷展开缺少有效比赛日");
-  const taperW = Math.min(intent.taper_weeks, hm ? 2 : 3);
+  const modern = "periodization_version" in intent;
+  const taperW = "taper_weeks" in intent ? Math.min(intent.taper_weeks, hm ? 2 : 3) : 0;
   const actual4 = rollingSeed(baseline, recentWeeksKm);
   const lr8 = Math.max(LR_MIN_KM, Math.min(baseline.pre_peak_km * 0.32, 30));
 
@@ -209,7 +230,13 @@ export function expandLoad(input: LoadInput): { weeks: LoadWeek[]; blocks: LoadB
     // 周按常规建设周计，计数顺延。短跑道（≤8 周）整体禁用——减量弧本身即恢复。
     const buildSoFar = weeks.filter((x) => x.canonical !== "recovery" && (x.role === "progress" || x.role === "absorb")).length;
     const absorb =
-      N > SHORT_ABSORB_MAX_WEEKS && !inTaper && p.canonical !== "recovery" && buildSoFar > 0 && (buildSoFar + 1) % ABSORB_EVERY === 0 && N - w >= taperW + 1;
+      N > SHORT_ABSORB_MAX_WEEKS &&
+      (!modern || (!isRace && p.start_week !== p.end_week)) &&
+      !inTaper &&
+      p.canonical !== "recovery" &&
+      buildSoFar > 0 &&
+      (buildSoFar + 1) % ABSORB_EVERY === 0 &&
+      N - w >= taperW + 1;
     // 块边界（2026-11-09 用户评审拍板：吸收周归前块）：阶段首周开新块；吸收周
     // **不**开新块——它是前块（3 进展周）的收尾（超代偿单元完整 = daniels.md
     // §3.2「吸收周需整块连贯」），下一常规周才开新块。旧实现吸收周自增 blockId
@@ -228,6 +255,11 @@ export function expandLoad(input: LoadInput): { weeks: LoadWeek[]; blocks: LoadB
     if (p.canonical === "recovery") {
       km = Math.min(lo, Math.max(RECOVERY_FLOOR_KM, baseline.week_km * RECOVERY_FACTOR));
       role = "progress";
+    } else if (modern && isRace) {
+      const daily = input.raceDate ? halfMarathonDailyKm(rollMean, input.raceDate, input.weeklyRunDaysMax) : 0;
+      const distance = hm ? RACE_DISTANCES_M.HM / 1000 : RACE_KM;
+      km = distance + Math.min(daily, hm ? Infinity : 12, Math.max(0, rollMean * BUILD_CAP - distance));
+      role = "race";
     } else if (inTaper) {
       const tIdx = taperW - fromEnd;
       const plateau = weeks.filter((x) => x.canonical === "final_quality" && x.role === "progress").at(-1)?.km ?? Math.min(hi, rollMean);
@@ -249,6 +281,7 @@ export function expandLoad(input: LoadInput): { weeks: LoadWeek[]; blocks: LoadB
       const target = lo + 0.5 * (hi - lo); // 带中位：建设周的目标位
       km = Math.min(target * stair, BUILD_CAP * rollMean);
       km = Math.max(km, Math.min(lo, BUILD_CAP * rollMean)); // 能进带下限就进（ACWR 优先）
+      if (modern) km = Math.min(km, hi);
       role = absorb ? "absorb" : "progress";
       if (absorb) km *= ABSORB_FACTOR;
     }
@@ -261,7 +294,12 @@ export function expandLoad(input: LoadInput): { weeks: LoadWeek[]; blocks: LoadB
     const lrCap = km < LR_LOW_VOLUME_WEEK_KM ? LR_SHARE_LOW_VOLUME : LR_SHARE;
     const lrFloor = hm ? Math.min(HM_LONG_RUN_MAX_KM, Math.max(16, lr8)) : Math.max(LR_FLOOR_KM, lr8 * 1.2);
     const lrCeiling = Math.min(hm ? HM_LONG_RUN_MAX_KM : LONG_RUN_MAX_KM, input.longRunMaxKm ?? Infinity);
-    const lrTarget = Math.min(lrCeiling, lrFloor, km * lrCap);
+    const lrTarget = Math.min(
+      lrCeiling,
+      lrFloor,
+      km * lrCap,
+      modern && km < LR_LOW_VOLUME_WEEK_KM && hi >= LR_LOW_VOLUME_WEEK_KM ? LR_LOW_VOLUME_WEEK_KM * LR_SHARE : Infinity,
+    );
     // 下限 min(12, km×cap)：低量周（km≲27）份额优先，运行下限不再硬顶破份额门。
     // taper 周独立削减（#809）：常规目标再被随深度递减的带上限修剪（首 taper 周 25、
     // 每深一周 −5；taperW≤3 不变量保证结果恒落 20-25 带，无需下限钳制）；
@@ -278,29 +316,7 @@ export function expandLoad(input: LoadInput): { weeks: LoadWeek[]; blocks: LoadB
     // 赛周 q=2（#825）：比赛课+赛前激活短课各算一节（规则③⑧维持原则）；taper 周
     // q=2（2026-11-01 丹尼尔斯原书口径校准）：倒数第二周仍 2Q 足量（原书 2Q 计划
     // W17 两节质量课合计约 17mi 阈值跑），减量从 E 里程里出而非砍质量课
-    const q =
-      p.canonical === "recovery"
-        ? 0
-        : isRace
-          ? hm
-            ? input.raceEasyPaceSKm != null &&
-              (new Date(input.raceDate!).getUTCDay() + 6) % 7 >= 3 &&
-              km - 21.0975 >= 2 + 1500 / input.raceEasyPaceSKm &&
-              (input.weeklyRunDaysMax ?? 7) >= 2
-              ? 2
-              : 1
-            : 2
-          : inTaper
-            ? km >= TAPER_Q2_MIN_KM
-              ? 2
-              : 1
-            : p.canonical === "foundation"
-              ? !hm && km >= Q_FOUNDATION_KM
-                ? 1
-                : 0
-              : km >= Q_BUILD_KM
-                ? 2
-                : 1;
+    const q = weekQualityBudget(input, p.canonical, km, isRace, inTaper);
     if (input.rolling && historyKm && w <= historyKm.length) lr = null;
     weeks.push({ week: w, canonical: p.canonical, block: blockId, role, km: r1(km), lr, q });
     if (absorb) blockPendingCut = true;
@@ -388,7 +404,22 @@ export function buildLoadPlan(input: LoadInput): LoadPlan {
     weeks,
     blocks,
     recovery_policy: RECOVERY_POLICY,
-    strength_policy: STRENGTH_POLICY,
+    strength_policy:
+      "periodization_version" in input.intent
+        ? STRENGTH_POLICY.filter((s) => input.intent.phases.some((p) => p.canonical === s.canonical)).map((s) =>
+            s.canonical === "final_quality"
+              ? {
+                  ...s,
+                  quality_family:
+                    "limit_to_easy" in input.intent && input.intent.limit_to_easy
+                      ? "比赛外轻松跑"
+                      : input.distance === "HM"
+                        ? "T 与半马专项"
+                        : "T 与马拉松专项",
+                }
+              : s,
+          )
+        : STRENGTH_POLICY,
     checks,
     milestones,
   };

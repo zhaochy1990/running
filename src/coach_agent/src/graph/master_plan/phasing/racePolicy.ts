@@ -6,9 +6,9 @@ export const HM_TAPER_LONG_RUN_MAX_KM = 15;
 export const HM_SPECIFIC_MAX_KM = 10;
 
 /** HM race weeks include Monday itself. Legacy FM calendar behavior is retained. */
-export function runwayWeeks(monday: string, raceDate: string, distance: "FM" | "HM"): number {
+export function runwayWeeks(monday: string, raceDate: string, distance: "FM" | "HM", includeRaceMonday = false): number {
   const days = (Date.parse(`${raceDate}T00:00:00Z`) - Date.parse(`${monday}T00:00:00Z`)) / 86400000;
-  return distance === "HM" ? Math.floor(days / 7) + 1 : Math.ceil(days / 7);
+  return distance === "HM" || includeRaceMonday ? Math.floor(days / 7) + 1 : Math.ceil(days / 7);
 }
 
 export function halfMarathonTrainingPace(vdot: number, goalPace: number): number {

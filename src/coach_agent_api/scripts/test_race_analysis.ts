@@ -34,7 +34,7 @@ async function seed(pool: Pool) {
     ground_contact_time_ms DOUBLE, vertical_ratio_pct DOUBLE, pauses JSON, provider VARCHAR(32) DEFAULT 'coros'
   )`);
   await pool.query("CREATE TEMPORARY TABLE races (user_id CHAR(36), label_id VARCHAR(64))");
-  await pool.query("CREATE TEMPORARY TABLE activity_training_load (user_id CHAR(36), label_id VARCHAR(64), session_class VARCHAR(32), training_dose DOUBLE)");
+  await pool.query("CREATE TEMPORARY TABLE activity_training_load (user_id CHAR(36), label_id VARCHAR(64), session_class VARCHAR(32), session_subtype VARCHAR(8), has_rit_work BOOLEAN, training_dose DOUBLE)");
   await pool.query(`CREATE TEMPORARY TABLE laps (
     user_id CHAR(36), label_id VARCHAR(64), lap_index INT, lap_type VARCHAR(32), distance_m INT, duration_s INT,
     avg_pace INT, adjusted_pace INT, avg_hr INT, max_hr INT, avg_cadence INT, avg_power INT, ascent_m DOUBLE,

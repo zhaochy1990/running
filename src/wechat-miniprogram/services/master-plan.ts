@@ -303,6 +303,7 @@ export interface MasterPlanPolicyMilestone {
 /** L2 政策包（milestones.phase 以「第N阶段·XXX」前缀对应 policy.phases[].name）。 */
 export interface MasterPlanPolicy {
   phases: MasterPlanPolicyPhase[];
+  periodization_version?: 'daniels_10_2_v1';
   taper_weeks?: number;
   milestones: MasterPlanPolicyMilestone[];
   gates?: Array<Record<string, unknown>>;

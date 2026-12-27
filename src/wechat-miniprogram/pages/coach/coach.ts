@@ -535,7 +535,7 @@ function guestWelcomeMessages(): CoachMessage[] {
     '你好，我是砺跑马拉松助手的 AI 跑步教练 👋';
   const features = [
     '**我能帮你做什么**',
-    `- 制定系统性${planCtaLabel()}：从基础期到赛前减量，每天安排具体课表`,
+    `- 制定系统性${planCtaLabel()}：根据近期训练经历规划到比赛周，每天安排具体课表`,
     '- 赛前策略：目标配速分段、补给清单、路线难度提醒',
     '- 训练复盘：结合手表同步的数据分析负荷、疲劳与进步',
     '- 课表推送：训练安排直接推送到你的运动手表',
@@ -1849,6 +1849,7 @@ Page<CoachPageData, CoachPageHandlers>({
     if (res.status === 'failed') {
       this.commitPlanJobPatch(jobId, {
         status: 'failed',
+        ...(res.error_code==='kernel_season_too_long'?{resultSubtitle:'有效备赛时间超过 30 周，建议分两个周期备赛。请先修改目标，设定第一周期的阶段目标和日期。'}:{}),
         stage: res.stage || record.stage,
         progressPct: res.progress_pct ?? record.progressPct,
       });

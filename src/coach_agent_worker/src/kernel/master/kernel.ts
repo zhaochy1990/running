@@ -92,6 +92,9 @@ export async function runMasterKernel(
     // retry queue decides (ADR 0030: retry ≤2, business failures never retried).
     throw new Error(`master kernel infrastructure failure: ${outcome.code}`);
   }
+  if (outcome.decision === "multi_cycle_required" && outcome.artifact.reason === "season_too_long") {
+    throw newPermanentError("kernel_season_too_long", new Error(outcome.artifact.cycles.join(" ")));
+  }
   if (outcome.decision !== "completed") {
     throw kernelDecisionError(outcome);
   }

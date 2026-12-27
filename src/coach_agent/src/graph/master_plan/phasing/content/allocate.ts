@@ -58,7 +58,7 @@ export function allocateWeek(row: ContentWeekRow, maxTrainingDays: number, regen
   // （与短带上限取紧），下限=E 家族 30min（帽小于 30min 的精英带取帽本身）
   const lrEveCapMin = Math.min(E_DURATION_INTERVAL_BAND[1], (LR_EVE_MAX_KM * eMid) / 60);
   const lrEveBand: readonly [number, number] = [Math.min(E_DURATION_INTERVAL_BAND[0], lrEveCapMin), lrEveCapMin];
-  const eSlots = [2, 3, 5, 0]
+  const eSlots = (row.daniels ? [2, 3, 5, 0, 1, 4].filter((w) => !qualityWds.includes(w)) : [2, 3, 5, 0])
     .map((wd) => {
       const intervalDay = qualityWds.some((a) => a < wd) && qualityWds.some((b) => b > wd);
       // taper 周 E 全短带（2026-11-01 原书校准，与 C9/调度器同口径）：槽数按短带容量自洽
@@ -71,11 +71,25 @@ export function allocateWeek(row: ContentWeekRow, maxTrainingDays: number, regen
   const wuMin = 15;
   const cdMin = 10;
   const wuCdKm = kmOf(wuMin + cdMin);
-  const bodyCap = row.distance === "HM" ? (row.phase === "early_quality" ? 2 : row.phase === "transition_quality" ? 4 : 6) : 16;
-  let mBody = q >= 1 ? Math.min(row.distance === "HM" ? Math.min(4, bodyCap) : 12, Math.max(4, ((total - lr) * 0.4) / q - wuCdKm)) : 0;
+  const bodyCap = row.daniels
+    ? row.phase === "early_quality"
+      ? Math.min(4, total * 0.05)
+      : row.phase === "transition_quality"
+        ? Math.min(8, total * 0.08)
+        : row.distance === "HM"
+          ? 6
+          : Math.min(12, total * 0.1)
+    : row.distance === "HM"
+      ? row.phase === "early_quality"
+        ? 2
+        : row.phase === "transition_quality"
+          ? 4
+          : 6
+      : 16;
+  let mBody = q >= 1 ? Math.min(Math.min(row.distance === "HM" ? 4 : 12, bodyCap), Math.max(4, ((total - lr) * 0.4) / q - wuCdKm)) : 0;
   let eBudget = total - lr - q * (mBody + wuCdKm);
   if (eBudget < 0 && q >= 1) {
-    mBody = Math.max(3, mBody + eBudget / q);
+    mBody = Math.max(row.daniels ? Math.min(bodyCap, 1) : 3, mBody + eBudget / q);
     eBudget = total - lr - q * (mBody + wuCdKm);
   }
 
@@ -105,12 +119,12 @@ export function allocateWeek(row: ContentWeekRow, maxTrainingDays: number, regen
   // 容量后，峰值周残量靠 M 主体收口）② LR ±≤1.4（C2 容差 1.5 内留余）
   // ③ 热身/放松 +10min（E 时段不占 C9 分层带）——仍残留由 C1 容差吸收
   if (q >= 1 && Math.abs(rest) > 0.05) {
-    const target = Math.min(bodyCap, Math.max(row.distance === "HM" ? 2 : 3, mBody + rest / q));
+    const target = Math.min(bodyCap, Math.max(row.daniels ? 1 : row.distance === "HM" ? 2 : 3, mBody + rest / q));
     rest -= (target - mBody) * q;
     mBody = target;
   }
   if (Math.abs(rest) > 0.05) {
-    const grow = Math.max(-1.4, Math.min(row.rolling ? 0 : 1.4, rest, row.distance === "HM" ? (row.role === "taper" ? 15 : 24) - lr : Infinity));
+    const grow = Math.max(-1.4, Math.min(row.rolling || row.daniels ? 0 : 1.4, rest, row.distance === "HM" ? (row.role === "taper" ? 15 : 24) - lr : Infinity));
     if (!row.completedLongKm) {
       lr += grow;
       rest -= grow;
@@ -118,7 +132,7 @@ export function allocateWeek(row: ContentWeekRow, maxTrainingDays: number, regen
   }
   // ③ 热身/放松加时（E 时段不占 C9 分层带）——5min 分档、帽 10min：残量装得下
   // 才加（#825：LR 前日帽压缩 E 容量后，小残量硬加整档会超调 C1），装不下由容差吸收
-  const wuCdExtraMin = q >= 1 ? (([10, 5] as const).find((m) => rest + 0.05 >= kmOf(m) * q) ?? 0) : 0;
+  const wuCdExtraMin = q >= 1 ? ((row.daniels ? [25, 20, 15, 10, 5] : [10, 5]).find((m) => rest + 0.05 >= kmOf(m) * q) ?? 0) : 0;
 
   const eSessions = eMinutes.map((minutes, i) => ({ weekday: eSlots[i]!.wd, minutes, intervalDay: eSlots[i]!.intervalDay, lrEve: eSlots[i]!.lrEve }));
   lr = Math.min(lr, row.lrLimit ?? Infinity);
@@ -164,7 +178,7 @@ const M_ACTIVATION_STRIDES_M = 400;
  * （原书 2Q 计划赛周唯一 Q=2×1-2km@T+strides；窗=raceWd-5 起最早空日，周二优先）
  * + 窗内短 E 激活。主体量级带 [3,5] 不变（2×1.6-2km@T 形态），配速口径 T 带。 */
 export function allocateRaceWeek(row: ContentWeekRow, race: ContentGeneratorInput["race"]): RaceWeekAllocation {
-  if (race.distance === "HM") return allocateHalfMarathonRaceWeek(row, race);
+  if (race.distance === "HM" || row.daniels) return allocateFlexibleRaceWeek(row, race);
   const eMid = easyMidOf(row);
   const kmOf = (minutes: number) => (minutes * 60) / eMid;
   const raceWd = (new Date(`${race.date}T00:00:00Z`).getUTCDay() + 6) % 7;
@@ -213,17 +227,17 @@ export function allocateRaceWeek(row: ContentWeekRow, race: ContentGeneratorInpu
 }
 
 /** Half-marathon race budget and slots share the same date/volume calculation. */
-function allocateHalfMarathonRaceWeek(row: ContentWeekRow, race: ContentGeneratorInput["race"]): RaceWeekAllocation {
+function allocateFlexibleRaceWeek(row: ContentWeekRow, race: ContentGeneratorInput["race"]): RaceWeekAllocation {
   const eMid = easyMidOf(row);
   const weekday = (new Date(`${race.date}T00:00:00Z`).getUTCDay() + 6) % 7;
-  let remaining = Math.max(0, row.totalKm - 21.0975);
+  let remaining = Math.max(0, row.totalKm - (race.distance === "HM" ? 21.0975 : 42.195));
   const fixedKm = (25 * 60) / eMid;
   const bodyKm = Math.min(4, remaining - fixedKm);
   const activation = weekday >= 3 && row.qualitySessions > 1 && bodyKm >= 2 ? { weekday: weekday - 3, bodyKm } : null;
   if (activation) remaining -= fixedKm + activation.bodyKm;
   const shakes: RaceWeekShake[] = [];
   for (let day = weekday - 1; day >= 0 && remaining > 0.1; day--) {
-    if (day === activation?.weekday) continue;
+    if (day === activation?.weekday || (row.daniels && race.distance !== "HM" && day === (race.travelDay === "friday" ? 4 : 5))) continue;
     const minutes = Math.min(30, (remaining * eMid) / 60);
     shakes.push({ weekday: day, minutes });
     remaining -= (minutes * 60) / eMid;

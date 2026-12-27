@@ -193,3 +193,19 @@ test("v3 candidate retains its initial weeks and prospective identity", () => {
   assert.equal(parsed.candidate_job_id, candidate.candidate_job_id);
   assert.equal(parsed.candidate_user_id, candidate.candidate_user_id);
 });
+
+test("图 10-2 新计划不生成减量周，单周计划可以只有基础期", () => {
+  const old = createV3Plan();
+  const { taper_weeks, ...base } = old.policy;
+  const modern = {
+    ...old,
+    policy: { ...base, periodization_version: "daniels_10_2_v1", limit_to_easy: true, gates: [] },
+    display_phases: [{ id: "foundation", name: "第一阶段·基础期", start_week: 1, end_week: 1, focus: "轻松跑" }],
+    weeks: old.weeks.map((w) => ({ ...w, display_phase_id: "foundation" })),
+    skeleton: { ...old.skeleton, weeks: old.skeleton.weeks.map((w) => ({ ...w, role: "race", lr: null })) },
+  };
+  assert.ok(MasterPlanV3Schema.safeParse(modern).success);
+  assert.ok(!MasterPlanV3Schema.safeParse({ ...modern, policy: { ...modern.policy, taper_weeks } }).success);
+  assert.ok(!MasterPlanV3Schema.safeParse({ ...modern, skeleton: old.skeleton }).success);
+  assert.ok(!MasterPlanV3Schema.safeParse({ ...modern, display_phases: [{ ...modern.display_phases[0], id: "taper", name: "赛前减量期" }] }).success);
+});

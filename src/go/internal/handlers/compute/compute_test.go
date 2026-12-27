@@ -315,6 +315,44 @@ func TestCompute_Incremental_OnlyNewAndUpsertsPBs(t *testing.T) {
 	}
 }
 
+func TestComputePersistsClassifiedActivitySubtypes(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		sport   string
+		subtype string
+		rit     bool
+	}{
+		{"repeat", "run_track", "R", true},
+		{"interval", "run_outdoor", "I", true},
+		{"threshold", "run_indoor", "T", true},
+		{"race pace", "run_outdoor", "M", false},
+		{"mixed", "run_outdoor", "mixed", false},
+		{"interval", "bike", "", false},
+		{"threshold", "run_outdoor", "", false},
+		{"race", "run_outdoor", "", false},
+	} {
+		t.Run(tc.sport+"-"+tc.name, func(t *testing.T) {
+			a := runningActivity("activity", timefmt.ShanghaiToday())
+			a.Sport, a.Name, a.AnaerobicEffect = strPtr(tc.sport), strPtr(tc.name), floatPtr(1.5)
+			if tc.rit {
+				a.AnaerobicEffect = floatPtr(3.1)
+			}
+			f := &fakeStore{snap: &storage.RunningCalibrationSnapshot{ID: 7}, acts: []storage.Activity{a}}
+			if _, err := runJob(t, NewCompute(f), `{"mode":"incremental","label_ids":["activity"]}`); err != nil || len(f.loadRows) != 1 {
+				t.Fatalf("compute: rows=%d err=%v", len(f.loadRows), err)
+			}
+			row := f.loadRows[0]
+			if tc.subtype == "" {
+				if row.SessionSubtype != nil || row.HasRITWork != nil {
+					t.Fatalf("unexpected evidence: %+v", row)
+				}
+			} else if row.SessionSubtype == nil || *row.SessionSubtype != tc.subtype || row.HasRITWork == nil || *row.HasRITWork != tc.rit {
+				t.Fatalf("missing or incorrect evidence: %+v", row)
+			}
+		})
+	}
+}
+
 func TestCompute_Incremental_WritesStrideZones(t *testing.T) {
 	day := time.Date(2026, 3, 1, 6, 0, 0, 0, time.UTC)
 	thr, thrSpeed := 150.0, 3.7

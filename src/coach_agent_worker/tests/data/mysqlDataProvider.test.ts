@@ -218,11 +218,41 @@ test("activity reads do not expose vendor-derived metrics to Coach", async () =>
   } as never);
   const [activity] = await provider.getActivitiesByDateRange("athlete", "2026-08-01", "2026-08-01");
   assert.equal(activity?.strideSessionClass, "tempo");
+  assert.equal(activity?.strideSessionSubtype, null);
+  assert.equal(activity?.strideHasRitWork, undefined);
   assert.deepEqual(activity?.laps, []);
   assert.match(sql, /t.training_dose AS stride_dose/);
   assert.match(sql, /t.session_class AS stride_session_class/);
   for (const key of ["trainingLoad", "vo2max", "aerobicEffect", "anaerobicEffect", "trainKind"]) {
     assert.equal(Object.hasOwn(activity ?? {}, key), false);
+  }
+});
+
+test("activity summaries and details preserve explicit mixed evidence", async () => {
+  for (const value of [1, 0, null, "0"]) {
+    const provider = new MySqlDataProvider({
+      async query(sql: string) {
+        if (sql.includes("FROM laps")) return [[], []];
+        assert.match(sql, /t.session_subtype AS stride_session_subtype/);
+        assert.match(sql, /t.has_rit_work AS stride_has_rit_work/);
+        const row = {
+          user_id: "athlete",
+          label_id: "mixed",
+          date: new Date("2026-08-01T00:00:00Z"),
+          provider: "coros",
+          stride_session_class: "quality",
+          stride_session_subtype: "mixed",
+          stride_has_rit_work: value,
+        };
+        return [[row]];
+      },
+    } as never);
+    const [summary] = await provider.getActivitySummariesByDateRange("athlete", "2026-08-01", "2026-08-01");
+    const detail = await provider.getActivityDetail("athlete", "mixed");
+    for (const activity of [summary, detail]) {
+      assert.equal(activity?.strideSessionSubtype, "mixed");
+      assert.equal(activity?.strideHasRitWork, value == null ? undefined : value === 1);
+    }
   }
 });
 

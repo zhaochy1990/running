@@ -31,7 +31,7 @@ function fakeModel(scripts: Array<(input: PhasingIntentInput, retry?: { violatio
 }
 
 test("一次通过：source=llm、attempts=1、终检全绿", async () => {
-  const model = fakeModel([() => makeIntent({})]);
+  const model = fakeModel([(input) => tableFallback(input.evidence, input.runwayWeeks)]);
   const outcome = await generatePhaseDivisionIntent(makeInput(), model);
   assert.equal(outcome.source, "llm");
   assert.equal(outcome.attempts, 1);
@@ -41,8 +41,12 @@ test("一次通过：source=llm、attempts=1、终检全绿", async () => {
 
 test("首版违规 → 携带违规清单重试 → 二版通过（attempts=2）", async () => {
   const model = fakeModel([
-    () => makeIntent({ phases: makeIntent({}).phases.map((p) => (p.canonical === "foundation" ? { ...p, end_week: p.end_week - 2 } : p)) }),
-    () => makeIntent({}),
+    (input) => {
+      const draft = tableFallback(input.evidence, input.runwayWeeks);
+      draft.phases[0]!.end_week -= 2;
+      return draft;
+    },
+    (input) => tableFallback(input.evidence, input.runwayWeeks),
   ]);
   const outcome = await generatePhaseDivisionIntent(makeInput(), model);
   assert.equal(outcome.source, "llm");

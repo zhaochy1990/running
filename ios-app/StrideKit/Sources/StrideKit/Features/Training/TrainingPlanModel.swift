@@ -16,9 +16,12 @@ public enum PhaseMeta {
     public static func label(kind: String) -> String {
         switch kind {
         case "base", "foundation": "基础"
-        case "speed", "transition_quality": "速度"
-        case "build", "early_quality": "专项"
-        case "peak", "final_quality": "峰值"
+        case "speed": "速度"
+        case "transition_quality": "过渡质量"
+        case "build": "专项"
+        case "early_quality": "初级质量"
+        case "peak": "峰值"
+        case "final_quality": "最终质量"
         case "taper": "减量"
         case "race": "比赛"
         case "recovery": "恢复"

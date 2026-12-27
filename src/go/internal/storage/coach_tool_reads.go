@@ -194,9 +194,11 @@ func (s *Store) CoachRaceHistory(ctx context.Context, user string, before time.T
 }
 
 type CoachActivitySummary struct {
-	Activity     `gorm:"embedded"`
-	TrainingDose *float64
-	SessionClass *string
+	Activity       `gorm:"embedded"`
+	TrainingDose   *float64
+	SessionClass   *string
+	SessionSubtype *string
+	HasRITWork     *bool `gorm:"column:has_rit_work"`
 }
 
 const CoachActivityPageSize = 200
@@ -210,7 +212,7 @@ type CoachActivityPageFilter struct {
 func (s *Store) CoachActivitySummaries(ctx context.Context, user string, filter CoachActivityPageFilter) ([]CoachActivitySummary, error) {
 	var rows []CoachActivitySummary
 	query := s.db.WithContext(ctx).Table("activities").
-		Select("activities.*, training.training_dose, training.session_class").
+		Select("activities.*, training.training_dose, training.session_class, training.session_subtype, training.has_rit_work").
 		Joins("LEFT JOIN activity_training_load AS training ON training.user_id = activities.user_id AND training.label_id = activities.label_id").
 		Where("activities.user_id = ? AND activities.date >= ? AND activities.date < ?", user, filter.From.UTC(), filter.Before.UTC())
 	if filter.ExcludeStrength {

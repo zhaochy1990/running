@@ -2,6 +2,7 @@ import type { PhaseEvidence } from "./evidence.js";
 import type { PhaseCanonical, PhaseDivisionIntent } from "./intent.js";
 import { EXPECTED_BLOCK_MODE, MIN_PHASE_WEEKS, PHASE_ORDER, phaseRefMatches } from "./intent.js";
 import { bandLoReachabilityIssues, type ReachabilitySeed } from "./load/reachability.js";
+import { postRaceRecoveryGate, seasonLayout } from "./periodization.js";
 
 /**
  * 确定性结构门（devops#782 D 节，daniels.md §2.3）：LLM 输出的终检。
@@ -63,13 +64,7 @@ const weeksOf = (p: PhaseDivisionIntent["phases"][number]) => p.end_week - p.sta
  * 承接）与 L3 post_race 起跳折扣。N<2 豁免（唯一一周给了 recovery 就没有
  * final_quality，两门数学互斥）。fallback 查表与 I3 门共用本判定。
  */
-export function postRaceRecoveryGate(lastRace: PhaseEvidence["last_race"], runwayWeeks: number): boolean {
-  if (runwayWeeks < 2 || lastRace == null) return false;
-  const { days_ago: days, distance_km: km } = lastRace;
-  if (km >= 32) return days <= 14;
-  if (km >= 16) return days <= 7 && runwayWeeks >= 12;
-  return false;
-}
+export { postRaceRecoveryGate };
 
 /**
  * 峰值体量帽（I8，daniels.md 教义）：min(120, max(近8周×1.6, 近期峰值×1.3))。
@@ -113,19 +108,32 @@ export function validatePhaseIntent(intent: PhaseDivisionIntent, runwayWeeks: nu
     detail: `距赛${daysSince}d/${lastRaceKm}km 首${names[0] ?? "无"}`,
   });
 
-  // I4 专项在场：final_quality 在场且 N≥16 时 ≥4 周、否则 ≥2 周（N=2 且赛后先恢复时只余 1 周，豁免为 ≥1）
-  const fq = phases.find((p) => p.canonical === "final_quality");
-  const fqW = fq ? weeksOf(fq) : 0;
-  const fqMin = N <= 2 ? 1 : N >= 16 ? 4 : 2;
-  checks.push({ id: "I4 专项在场", pass: !!fq && fqW >= fqMin, detail: fq ? `${fqW}w（需≥${fqMin}）` : "缺失" });
+  if ("periodization_version" in intent) {
+    const plan = seasonLayout(evidence, N);
+    const matching =
+      plan.layout.length === phases.length &&
+      plan.layout.every(({ canonical, weeks }, i) => phases[i]?.canonical === canonical && weeksOf(phases[i]!) === weeks && intent.phases[i] === phases[i]);
+    checks.push({ id: "I4 图10-2分配", pass: matching && plan.limitToEasy === intent.limit_to_easy, detail: JSON.stringify(plan.layout) });
+    const validReferences = [...intent.milestones, ...intent.gates].every((entry) => phases.some((p) => phaseRefMatches(p, entry.phase)));
+    checks.push({
+      id: "I5 阶段引用",
+      pass: validReferences && (phases.length === 1 ? intent.gates.length === 0 : intent.gates.length > 0),
+      detail: "仅引用已分配阶段",
+    });
+  } else {
+    // I4 专项在场：final_quality 在场且 N≥16 时 ≥4 周、否则 ≥2 周（N=2 且赛后先恢复时只余 1 周，豁免为 ≥1）
+    const fq = phases.find((p) => p.canonical === "final_quality");
+    const fqW = fq ? weeksOf(fq) : 0;
+    const fqMin = N <= 2 ? 1 : N >= 16 ? 4 : 2;
+    checks.push({ id: "I4 专项在场", pass: !!fq && fqW >= fqMin, detail: fq ? `${fqW}w（需≥${fqMin}）` : "缺失" });
 
-  // I5 taper 属性：不超 final_quality 周数（1-3 的值域由 IntentSchema 保证）
-  checks.push({
-    id: "I5 taper属性",
-    pass: !!fq && intent.taper_weeks <= fqW,
-    detail: `taper=${intent.taper_weeks}w 专项${fqW}w`,
-  });
-
+    // I5 taper 属性：不超 final_quality 周数（1-3 的值域由 IntentSchema 保证）
+    checks.push({
+      id: "I5 taper属性",
+      pass: !!fq && intent.taper_weeks <= fqW,
+      detail: `taper=${intent.taper_weeks}w 专项${fqW}w`,
+    });
+  }
   // I6 里程碑：final_quality 之外每阶段 ≥1 条且绑可观察信号
   let missSignal = 0;
   const uncovered: string[] = [];
@@ -177,26 +185,28 @@ export function validatePhaseIntent(intent: PhaseDivisionIntent, runwayWeeks: nu
   const noCite = phases.filter((p) => !EVIDENCE_KEYWORDS.some((k) => p.rationale.includes(k))).map((p) => p.canonical);
   checks.push({ id: "I10 rationale引证", pass: noCite.length === 0, detail: noCite.length ? noCite.join(",") : "全引证" });
 
-  // I11 最小有效周期 + 短跑道形态门（N≤6 = final-only）
-  if (N <= 6) {
-    const badShape = phases.filter((p) => p.canonical !== "recovery" && p.canonical !== "final_quality");
-    checks.push({
-      id: "I11 final-only形态",
-      pass: badShape.length === 0 && phases.length <= 2,
-      detail: badShape.length ? `非法阶段:${badShape.map((p) => p.canonical).join(",")}` : `${phases.length} 阶段`,
-    });
-  } else {
-    const tooShort = phases.filter((p) => weeksOf(p) < MIN_PHASE_WEEKS[p.canonical]).map((p) => `${p.canonical}${weeksOf(p)}w`);
-    checks.push({ id: "I11 最小周期", pass: tooShort.length === 0, detail: tooShort.join(",") || "达标" });
+  if ("taper_weeks" in intent) {
+    // I11 最小有效周期 + 短跑道形态门（N≤6 = final-only）
+    if (N <= 6) {
+      const badShape = phases.filter((p) => p.canonical !== "recovery" && p.canonical !== "final_quality");
+      checks.push({
+        id: "I11 final-only形态",
+        pass: badShape.length === 0 && phases.length <= 2,
+        detail: badShape.length ? `非法阶段:${badShape.map((p) => p.canonical).join(",")}` : `${phases.length} 阶段`,
+      });
+    } else {
+      const tooShort = phases.filter((p) => weeksOf(p) < MIN_PHASE_WEEKS[p.canonical]).map((p) => `${p.canonical}${weeksOf(p)}w`);
+      checks.push({ id: "I11 最小周期", pass: tooShort.length === 0, detail: tooShort.join(",") || "达标" });
+    }
   }
-
   // I12 带下限可达（devops#793 F 节）：I8 只校验上限帽；lo 是否在该布局下 ACWR
   // 可达（前置 recovery 长度、伤退低起点都会决定可达性）在此校验。
   // L3 带贴合门的爬坡豁免兜底（低于 lo 的逐周递增/帽压制仍是合法形态）。
   const unreachable = bandLoReachabilityIssues(intent, reachabilitySeed(evidence));
   checks.push({ id: "I12 带下限可达", pass: unreachable.length === 0, detail: unreachable.join(";") || "各阶段 lo 均可达" });
 
-  if (evidence.target.distance === "HM") checks.push({ id: "HM 减量周数", pass: intent.taper_weeks <= 2, detail: "半马减量含比赛周至多2周" });
+  if ("taper_weeks" in intent && evidence.target.distance === "HM")
+    checks.push({ id: "HM 减量周数", pass: intent.taper_weeks <= 2, detail: "半马减量含比赛周至多2周" });
   return checks;
 }
 

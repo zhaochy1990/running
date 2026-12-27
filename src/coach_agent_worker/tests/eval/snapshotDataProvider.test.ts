@@ -85,6 +85,19 @@ test("the stock master-plan context provider builds a valid snapshot from the fr
   assert.equal(snapshot.user.id, RUNNER_ID);
 });
 
+test("runner snapshots preserve mixed evidence and tolerate unclassified historical rows", async () => {
+  const snapshot = createSnapshot();
+  const first = snapshot.records.activities[0];
+  assert.ok(first);
+  Object.assign(first, { strideSessionClass: "quality", strideSessionSubtype: "mixed", strideHasRitWork: true });
+  const provider = new SnapshotDataProvider(RunnerSnapshotSchema.parse(snapshot), RUNNER_ID, "2026-10-23T23:59:59+08:00");
+  const [mixed, legacy] = await provider.getActivitiesByDateRange(RUNNER_ID, "2026-10-05", "2026-10-23");
+  assert.equal(mixed?.strideSessionSubtype, "mixed");
+  assert.equal(mixed?.strideHasRitWork, true);
+  assert.equal(legacy?.strideSessionSubtype, undefined);
+  assert.equal(legacy?.strideHasRitWork, undefined);
+});
+
 test("the snapshot contract rejects structural drift at the import boundary", () => {
   const valid = JSON.parse(JSON.stringify(createSnapshot())) as Record<string, unknown>;
   assert.ok(RunnerSnapshotSchema.safeParse(valid).success);

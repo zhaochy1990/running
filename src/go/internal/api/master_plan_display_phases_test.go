@@ -159,3 +159,17 @@ func TestDisplayPhasePartitionRejectsNonDanielsOrder(t *testing.T) {
 		t.Fatal("accepted reversed Daniels stages")
 	}
 }
+
+func TestDanielsRaceWeekStaysInTrainingPhase(t *testing.T) {
+	for _, id := range []string{"foundation", "final_quality"} {
+		doc := map[string]any{
+			"policy":   map[string]any{"periodization_version": "daniels_10_2_v1", "phases": []any{map[string]any{"canonical": id, "start_week": 1, "end_week": 1, "training_goal": "计划目标"}}},
+			"skeleton": map[string]any{"weeks": []any{map[string]any{"week": 1, "canonical": id, "role": "race"}}},
+		}
+		weeks := []map[string]any{{"week_index": 1}}
+		applyDisplayPhases(doc, 1, weeks)
+		if weeks[0]["display_phase_id"] != id || validateDisplayPhaseReferences(doc, 1) != nil {
+			t.Fatalf("wrong race week: %+v", doc)
+		}
+	}
+}

@@ -111,6 +111,8 @@ type ActivityTrainingLoad struct {
 	ActivityDate              string    `gorm:"column:activity_date;type:varchar(16);not null;index:idx_atl_user_date,priority:2"`
 	Sport                     *string   `gorm:"column:sport;type:varchar(64)"`
 	SessionClass              *string   `gorm:"column:session_class;type:varchar(32)"`
+	SessionSubtype            *string   `gorm:"column:session_subtype;type:varchar(8)"`
+	HasRITWork                *bool     `gorm:"column:has_rit_work"`
 	AlgorithmVersion          int       `gorm:"column:algorithm_version;not null"`
 	CalibrationID             *int      `gorm:"column:calibration_id"`
 	CardioLoadRaw             *float64  `gorm:"column:cardio_load_raw"`

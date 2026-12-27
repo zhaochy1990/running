@@ -98,6 +98,7 @@ export interface ContentWeekRow {
   qualitySessions: number;
   /** 强度家族提示（L3 strength_policy.quality_family）。 */
   qualityFamily: string;
+  daniels?: boolean;
   /** 该周训练六带（projectZones 输出，s/km）。 */
   zones: PaceZones;
   /**
@@ -218,6 +219,16 @@ export const QUALITY_FAMILY_OF: Record<string, string> = {
   final_quality: "M 配速比赛专项",
 };
 
+export function qualityFamilyFor(phase: string, q: number, role: string, hm: boolean, daniels: boolean) {
+  if (daniels) {
+    if (role === "race") return q > 1 ? "比赛和专项短课" : "比赛，其余仅轻松跑";
+    if (q === 0) return "仅 E 与轻松长跑，可选轻量 ST";
+    if (phase === "transition_quality") return "I 为主，维持 T、R";
+    if (phase === "final_quality" && !hm) return "T 与 M 专项";
+  }
+  return hm && phase === "final_quality" ? "T 巡航与半马配速分段" : (QUALITY_FAMILY_OF[phase] ?? "");
+}
+
 /** 秒→分:秒配速串（秒位四舍五入进位，239.7→「3:60」的进位坑已处理）。 */
 export const fmtPace = (sPerKm: number) => {
   const totalSec = Math.round(sPerKm);
@@ -238,8 +249,9 @@ function budgetHint(row: ContentWeekRow, maxTrainingDays: number, race: ContentR
   if (row.role === "race") {
     const a = allocateRaceWeek(row, race);
     const parts: string[] = [];
+    if (row.daniels) return `目标比赛 + ${a.activation ? "一节专项短课及热身放松 + " : ""}${a.shakes.length} 个短 E 槽`;
     if (race.distance === "HM")
-      return `比赛21.0975km + ${a.activation ? a.activation.bodyKm.toFixed(1) + "km半马专项激活及热身放松" : "短E或仅比赛"} + ${a.shakes.length}个短E槽 ≈ ${a.sumKm.toFixed(1)}km`;
+      return `比赛21.0975km + ${a.activation ? `${a.activation.bodyKm.toFixed(1)}km半马专项激活及热身放松` : "短E或仅比赛"} + ${a.shakes.length}个短E槽 ≈ ${a.sumKm.toFixed(1)}km`;
     if (a.activation != null) parts.push(`周二位M触感激活 ${a.activation.bodyKm.toFixed(1)}km@goal±5s+strides（教练基准赛周形态）`);
     for (const s of a.shakes) parts.push(`周${"一二三四五六"[s.weekday]} ${Math.round(s.minutes)}min E shake`);
     if (parts.length === 0)
@@ -313,7 +325,7 @@ export function buildContentMessages(input: ContentGeneratorInput, retry?: { pre
       .join("\n")}\n上一版输出（仅供对照，不要原样重复）：${JSON.stringify(retry.previous ?? null).slice(0, 6000)}`;
   }
   return [
-    ["system", input.race.distance === "HM" ? HM_CONTENT_DOCTRINE : CONTENT_DOCTRINE],
+    ["system", input.rows[0]?.daniels ? DANIELS_CONTENT_DOCTRINE : input.race.distance === "HM" ? HM_CONTENT_DOCTRINE : CONTENT_DOCTRINE],
     ["user", user],
   ];
 }
@@ -325,3 +337,6 @@ M类表示半马专项，按该周specific_pace_s_per_km开课，单次专项累
 LR以E为主，≤24km，独立减量周≤15km。含专项段的LR计入周质量配额。
 赛周比赛课有且仅一节M，主体21097.5米按goal_pace_s_per_km±5s，无热身放松。赛周无LR，其它课全在比赛日前。budget_hint无激活时允许只有比赛，质量配额为1。有激活时至多一节2-4km专项主段，并保留热身放松。减量降低体积。
 每节结构课purpose说明训练作用。`;
+
+const DANIELS_CONTENT_DOCTRINE =
+  "按固定阶段生成 weeks 课包，不改变周次或角色。分期遵循丹尼尔斯图10-2。逐周严格遵循 quality_sessions、quality_family、budget_hint 和可用日。基础期和0质量课周仅 E 与轻松长距离，可选少量 ST。第二阶段首要质量课必须 R 重复跑，充分恢复，次课可 R 或 T。第三阶段首要质量课必须 I 间歇，次课可 T/R/I。第四阶段以 T 与比赛专项为主，允许纯有氧长跑。全马专项用 M，半马专项用当周半马配速的 M 标记。比赛周比赛计一次质量课，配额1时不加激活课，赛后不排课，比赛距离与配速精确对应目标赛事。尊重当周能力和课量预算。比赛课用 M 类型单段 work，全马 42195 米，半马 21097.5 米，目标配速±5秒，不加热身放松。其他质量课含 E 热身和放松，重复段间恢复。每周按 week_no 与 courses 输出，轻松跑用 type=E 与 band、strides，结构课用 type、name、purpose、note、blocks。结构课用窄带配速，遵守质量课间隔和负荷上限。不额外添加质量课。不设减量期。调整指令仅调整可改的课程，保留历史。";

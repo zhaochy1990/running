@@ -66,6 +66,8 @@ const activity = z.object({
   descentM: nullableNumber,
   strideDose: nullableNumber,
   strideSessionClass: nullableText,
+  strideSessionSubtype: nullableText.exactOptional(),
+  strideHasRitWork: z.boolean().exactOptional(),
   temperature: nullableNumber,
   humidity: nullableNumber,
   feelsLike: nullableNumber,
