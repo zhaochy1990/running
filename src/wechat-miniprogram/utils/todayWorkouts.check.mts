@@ -65,6 +65,14 @@ for (let i = 0; i < 4; i++) {
   assert.ok(bars[9 + i * 2].pct > bars[10 + i * 2].pct);
 }
 
+const recovery = session('recovery', {
+  spec: { name: '恢复慢跑', date: day, note: null, blocks: [
+    { repeat: 1, steps: [{ ...runStep('recovery', 400, 360), rest: { kind: 'time_s', value: 60 } }] },
+  ] },
+});
+const recoveryBars = plan.buildDayView(null, [recovery], day).workouts[0].intensityBars;
+assert.deepEqual(recoveryBars.map(b => [b.weight, b.pct]), [[144, 45], [60, 0]]);
+
 const rows = [
   session('note', { kind: 'note' }),
   session('easy-run', { session_index: 0 }),

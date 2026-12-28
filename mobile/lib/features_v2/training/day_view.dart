@@ -14,7 +14,8 @@ class ViewStat {
 }
 
 class ViewIntensityBar {
-  const ViewIntensityBar({required this.pct, required this.dim});
+  const ViewIntensityBar({required this.pct, required this.dim, required this.seconds});
+  final int seconds;
   final int pct; // 0-100，相对图表容器高度
   final bool dim; // 首段淡化（设计稿首段 60% 透明度）
 }
@@ -242,29 +243,44 @@ TodayNutritionView? _buildNutritionView(PlannedNutrition? nutrition) {
 
 // ── 强度柱状图启发式（对齐小程序 deriveIntensityBars）────────────────────────
 
-/// 由跑课 blocks 生成强度柱（0-100 高度）。warmup/recovery/cooldown/rest 给
-/// 固定低强度，work 段按目标心率/配速映射到 60-95。首段淡化。最多 12 根。
 List<ViewIntensityBar> _deriveIntensityBars(List<WorkoutBlock> blocks) {
-  final raw = <int>[];
+  final bars = <ViewIntensityBar>[];
   for (final block in blocks) {
     for (var r = 0; r < (block.repeat < 1 ? 1 : block.repeat); r++) {
       for (final step in block.steps) {
-        raw.add(_stepIntensity(step));
+        final value = step.duration.value ?? 0;
+        final target = step.target;
+        final pace = target.kind == 'pace_s_km' && target.low != null && target.high != null
+            ? (target.low! + target.high!) / 2
+            : 330;
+        final seconds = switch (step.duration.kind) {
+          'time_s' => value,
+          'distance_m' => value * pace / 1000,
+          _ => 300,
+        };
+        bars.add(ViewIntensityBar(
+          pct: _stepIntensity(step),
+          dim: bars.isEmpty,
+          seconds: seconds > 0 ? seconds.ceil() : 300,
+        ));
+        final rest = step.rest;
+        if (rest != null) {
+          bars.add(ViewIntensityBar(
+            pct: 0,
+            dim: false,
+            seconds: rest.kind == 'time_s' && (rest.value ?? 0) > 0 ? rest.value!.ceil() : 90,
+          ));
+        }
       }
     }
   }
-  if (raw.isEmpty) return const [];
-  final sampled = raw.length > 12 ? _sampleEvenly(raw, 12) : raw;
-  return [
-    for (var i = 0; i < sampled.length; i++)
-      ViewIntensityBar(pct: sampled[i], dim: i == 0),
-  ];
+  return bars;
 }
 
 int _stepIntensity(WorkoutStep step) {
   switch (step.stepKind) {
     case 'rest':
-      return 10;
+      return 0;
     case 'cooldown':
       return 25;
     case 'warmup':
@@ -286,17 +302,11 @@ int _stepIntensity(WorkoutStep step) {
   if (target.kind == 'pace_s_km') {
     final low = (target.low ?? target.high)?.toInt(); // 更快 = 更小秒值 = 更高强度
     if (low == null) return 75;
+    if (low <= 210) return 100;
     if (low <= 240) return 95;
     if (low <= 300) return 85;
     if (low <= 360) return 75;
     return 65;
   }
   return 75;
-}
-
-List<int> _sampleEvenly(List<int> arr, int count) {
-  return [
-    for (var i = 0; i < count; i++)
-      arr[((i * (arr.length - 1)) / (count - 1)).round()],
-  ];
 }

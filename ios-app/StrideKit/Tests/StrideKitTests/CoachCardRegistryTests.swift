@@ -109,6 +109,19 @@ import Testing
         #expect(view.inlineBody)
     }
 
+    @Test func customWorkoutShowsAllRepeatedGroups() throws {
+        let block = #"{"repeat":4,"steps":[{"step_kind":"work","duration":{"kind":"distance_m","value":400},"rest":{"kind":"time_s","value":60}}]}"#
+        let blocks = Array(repeating: block, count: 7).joined(separator: ",")
+        let payload = customWorkoutPayload.replacingOccurrences(
+            of: #""blocks":[{"kind":"warmup","minutes":10}]"#,
+            with: #""name":"间歇","date":"2026-10-28","blocks":[\#(blocks)]"#
+        )
+        let view = try #require(CoachCardRegistry.build(wire(type: "custom-workout", payload: payload), target: nil))
+        let groups = view.subtitle.split(separator: "\n").dropFirst()
+        #expect(groups.count == 7)
+        #expect(groups.allSatisfy { $0.contains("4组 ×") && $0.contains("400") && $0.contains("休息") })
+    }
+
     @Test func customWorkoutReissueCard() throws {
         var payload = customWorkoutPayload
         payload.removeLast() // }

@@ -236,13 +236,16 @@ public struct TrainingHomeView: View {
             // 柱宽 = 段估时占比（时间轴：休息空档同占权重，严格比例不钳制）。
             GeometryReader { geo in
                 let totalWeight = max(workout.intensityBars.reduce(0) { $0 + $1.weight }, 0.001)
-                HStack(alignment: .bottom, spacing: 2) {
+                let gaps = CGFloat(max(0, workout.intensityBars.count - 1))
+                let spacing = min(2, geo.size.width * 0.2 / max(1, gaps))
+                let barWidth = geo.size.width - spacing * gaps
+                HStack(alignment: .bottom, spacing: spacing) {
                     ForEach(Array(workout.intensityBars.enumerated()), id: \.offset) { _, bar in
                         RoundedRectangle(cornerRadius: 1.5)
                             .fill(app.theme.current.accent)
                             .opacity(bar.dim ? 0.6 : 1)
-                            .frame(height: max(2, 44 * bar.pct / 100))
-                            .frame(width: max(2, geo.size.width * bar.weight / totalWeight), alignment: .bottom)
+                            .frame(height: 44 * bar.pct / 100)
+                            .frame(width: barWidth * bar.weight / totalWeight, alignment: .bottom)
                     }
                 }
                 .frame(width: geo.size.width, height: 44, alignment: .bottom)

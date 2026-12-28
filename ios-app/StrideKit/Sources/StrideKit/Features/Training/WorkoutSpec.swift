@@ -200,7 +200,7 @@ public func fallbackPace(of blocks: [WorkoutBlock]) -> Double {
     return count > 0 ? sum / Double(count) : defaultPaceSKm
 }
 
-/// 整课估时（秒，全量求和不受柱状图采样影响）：落库 total_duration_s 缺失时
+/// 整课估时（秒）：落库 total_duration_s 缺失时
 /// 的展示兜底（配速中值折算，10-20 拍板）。课表详情页复用同一口径。
 public func estimateWorkoutSeconds(blocks: [WorkoutBlock]) -> Double {
     let pace = fallbackPace(of: blocks)
@@ -254,7 +254,7 @@ func piecewise(_ x: Double, anchors: [(Double, Double)]) -> Double {
 }
 
 /// 跑课 blocks → 强度柱状图（高度=强度 0-100、宽度=段估时占比、work 分数跨度
-/// ≥3 时课内归一到 [55,95]、休息零高度占位、首段淡化、>16 柱均匀采样）。
+/// ≥3 时课内归一到 [55,95]、休息零高度占位、首段淡化）。
 public func deriveIntensityBars(blocks: [WorkoutBlock]) -> [IntensityBar] {
     struct Entry {
         var pct: Double?
@@ -269,7 +269,9 @@ public func deriveIntensityBars(blocks: [WorkoutBlock]) -> [IntensityBar] {
         for _ in 0..<max(1, block.repeatCount) {
             for step in block.steps {
                 switch step.stepKind {
-                case .rest, .recovery:
+                case .recovery:
+                    raw.append(Entry(pct: 45, weight: estimateStepSeconds(step: step, fallbackPace: pace), fixed: true))
+                case .rest:
                     raw.append(Entry(pct: nil, weight: estimateStepSeconds(step: step, fallbackPace: pace), fixed: false))
                 case .warmup:
                     raw.append(Entry(pct: 35, weight: estimateStepSeconds(step: step, fallbackPace: pace), fixed: true))
@@ -294,21 +296,12 @@ public func deriveIntensityBars(blocks: [WorkoutBlock]) -> [IntensityBar] {
         return clampPct(55 + ((s - lo) / (hi - lo)) * 40)
     }
 
-    let sampled = raw.count > 16 ? sampleEvenly(raw, count: 16) : raw
-    return sampled.enumerated().map { i, e in
+    return raw.enumerated().map { i, e in
         IntensityBar(
             pct: e.pct == nil ? 0 : (e.fixed ? clampPct(e.pct!) : normalize(e.pct!)),
             weight: e.weight,
             dim: i == 0
         )
-    }
-}
-
-func sampleEvenly<T>(_ arr: [T], count: Int) -> [T] {
-    guard count > 1, arr.count > 1 else { return arr }
-    return (0..<count).map { i in
-        let ratio = Double(i) * Double(arr.count - 1) / Double(count - 1)
-        return arr[Int(ratio.rounded())]
     }
 }
 

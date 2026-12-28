@@ -609,9 +609,11 @@ class _WorkoutCard extends StatelessWidget {
                 children: [
                   for (final bar in workout.intensityBars)
                     Expanded(
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 1.5),
+                      flex: bar.seconds,
+                      child: Align(
+                        alignment: Alignment.bottomCenter,
                         child: FractionallySizedBox(
+                          widthFactor: 0.88,
                           heightFactor: bar.pct / 100,
                           alignment: Alignment.bottomCenter,
                           child: Container(

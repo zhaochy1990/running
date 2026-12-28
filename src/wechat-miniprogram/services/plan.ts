@@ -324,20 +324,19 @@ function deriveIntensityBars(
   for (const block of blocks) {
     for (let r = 0; r < Math.max(1, block.repeat); r++) {
       for (const step of block.steps) {
-        if (step.step_kind === 'rest' || step.step_kind === 'recovery') {
+        if (step.step_kind === 'rest') {
           raw.push({ pct: null, weight: estimateStepSeconds(step, fallbackPace) });
-          continue;
-        }
-        if (step.step_kind === 'warmup' || step.step_kind === 'cooldown') {
+        } else if (step.step_kind === 'warmup' || step.step_kind === 'cooldown' || step.step_kind === 'recovery') {
           raw.push({
-            pct: step.step_kind === 'warmup' ? 35 : 25,
+            pct: { warmup: 35, cooldown: 25, recovery: 45 }[step.step_kind],
             weight: estimateStepSeconds(step, fallbackPace),
             fixed: true,
           });
-          continue;
+        } else {
+          const pct = stepIntensity(step);
+          workScores.push(pct);
+          raw.push({ pct, weight: estimateStepSeconds(step, fallbackPace) });
         }
-        workScores.push(stepIntensity(step));
-        raw.push({ pct: stepIntensity(step), weight: estimateStepSeconds(step, fallbackPace) });
         if (step.rest) raw.push({ pct: null, weight: estimateRestSeconds(step.rest) });
       }
     }
@@ -385,7 +384,7 @@ function estimateRestSeconds(rest: WorkoutStepRest): number {
   return NON_TIME_REST_DEFAULT_S;
 }
 
-/** 整课估时（秒，全量求和不受柱状图采样影响）：落库 total_duration_s 缺失时
+/** 整课估时（秒）：落库 total_duration_s 缺失时
  * 的展示兜底（配速中值折算，10-20 用户拍板）。课表详情页复用同一口径。 */
 export function estimateWorkoutSeconds(
   blocks: Array<{ steps: WorkoutStep[]; repeat: number }>,

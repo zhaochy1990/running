@@ -839,13 +839,13 @@ function customWorkoutSegmentNotes(card: CustomWorkoutCard): string[] | undefine
   const multiSegment = blocks.length > 1 || blocks.some((block) => (block.repeat ?? 1) > 1 || (Array.isArray(block.steps) && block.steps.length > 1));
   if (!multiSegment) return undefined;
   const lines: string[] = [];
-  for (const block of blocks.slice(0, 6)) {
+  for (const block of blocks) {
     const steps = Array.isArray(block.steps) ? block.steps : [];
     const repeat = typeof block.repeat === 'number' && block.repeat > 1 ? block.repeat : 1;
     const stepTexts = steps
       .map((step) => {
-        const prefix = steps.length === 1 && repeat === 1 && step.step_kind && step.step_kind !== 'work' ? `${STEP_KIND_LABELS[step.step_kind] ?? ''}：` : '';
-        const dur = formatWorkoutDuration(step.duration);
+        const prefix = step.step_kind && step.step_kind !== 'work' ? `${STEP_KIND_LABELS[step.step_kind] ?? ''}：` : '';
+        const dur = step.duration?.kind === 'open' ? '不定时长' : formatWorkoutDuration(step.duration);
         const tgt = formatWorkoutTarget(step.target);
         const rest = formatWorkoutRest(step.rest);
         const core = [dur, tgt ? `@ ${tgt}` : ''].filter(Boolean).join(' ');
@@ -854,7 +854,9 @@ function customWorkoutSegmentNotes(card: CustomWorkoutCard): string[] | undefine
       })
       .filter(Boolean);
     if (stepTexts.length > 0) {
-      lines.push(repeat > 1 ? `${repeat}组 × ${stepTexts.join(' + ')}` : stepTexts.join(' + '));
+      const text = stepTexts.join(' + ');
+      const group = stepTexts.length > 1 ? `（${text}）` : text;
+      lines.push(repeat > 1 ? `${repeat}组 × ${group}` : text);
     }
   }
   return lines.length > 0 ? lines : undefined;

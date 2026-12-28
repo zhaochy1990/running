@@ -33,7 +33,7 @@
   </view>
 
   <view wx:if="{{notes.length > 0}}" class="ccs-notes">
-    <text wx:for="{{notes}}" wx:key="*this" class="ccs-note">· {{item}}</text>
+    <text wx:for="{{notes}}" wx:key="index" class="ccs-note">· {{item}}</text>
   </view>
 
   <view wx:if="{{buttonText || secondaryButtonText}}" class="ccs-actions {{stackedActions ? 'ccs-actions--stacked' : ''}}">

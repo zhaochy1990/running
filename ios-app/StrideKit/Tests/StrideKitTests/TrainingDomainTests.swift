@@ -116,12 +116,19 @@ private func blocks(_ items: [(steps: [WorkoutStep], repeatCount: Int)]) -> [Wor
         #expect(abs(bars[2].weight - 90) < 0.001)
     }
 
-    @Test func moreThanSixteenBarsSampleEvenly() {
+    @Test func recoveryJogIsVisibleBeforeRest() {
+        let recovery = step(.recovery, durationKind: "time_s", durationValue: 144,
+                            rest: WorkoutStepRest(kind: "time_s", value: 60))
+        let bars = deriveIntensityBars(blocks: blocks([([recovery], 1)]))
+        #expect(bars.map(\.pct) == [45, 0])
+    }
+
+    @Test func longWorkoutPreservesEveryStepInOrder() {
         let steps = (0..<20).map { i in
             step(.work, durationKind: "time_s", durationValue: Double(60 + i), target: paceTarget(300, 330))
         }
         let bars = deriveIntensityBars(blocks: blocks([(steps, 1)]))
-        #expect(bars.count == 16)
+        #expect(bars.map(\.weight) == (60..<80).map { Double($0) })
     }
 
     @Test func stepIntensityPaceAnchors() {
