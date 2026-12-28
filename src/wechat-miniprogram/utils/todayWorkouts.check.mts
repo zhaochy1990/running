@@ -4,7 +4,7 @@ import { mock } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import * as plan from '../services/plan.ts';
-import type { PlanSessionRow, TodayWorkoutView } from '../types/plan.ts';
+import type { PlanSessionRow, TodayWorkoutView, WorkoutStep } from '../types/plan.ts';
 import * as dates from './date.ts';
 import * as format from './format.ts';
 
@@ -35,6 +35,36 @@ const session = (workoutId: string, patch: Partial<PlanSessionRow> = {}): PlanSe
   save_token: null,
   ...patch,
 });
+const runStep = (step_kind: WorkoutStep['step_kind'], meters: number, pace: number): WorkoutStep => ({
+  step_kind,
+  duration: { kind: 'distance_m', value: meters },
+  target: { kind: 'pace_s_km', low: pace, high: pace },
+  note: null,
+});
+const mixed = session('mixed', {
+  source: 'custom',
+  spec: {
+    name: '4×1.6km T + 4×(400m R+400m慢跑)', date: day, note: null,
+    blocks: [
+      { repeat: 1, steps: [runStep('warmup', 3200, 305)] },
+      { repeat: 4, steps: [runStep('work', 1600, 240), {
+        step_kind: 'rest', duration: { kind: 'time_s', value: 60 },
+        target: { kind: 'open', low: null, high: null }, note: null,
+      }] },
+      { repeat: 4, steps: [runStep('work', 400, 205), runStep('work', 400, 420)] },
+      { repeat: 1, steps: [runStep('cooldown', 1600, 305)] },
+    ],
+  },
+});
+const bars = plan.buildDayView(null, [mixed], day).workouts[0].intensityBars;
+assert.deepEqual(bars.map(b => b.weight), [
+  976, 384, 60, 384, 60, 384, 60, 384, 60, 82, 168, 82, 168, 82, 168, 82, 168, 488,
+]);
+for (let i = 0; i < 4; i++) {
+  assert.equal(bars[2 + i * 2].pct, 0);
+  assert.ok(bars[9 + i * 2].pct > bars[10 + i * 2].pct);
+}
+
 const rows = [
   session('note', { kind: 'note' }),
   session('easy-run', { session_index: 0 }),
