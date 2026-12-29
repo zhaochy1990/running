@@ -6,6 +6,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { RunnerSnapshot } from "@stride/coach-agent";
 import { addDays, weekFolder } from "@stride/contract";
@@ -217,7 +218,7 @@ test("CLI malformed private JSON never prints source text", async (t) => {
   const path = join(root, "invalid.json");
   await writeFile(path, '{"synthetic-sensitive-history":oops}');
   const cli = new URL("../../../scripts/import-first-batch.mjs", import.meta.url);
-  await assert.rejects(promisify(execFile)(process.execPath, [cli.pathname, "--check", path]), (error: unknown) => {
+  await assert.rejects(promisify(execFile)(process.execPath, [fileURLToPath(cli), "--check", path]), (error: unknown) => {
     const stderr = (error as { stderr: string }).stderr;
     assert.match(stderr, /invalid JSON/);
     assert.doesNotMatch(stderr, /synthetic-sensitive-history/);

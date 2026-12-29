@@ -44,6 +44,7 @@ func historicalDisplayPhases(doc map[string]any, totalWeeks int) ([]map[string]a
 	for _, week := range skeletonWeeks {
 		weeksByIndex[asInt(week["week"])] = week
 	}
+	modern := asString(policy["periodization_version"]) == "daniels_10_2_v1"
 	sort.Slice(policyPhases, func(i, j int) bool {
 		return asInt(policyPhases[i]["start_week"]) < asInt(policyPhases[j]["start_week"])
 	})
@@ -51,6 +52,9 @@ func historicalDisplayPhases(doc map[string]any, totalWeeks int) ([]map[string]a
 	var principles []string
 	addPhase := func(id string, start, end int, focus string) {
 		name := displayPhaseLabels[id].name
+		if modern && id == "early_quality" {
+			name = "第二阶段·初级质量期"
+		}
 		phases = append(phases, map[string]any{"id": id, "name": name, "start_week": start, "end_week": end, "focus": focus})
 		principles = append(principles, displayPhasePrinciple(name, start, end, focus))
 	}
@@ -71,16 +75,16 @@ func historicalDisplayPhases(doc map[string]any, totalWeeks int) ([]map[string]a
 				return nil, nil
 			}
 			taperRole, validRole := displayTaperRoles[asString(week["role"])]
-			if !validRole {
+			if !validRole || (modern && (asString(week["role"]) == "taper" || (asString(week["role"]) == "race") != (index == totalWeeks))) {
 				return nil, nil
 			}
-			if taperStart == 0 && id == "final_quality" && taperRole {
+			if !modern && taperStart == 0 && id == "final_quality" && taperRole {
 				taperStart = index
 			}
 		}
 		oldPhasePrinciples[fmt.Sprintf("%s（W%d-W%d）：%s", asString(phase["name"]), start, end, goal)] = true
 		focus := goal
-		if label.focus != "" {
+		if !modern && label.focus != "" {
 			focus = label.focus
 		}
 		if taperStart == 0 {
@@ -113,6 +117,9 @@ func historicalDisplayPhases(doc map[string]any, totalWeeks int) ([]map[string]a
 }
 
 func parseDisplayPhases(raw any, totalWeeks int) []map[string]any {
+	if phases, ok := raw.([]map[string]any); ok && validDisplayPhasePartition(phases, totalWeeks) {
+		return phases
+	}
 	entries, ok := raw.([]any)
 	if !ok {
 		return nil
@@ -125,7 +132,7 @@ func parseDisplayPhases(raw any, totalWeeks int) []map[string]any {
 }
 
 func validDisplayPhasePartition(phases []map[string]any, totalWeeks int) bool {
-	if len(phases) == 0 || asString(phases[len(phases)-1]["id"]) != "taper" {
+	if len(phases) == 0 {
 		return false
 	}
 	nextWeek := 1
@@ -135,7 +142,7 @@ func validDisplayPhasePartition(phases []map[string]any, totalWeeks int) bool {
 		label, known := displayPhaseLabels[id]
 		start, _ := asFloat(phase["start_week"])
 		end, _ := asFloat(phase["end_week"])
-		if !known || label.order <= previousOrder || asString(phase["name"]) != label.name || asString(phase["focus"]) == "" ||
+		if !known || label.order <= previousOrder || (asString(phase["name"]) != label.name && !(id == "early_quality" && asString(phase["name"]) == "第二阶段·初级质量期")) || asString(phase["focus"]) == "" ||
 			start != float64(nextWeek) || end < start || end > float64(totalWeeks) || end != float64(int(end)) {
 			return false
 		}
@@ -163,13 +170,51 @@ func displayPhaseIDForWeek(phases []map[string]any, week int) string {
 }
 
 func validateDisplayPhaseReferences(content map[string]any, totalWeeks int) error {
+	policy, _ := content["policy"].(map[string]any)
+	version, modern := policy["periodization_version"]
+	_, hasLimit := policy["limit_to_easy"]
+	if (modern && version != "daniels_10_2_v1") || (!modern && hasLimit) {
+		return errors.New("invalid periodization version")
+	}
 	raw, present := content["display_phases"]
-	if !present {
+	if !present && !modern {
 		return nil
 	}
 	phases := parseDisplayPhases(raw, totalWeeks)
 	if len(phases) == 0 {
-		return errors.New("display phases must cover all plan weeks in order and end with the taper phase")
+		return errors.New("display phases must cover all plan weeks in order")
+	}
+	if modern {
+		_, hasTaper := policy["taper_weeks"]
+		if _, ok := policy["limit_to_easy"].(bool); !ok || hasTaper {
+			return errors.New("Daniels policy requires limit_to_easy and excludes taper_weeks")
+		}
+		intervals, _ := policy["phases"].([]any)
+		if len(intervals) != len(phases) {
+			return errors.New("display phases must match Daniels policy")
+		}
+		for i, p := range phases {
+			interval, _ := intervals[i].(map[string]any)
+			start, _ := asFloat(interval["start_week"])
+			end, _ := asFloat(interval["end_week"])
+			if p["id"] == "taper" || p["id"] != interval["canonical"] || start != float64(asInt(p["start_week"])) || end != float64(asInt(p["end_week"])) || asString(interval["training_goal"]) == "" {
+				return errors.New("display phases must match Daniels policy")
+			}
+		}
+		skeleton, _ := content["skeleton"].(map[string]any)
+		weeks, _ := skeleton["weeks"].([]any)
+		if len(weeks) != totalWeeks {
+			return errors.New("Daniels skeleton must cover all weeks")
+		}
+		for i, raw := range weeks {
+			week, _ := raw.(map[string]any)
+			index, _ := asFloat(week["week"])
+			role := asString(week["role"])
+			_, valid := displayTaperRoles[role]
+			if index != float64(i+1) || asString(week["canonical"]) != displayPhaseIDForWeek(phases, i+1) || !valid || role == "taper" || (role == "race") != (i+1 == totalWeeks) {
+				return fmt.Errorf("invalid Daniels skeleton week %d", i+1)
+			}
+		}
 	}
 	for _, key := range []string{"weeks", "weekly_docs"} {
 		for _, week := range toMapSlice(content[key]) {

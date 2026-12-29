@@ -90,7 +90,7 @@ function packSnapshot(): SkillSnapshot {
   };
 }
 
-const activityRow = gatewayActivityRow("label-a", athlete, { avgHr: 158 });
+const activityRow = gatewayActivityRow("label-a", athlete, { avgHr: 158, strideSessionSubtype: "mixed", strideHasRitWork: true });
 
 test("a pack-declared read runs at the pack's pinned version, is tagged with the pack and lands in the turn's evidence", async () => {
   const requests: Record<string, unknown>[] = [];
@@ -124,6 +124,8 @@ test("a pack-declared read runs at the pack's pinned version, is tagged with the
       const detail = await provider.getActivityDetail(athlete, "label-a");
       assert.ok(detail);
       assert.equal(detail.shanghaiDay, "2026-12-06");
+      assert.equal(detail.strideSessionSubtype, "mixed");
+      assert.equal(detail.strideHasRitWork, true);
       await assert.rejects(provider.getActivityDetail(athlete, "broken"), /upstream_error/);
     }),
   );

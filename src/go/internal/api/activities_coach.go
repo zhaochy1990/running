@@ -31,6 +31,8 @@ type coachActivityDTO struct {
 	DescentM              *float64        `json:"descentM"`
 	StrideDose            *float64        `json:"strideDose"`
 	StrideSessionClass    *string         `json:"strideSessionClass"`
+	StrideSessionSubtype  *string         `json:"strideSessionSubtype"`
+	StrideHasRITWork      *bool           `json:"strideHasRitWork,omitempty"`
 	Temperature           *float64        `json:"temperature"`
 	Humidity              *float64        `json:"humidity"`
 	FeelsLike             *float64        `json:"feelsLike"`
@@ -124,6 +126,8 @@ func toCoachActivitySummary(a *storage.Activity, load *storage.ActivityTrainingL
 	if load != nil {
 		result.StrideDose = load.TrainingDose
 		result.StrideSessionClass = load.SessionClass
+		result.StrideSessionSubtype = load.SessionSubtype
+		result.StrideHasRITWork = load.HasRITWork
 	}
 	if a.Pauses != nil && json.Valid([]byte(*a.Pauses)) {
 		result.Pauses = json.RawMessage(*a.Pauses)

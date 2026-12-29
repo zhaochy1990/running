@@ -4,8 +4,8 @@ import { test } from "node:test";
 import {
   addDays,
   buildDisplayPhases,
-  displayPhaseAtWeek,
   type DisplayPhase,
+  displayPhaseAtWeek,
   type LoadPlan,
   type LoadRole,
   MasterPlanGraphRequest,
@@ -209,9 +209,16 @@ test("the generation graph carries the same stage boundaries into the plan and w
   const { plan, skeleton, weekly_docs } = outcome.artifact;
   const phases = plan.display_phases;
   assert.ok(phases);
-  assert.equal(phases.at(-1)?.name, "赛前减量期");
-  assert.equal(phases.at(-1)?.start_week, skeleton.weeks.find((week) => week.role === "taper" || week.role === "race")?.week);
-  assert.equal(plan.weeks.at(-1)?.display_phase_id, "taper");
+  assert.deepEqual(
+    phases.map((p) => [p.id, p.start_week, p.end_week]),
+    [
+      ["foundation", 1, 3],
+      ["final_quality", 4, 6],
+    ],
+  );
+  assert.equal(plan.weeks.at(-1)?.display_phase_id, "final_quality");
+  assert.equal(skeleton.weeks.at(-1)?.role, "race");
+  assert.ok(!("taper_weeks" in outcome.artifact.policy));
   assert.deepEqual(
     plan.weeks.map((week) => week.target_weekly_km_low),
     skeleton.weeks.map((week) => week.km),
@@ -223,7 +230,20 @@ test("the generation graph carries the same stage boundaries into the plan and w
   const candidate = masterPlanToContent(plan, "11111111-2222-3333-4444-555555555555");
   assert.deepEqual(candidate.display_phases, phases);
   assert.ok(Array.isArray(candidate.weeks));
-  assert.equal(candidate.weeks.at(-1)?.display_phase_id, "taper");
+  assert.equal(candidate.weeks.at(-1)?.display_phase_id, "final_quality");
+  for (const n of [7, 8, 31]) {
+    const longer = { ...request, goals: [{ ...request.goals[0]!, race_date: addDays("2026-11-16", 7 * n - 1) }] };
+    const { outcome: result } = await graph.invoke({ request: longer }, { context: { userId: "athlete-344", generationId: "length-" + n } });
+    if (n > 30) {
+      assert.equal(result.decision, "multi_cycle_required", JSON.stringify(result));
+      assert.equal(result.artifact.reason, "season_too_long");
+      continue;
+    }
+    assert.equal(result.decision, "completed", JSON.stringify(result));
+    assert.equal(result.artifact.weekly_docs?.length, 3);
+    assert.equal(result.artifact.plan.weeks.length, n);
+    assert.equal(result.artifact.plan.display_phases?.[1]?.id, "early_quality");
+  }
 });
 
 test("display phases use the first taper week in calendar order", () => {

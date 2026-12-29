@@ -163,6 +163,8 @@ export interface Activity {
   strideDose: number | null;
   /** STRIDE-computed session classification; never a vendor training label. */
   strideSessionClass: string | null;
+  strideSessionSubtype?: string | null;
+  strideHasRitWork?: boolean;
   temperature: number | null;
   humidity: number | null;
   feelsLike: number | null;

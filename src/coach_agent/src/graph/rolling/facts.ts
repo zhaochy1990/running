@@ -214,7 +214,7 @@ export function cannotCompleteWeek(
   if (!remaining.length || new Set(runs.map((a) => a.shanghaiDay)).size >= maxDays) return true;
   const classes = runs.map((a) => normalizeSessionClass(a.strideSessionClass));
   if (classes.some((c) => c == null || !["easy", "recovery", "strides", ...QUALITY_SESSION_CLASSES].includes(c))) return false;
-  if (!remaining.includes(6)) return true;
+  if (week.lr != null && !remaining.includes(6)) return true;
   if (addDays(mondayOnOrBefore(day), 5) === day) {
     const sat = runs.filter((a) => a.shanghaiDay === day);
     if (sat.some((a) => !["easy", "recovery"].includes(a.strideSessionClass ?? "")) || sat.reduce((n, a) => n + (a.distanceM ?? 0), 0) > 8100) return true;

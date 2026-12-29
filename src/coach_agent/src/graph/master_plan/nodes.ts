@@ -54,17 +54,18 @@ import {
 import type { GoalAssessmentModel } from "./goalAssessment/GoalAssessmentModel.js";
 import { infrastructureFailure, logger, logSwallowedFailure, modelFailure, qualityFailure } from "./nodes/shared.js";
 import { danielsAudit } from "./phasing/content/danielsAudit.js";
-import { buildProvenSessions, type ContentGeneratorInput, type ContentWeekRow, QUALITY_FAMILY_OF } from "./phasing/content/doctrine.js";
+import { buildProvenSessions, type ContentGeneratorInput, type ContentWeekRow, qualityFamilyFor } from "./phasing/content/doctrine.js";
 import { type ContentModel, generateWeekContent, type ScheduledOutcome } from "./phasing/content/generate.js";
 import { projectZones } from "./phasing/content/project.js";
 import { schedulingAvailabilityOf } from "./phasing/content/schedule/availability.js";
 import { boundaryBefore } from "./phasing/content/schedule/boundary.js";
 import { factsOfDays } from "./phasing/content/schedule/distribution.js";
-import { buildPhaseEvidence, type PhaseEvidence, type PhasingActivityInput } from "./phasing/evidence.js";
+import { buildPhaseEvidence, lastRaceForRecovery, type PhaseEvidence, type PhasingActivityInput } from "./phasing/evidence.js";
 import type { GateCheck } from "./phasing/gates.js";
 import { generatePhaseDivisionIntent, type PhasingModel } from "./phasing/generate.js";
 import { buildWeeklySeries, habitualBaseline } from "./phasing/load/baseline.js";
 import { buildLoadPlan } from "./phasing/load/expand.js";
+import { MAX_SEASON_WEEKS, postRaceRecoveryGate } from "./phasing/periodization.js";
 import { halfMarathonTrainingPace, runwayWeeks as raceRunwayWeeks } from "./phasing/racePolicy.js";
 import { longRunMaxKmOfZone } from "./phasing/sessionCaps.js";
 import { buildV2Snapshot } from "./v2Snapshot.js";
@@ -179,6 +180,22 @@ export class MasterPlanNodes {
       };
     }
 
+    const goal = aGoalOf(request);
+    const runwayWeeks = raceRunwayWeeks(planningStartDate(asOf), goal.race_date, goal.distance, true);
+    if (runwayWeeks - Number(postRaceRecoveryGate(lastRaceForRecovery(snapshot, asOf), runwayWeeks)) > MAX_SEASON_WEEKS) {
+      return {
+        outcome: MasterPlanGraphOutcomeSchema.parse({
+          decision: "multi_cycle_required",
+          request_id: request.request_id,
+          generation_id: context.generationId,
+          artifact: {
+            type: "multi_cycle_path",
+            reason: "season_too_long",
+            cycles: ["有效备赛时间超过 30 周，建议划分为两个周期。请先确定第一周期的阶段目标和日期。", "第二周期以当前目标比赛为终点。"],
+          },
+        }),
+      };
+    }
     const facts = deriveAssessmentFacts(snapshot, request);
     const volume = facts.facts.find((fact) => fact.fact_id === "volume.recent_weekly_km")?.value;
     const frequency = facts.facts.find((fact) => fact.fact_id === "frequency.recent_run_days_per_week")?.value;
@@ -272,6 +289,10 @@ export class MasterPlanNodes {
         },
         asOfOf(request),
       );
+      if (request.injury_declarations.some((i) => i.kind === "current") && phaseEvidence.recent_training) {
+        phaseEvidence.recent_training.foundation_credit = false;
+        phaseEvidence.recent_training.early_quality_credit = false;
+      }
       if (phaseEvidence.current_capability.vdot === null) return { outcome: qualityFailure(request, context, "no_current_capability_vdot") };
       logger.info("L1, 用户的训练画像生成完毕, request %s: %s", request.request_id, JSON.stringify(phaseEvidence));
       return { evidence: phaseEvidence };
@@ -287,7 +308,7 @@ export class MasterPlanNodes {
     const { request, context, evidence } = requiredWithEvidence(state);
     const monday = planningStartDate(asOfOf(request));
     const goal = aGoalOf(request);
-    const runwayWeeks = raceRunwayWeeks(monday, goal.race_date, goal.distance);
+    const runwayWeeks = raceRunwayWeeks(monday, goal.race_date, goal.distance, true);
     if (runwayWeeks < MIN_RUNWAY_WEEKS) return { outcome: qualityFailure(request, context, `runway_too_short:${runwayWeeks}w`) };
     try {
       const outcome = await generatePhaseDivisionIntent({ evidence, runwayWeeks, raceDate: goal.race_date }, this.dependencies.phasingModel);
@@ -304,13 +325,14 @@ export class MasterPlanNodes {
     const { request, context, policy, activities } = requiredWithPolicy(state);
     const monday = planningStartDate(asOfOf(request));
     const goal = aGoalOf(request);
-    const runwayWeeks = raceRunwayWeeks(monday, goal.race_date, goal.distance);
+    const runwayWeeks = raceRunwayWeeks(monday, goal.race_date, goal.distance, true);
     try {
       const projection = projectZones(state.evidence!.current_capability.vdot!, parseHms(goal.target_time!)!, RACE_DISTANCES_M[goal.distance], runwayWeeks);
       const raceEasyBand = projection.weeks.at(-1)!.zones.easy!;
       const raceEasyPaceSKm = (raceEasyBand[0]! + raceEasyBand[1]!) / 2;
       const series = buildWeeklySeries(activities, asOfOf(request));
       const skeleton = buildLoadPlan({
+        availability: schedulingAvailabilityOf(masterPlanAvailabilityDetail(request.availability)),
         intent: policy,
         distance: goal.distance,
         raceDate: goal.race_date,
@@ -340,7 +362,7 @@ export class MasterPlanNodes {
     const asOfDay = asOfOf(request);
     const monday = planningStartDate(asOfDay);
     const goal = aGoalOf(request);
-    const runwayWeeks = raceRunwayWeeks(monday, goal.race_date, goal.distance);
+    const runwayWeeks = raceRunwayWeeks(monday, goal.race_date, goal.distance, true);
     const vdot = evidence.current_capability.vdot;
     if (vdot === null) return { outcome: qualityFailure(request, context, "no_current_capability_vdot") };
     const targetSec = parseHms(goal.target_time!);
@@ -355,10 +377,11 @@ export class MasterPlanNodes {
           week: week.week,
           phase: week.canonical,
           role: week.role,
+          daniels: !!state.policy && "periodization_version" in state.policy,
           totalKm: week.km,
           longRunKm: week.lr,
           qualitySessions: week.q,
-          qualityFamily: goal.distance === "HM" && week.canonical === "final_quality" ? "T 巡航与半马配速分段" : (QUALITY_FAMILY_OF[week.canonical] ?? ""),
+          qualityFamily: qualityFamilyFor(week.canonical, week.q, week.role, goal.distance === "HM", !!state.policy && "periodization_version" in state.policy),
           zones: projected.zones,
           ...(goal.distance === "HM"
             ? { distance: goal.distance, specificPaceSKm: halfMarathonTrainingPace(projected.vdot, targetSec / (RACE_DISTANCES_M.HM / 1000)) }
@@ -386,15 +409,8 @@ export class MasterPlanNodes {
         availability: schedulingAvailabilityOf(masterPlanAvailabilityDetail(request.availability)),
         boundary: boundaryBefore({ startMonday: monday, asOfDay, activities: state.activities ?? [] }),
       };
-      // 首批门控（2026-11-09 用户两轮拍板，回归 daniels.md §3.1/3.2 原设计「计划=
-      // 政策，不是预测」）：跑道 >8 周时首批生成 **min(首阶段周数, 6 周)**——阶段
-      // ≤6 周整阶段一次到位（周期叙事完整），7-12 周长阶段生成前 6 周、剩余按块
-      // 滚动（块=mesocycle 执行层、阶段=叙事层；「根据训练状态调整」与过门率实证
-      // 带 4-5 周稳/19 周全败决定上限 6）。后续批次由 weekly 投影在批次末周进入时
-      // 按实际完成状态滚动生成（L3 滚动种子已实现）。≤8 周短跑道仍全量。
       const FIRST_BATCH_MAX_WEEKS = 6;
-      const LONG_RUNWAY_THRESHOLD = 8;
-      if (rows.length > LONG_RUNWAY_THRESHOLD) {
+      if (rows.length > FIRST_BATCH_MAX_WEEKS) {
         const firstPhase = rows[0]!.phase;
         const firstPhaseEnd = rows.filter((row) => row.phase === firstPhase).at(-1)!.week;
         const firstBatchEnd = Math.min(firstPhaseEnd, rows[0]!.week + FIRST_BATCH_MAX_WEEKS - 1);
@@ -411,8 +427,6 @@ export class MasterPlanNodes {
         );
       }
       // 块界分批（spec §3 生成粒度=块 3+1）：批=L3 block 连续段，PMC 种子批间链传。
-      // 首块门控后 >8 周只剩首块 1 批；≤8 周短跑道按块分 1-2 批。批内模板兜底保留
-      // ——单批连败只污染该批周数（audit 如实警示），不拖垮全计划。
       const MAX_OUTER_CONTENT_TRIES = 3;
       const batches: ContentWeekRow[][] = [];
       for (const row of contentInput.rows) {

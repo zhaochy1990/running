@@ -240,6 +240,7 @@ const MultiCycleRequiredOutcomeSchema = OutcomeIdentitySchema.extend({
   artifact: z
     .object({
       type: z.literal("multi_cycle_path"),
+      reason: z.literal("season_too_long").optional(),
       cycles: z.array(z.string().min(1)).min(2),
     })
     .strict(),

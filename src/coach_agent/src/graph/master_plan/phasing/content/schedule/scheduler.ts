@@ -1,4 +1,5 @@
 import { normalizeRunWorkout, type RunWorkout } from "@stride/contract";
+import { activationWindowOf } from "../../racePolicy.js";
 import { allocateRaceWeek } from "../allocate.js";
 import { hasQualitySegment } from "../derive.js";
 import type { ContentRaceContext, ContentWeekRow } from "../doctrine.js";
@@ -320,7 +321,7 @@ function ePurpose(flavor: EFlavor, minutes: number, strides: boolean, slotPurpos
       : flavor === "lrEve"
         ? `LR 前日轻量：${Math.round(minutes)} 分钟短 E（≤8km）保持腿部活性，为明日长跑蓄力，不追距离。`
         : flavor === "shake"
-          ? `赛前激活：${Math.round(minutes)} 分钟短 E 慢跑保持腿部活性与血流量，为${raceName ?? "比赛"}减量到位。`
+          ? `赛前激活：${Math.round(minutes)} 分钟短 E 慢跑保持腿部活性，为${raceName ?? "比赛"}做准备。`
           : flavor === "regen"
             ? `恢复周轻松课：${Math.round(minutes)} 分钟 E 配速促进恢复，保持腿部活性，不追强度。`
             : `有氧轻松课：${Math.round(minutes)} 分钟 E 配速巩固有氧地基，全程可交谈。`);
@@ -420,9 +421,10 @@ function placeRaceWeek(bag: WeekBag, row: ContentWeekRow, ctx: SingleWeekContext
   if (raceCourse == null) throw new Error(`schedule: 第${row.week}周赛周无结构课（比赛课缺失）`);
   dayCourses[raceWd]!.push(raceCourse);
   // 激活课=原书周二位优先（2026-11-01 校准，raceWd-5 起最早空日；#825 偏 2 天口径由原书取代）
-  const activationWindow = [raceWd - 5, raceWd - 4, raceWd - 3, raceWd - 2].filter((wd) => wd >= 0);
-  const activationWd = activationWindow.find((wd) => isAvailable(wd)) ?? null;
+  const allocation = allocateRaceWeek(row, ctx.race!, ctx.availability);
+  const activationWindow = activationWindowOf(raceWd);
   const others = structured.filter((c) => c !== raceCourse);
+  const activationWd = row.daniels ? allocation.activation?.weekday : activationWindow.find(isAvailable);
   if (activationWd == null && others.length > 0) {
     // 激活窗内没有可跑日（devops#1043）：激活课不能挪到通勤日/赛前隔日——用户
     // 可用度与既有赛周位型的硬冲突，带具体冲突上浮（无可跑日声明时走不到这里：
@@ -441,14 +443,12 @@ function placeRaceWeek(bag: WeekBag, row: ContentWeekRow, ctx: SingleWeekContext
   // 周五 shakeout；周五通勤（travelDay=friday）=周五休、周六 shakeout。E 槽优先落
   // allocate 的确定性 weekday（通勤日前一天=shakeout 主课、周四=赛前 3 天短 E），
   // 多余槽（LLM 多给）按早空日、通勤日必空。
-  const raceCtxLike = { ...ctx.race, travelDay: ctx.race?.travelDay ?? ("saturday" as const) };
-  const allocShakes = allocateRaceWeek(row, raceCtxLike as never).shakes;
-  const travelWd = raceCtxLike.travelDay === "friday" ? 4 : 5;
-  const shakeBudget = Math.max(0, daysMax - (ctx.race?.distance === "HM" ? structured.length : 2));
+  const travelWd = ctx.race?.travelDay === "friday" ? 4 : 5;
+  const shakeBudget = Math.max(0, daysMax - (row.daniels || ctx.race?.distance === "HM" ? structured.length : 2));
   const placed: number[] = [];
   for (const slot of slots.slice(0, shakeBudget)) {
-    const hint = allocShakes.find((x) => !placed.includes(x.weekday) && isAvailable(x.weekday))?.weekday;
-    const wd = hint ?? earlyDays.find((d) => d !== travelWd && dayCourses[d]!.length === 0);
+    const hint = allocation.shakes.find((x) => !placed.includes(x.weekday) && isAvailable(x.weekday))?.weekday;
+    const wd = hint ?? earlyDays.find((d) => d !== travelWd && (!row.daniels || raceWd - d <= 3) && dayCourses[d]!.length === 0);
     if (wd == null || (ctx.race?.distance !== "HM" && wd === travelWd)) repairs.push(`W${row.week} 赛周 E 槽位无空日——剪除`);
     else {
       dayCourses[wd]!.push(slot);
@@ -500,13 +500,13 @@ function placeNormalWeek(
   };
   const deadlineOf = (di: number, lastQ: number, remaining: number) => remaining > qSlotsFrom(di + 1, lastQ);
   // E 日预算（P1 训练日帽前置）：daysMax − LR日 − 质量课日；溢出槽位走双练/剪除（后置处置）
-  const eDayBudget = Math.max(0, daysMax - (row.completedLongKm ? 0 : 1) - bag.courses.filter((c) => c.kind === "course" && c.type !== "LR").length);
+  const eDayBudget = Math.max(0, daysMax - Number(lr != null) - bag.courses.filter((c) => c.kind === "course" && c.type !== "LR").length);
   let eDaysUsed = 0;
   let lastQ = -10;
   let state = { ...pmc };
   // 周六=LR 前日轻量 E 前置钉入（#825 拍板；allocator 几何对齐——其 eSlots 集恒含
   // 周六，低量周靠它的 [0,8km] 弹性补天花板；interval 倾向槽优先）
-  if (lr != null && es.length > 0 && eDayBudget > 0 && isAvailable(5)) {
+  if (!row.completedLongKm && es.length > 0 && eDayBudget > 0 && isAvailable(5)) {
     const idx = es.findIndex((s) => s.band === "interval");
     dayCourses[5]!.push(es.splice(idx >= 0 ? idx : 0, 1)[0]!);
     eDaysUsed++;
@@ -628,7 +628,7 @@ function bagCapacityConflictOf(count: number, row: ContentWeekRow, ctx: SingleWe
  */
 function eFlavorOf(di: number, qualityWds: Set<number>, row: ContentWeekRow, raceWd: number | null): EFlavor {
   if (raceWd != null && di < raceWd && raceWd - di <= 3) return "shake";
-  if (di === 5 && !row.completedLongKm) return "lrEve";
+  if (di === 5 && !row.completedLongKm) return row.longRunKm == null && row.role !== "race" ? "shake" : "lrEve";
   if (row.phase === "recovery") return "regen";
   // taper 周 E 全短带（2026-11-01 原书校准）：减量从单课体积出——E 多而短、保持频率
   if (row.role === "taper") return "interval";
@@ -659,7 +659,7 @@ export function scheduleWeek(
   }
   // 周一/周二比赛：M 激活窗（赛前 2-3 天）跨周不可表达（generateWeekContent 入口
   // 断言同款；scheduleOnly 直调路径同守）——fail fast 不静默产出结构性非法赛周
-  if (raceWd != null && raceWd < 2 && ctx.race?.distance !== "HM") {
+  if (raceWd != null && raceWd < 2 && !row.daniels && ctx.race?.distance !== "HM") {
     return { failures: [`W${row.week} 比赛日 ${raceDate} 落在周一/周二——赛前激活窗跨周不可表达`] };
   }
 

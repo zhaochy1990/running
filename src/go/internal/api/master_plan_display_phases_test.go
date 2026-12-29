@@ -159,3 +159,56 @@ func TestDisplayPhasePartitionRejectsNonDanielsOrder(t *testing.T) {
 		t.Fatal("accepted reversed Daniels stages")
 	}
 }
+
+func TestDanielsRaceWeekStaysInTrainingPhase(t *testing.T) {
+	for _, id := range []string{"foundation", "final_quality"} {
+		doc := map[string]any{
+			"policy":   map[string]any{"periodization_version": "daniels_10_2_v1", "limit_to_easy": true, "phases": []any{map[string]any{"canonical": id, "start_week": 1, "end_week": 1, "training_goal": "计划目标"}}},
+			"skeleton": map[string]any{"weeks": []any{map[string]any{"week": 1, "canonical": id, "role": "race"}}},
+		}
+		weeks := []map[string]any{{"week_index": 1}}
+		applyDisplayPhases(doc, 1, weeks)
+		if weeks[0]["display_phase_id"] != id || validateDisplayPhaseReferences(doc, 1) != nil {
+			t.Fatalf("wrong race week: %+v", doc)
+		}
+	}
+}
+
+func TestApplyRequiresDisplayPhasesForDanielsOnly(t *testing.T) {
+	content := mustAppliedContent(t, uuid.NewString())
+	delete(content, "display_phases")
+	if _, _, err := validateAppliedMasterPlan(content); err != nil {
+		t.Fatal(err)
+	}
+	content["policy"] = map[string]any{"periodization_version": "daniels_10_2_v1", "limit_to_easy": true}
+	if _, _, err := validateAppliedMasterPlan(content); err == nil || !strings.Contains(err.Error(), "display phases") {
+		t.Fatalf("missing Daniels display phases: %v", err)
+	}
+}
+
+func TestDanielsWriteRejectsMixedPolicyAndUnorderedWeeks(t *testing.T) {
+	policy := map[string]any{"periodization_version": "daniels_10_2_v1", "limit_to_easy": true, "phases": []any{map[string]any{"canonical": "foundation", "start_week": 1, "end_week": 2, "training_goal": "轻松跑"}}}
+	weeks := []any{map[string]any{"week": 1, "canonical": "foundation", "role": "progress"}, map[string]any{"week": 2, "canonical": "foundation", "role": "race"}}
+	doc := map[string]any{"policy": policy, "skeleton": map[string]any{"weeks": weeks}}
+	applyDisplayPhases(doc, 2, nil)
+	if err := validateDisplayPhaseReferences(doc, 2); err != nil {
+		t.Fatal(err)
+	}
+	delete(policy, "limit_to_easy")
+	if validateDisplayPhaseReferences(doc, 2) == nil {
+		t.Fatal("missing easy limit accepted")
+	}
+	policy["limit_to_easy"] = false
+	policy["taper_weeks"] = 1
+	if validateDisplayPhaseReferences(doc, 2) == nil {
+		t.Fatal("mixed policy accepted")
+	}
+	delete(policy, "taper_weeks")
+	weeks[0], weeks[1] = weeks[1], weeks[0]
+	if validateDisplayPhaseReferences(doc, 2) == nil {
+		t.Fatal("unordered skeleton accepted")
+	}
+	if phases, _ := historicalDisplayPhases(doc, 2); len(phases) != 1 {
+		t.Fatal("historical read should tolerate shuffled skeleton")
+	}
+}

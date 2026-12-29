@@ -150,6 +150,7 @@ func (r coachToolRoutes) activitySummaries(c *gin.Context) {
 	for _, row := range rows {
 		data = append(data, toCoachActivitySummary(&row.Activity, &storage.ActivityTrainingLoad{
 			TrainingDose: row.TrainingDose, SessionClass: row.SessionClass,
+			SessionSubtype: row.SessionSubtype, HasRITWork: row.HasRITWork,
 		}))
 	}
 	r.respond(c, data, nil)

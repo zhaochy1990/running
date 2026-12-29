@@ -1,7 +1,6 @@
 import { PHASE_CANONICAL, type PhaseBlockMode, type PhaseCanonical, type PhasePrimaryGoal } from "@stride/contract";
 
 export type { PhaseBlockMode, PhaseCanonical, PhaseDivisionIntent, PhasePrimaryGoal } from "@stride/contract";
-
 /**
  * 阶段划分意图的**运行时**消费者（devops#782，daniels.md §1/§2.2）。
  *
@@ -13,11 +12,10 @@ export type { PhaseBlockMode, PhaseCanonical, PhaseDivisionIntent, PhasePrimaryG
 export {
   PHASE_BLOCK_MODE,
   PHASE_CANONICAL,
+  PHASE_DISPLAY_NAME,
   PHASE_PRIMARY_GOAL,
   PhaseDivisionIntentSchema,
 } from "@stride/contract";
-
-export { PHASE_DISPLAY_NAME } from "@stride/contract";
 
 /** canonical → 块模式（daniels.md §3.4；I9 门按此校验）。 */
 export const EXPECTED_BLOCK_MODE: Record<PhaseCanonical, PhaseBlockMode> = {
@@ -33,7 +31,7 @@ export const DEFAULT_PRIMARY_GOAL: Record<PhaseCanonical, PhasePrimaryGoal> = {
   recovery: "recovery",
   foundation: "aerobic_base",
   early_quality: "speed",
-  transition_quality: "threshold",
+  transition_quality: "aerobic_power",
   final_quality: "race_specificity",
 };
 

@@ -71,6 +71,7 @@ interface MileageBar {
   isCurrent: boolean;
   isRecoveryWeek: boolean;
   isTaperWeek: boolean;
+  isRaceWeek: boolean;
   title: string;
 }
 
@@ -1322,6 +1323,7 @@ function buildMileageBars(plan: SeasonPlanView, spans: PhaseSpan[], totalWeeks: 
           actualRunCount,
           source: hasActual ? ("actual" as const) : hasExplicitPlannedKm ? ("planned" as const) : ("estimated" as const),
           isRecoveryWeek: Boolean(target?.is_recovery_week),
+          isRaceWeek: week === totalWeeks,
           isTaperWeek: effectiveSpan.display ? phase.id === "taper" : Boolean(target?.is_taper_week),
         };
       }),
@@ -1375,7 +1377,8 @@ function mileageBarTitle(bar: Omit<MileageBar, "heightPct" | "fillPct" | "planne
   const value = bar.source === "actual" ? formatKm(bar.actualKm) : formatKm(bar.displayKm);
   const labels = [];
   if (bar.isRecoveryWeek) labels.push("调整周");
-  if (bar.isTaperWeek) labels.push("减量周");
+  if (bar.isRaceWeek) labels.push("比赛周");
+  else if (bar.isTaperWeek) labels.push("减量周");
   const suffix = labels.length > 0 ? ` · ${labels.join(" · ")}` : "";
   const planned = bar.source === "actual" ? ` · 计划 ${formatKm(bar.plannedKm)}` : "";
   return `W${padWeek(bar.week)} ${sourceLabel} ${value}${planned} · ${bar.phase.name}${suffix}`;

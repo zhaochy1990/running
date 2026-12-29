@@ -8,6 +8,69 @@ import (
 
 func fptr(v float64) *float64 { return &v }
 
+func TestQualitySubtypeRequiresIndependentMeasuredEvidence(t *testing.T) {
+	named := Classify(Input{Sport: "run_outdoor", Name: "threshold", DistanceM: 5000, DurationS: 1450})
+	if named.Class != ClassEasy || named.Subtype != "" || named.HasRITWork {
+		t.Fatalf("title alone supplied training evidence: %+v", named)
+	}
+	for _, tc := range []struct {
+		name, activity, kind string
+		laps                 []float64
+		anaerobic            *float64
+		want                 Subtype
+	}{
+		{"invalid threshold structure", "", "threshold", []float64{0, 330, 0, 330, 330}, nil, ""},
+		{"invalid interval structure", "", "interval", []float64{0, 330, -1, 330, 330}, nil, ""},
+		{"invalid repetition structure", "repeat", "sprint", []float64{0, 330, 0, 330, 330}, nil, ""},
+		{"name and vendor only", "threshold", "threshold", nil, nil, ""},
+		{"valid threshold structure", "", "threshold", []float64{230, 330, 230, 330, 330}, nil, SubThreshold},
+		{"valid structure despite missing split", "", "threshold", []float64{230, 330, 230, 330, 0}, nil, SubThreshold},
+		{"independent training effect", "", "interval", []float64{0, 330, 0, 330, 330}, fptr(3.1), SubInterval},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := Input{
+				Sport: "run_outdoor", Name: tc.activity, TrainKind: tc.kind, DistanceM: 5000, DurationS: 1450, AnaerobicEffect: tc.anaerobic,
+				Zones: &Zones{Threshold: &Zone{Slow: fptr(240)}, Marathon: &Zone{Slow: fptr(275)}},
+			}
+			for _, seconds := range tc.laps {
+				in.Laps = append(in.Laps, Lap{DistanceM: 1000, DurationS: seconds})
+			}
+			got := Classify(in)
+			if got.Class != ClassQuality || got.Subtype != tc.want || got.HasRITWork != (tc.want != "") {
+				t.Fatalf("unexpected quality evidence %+v", got)
+			}
+		})
+	}
+}
+
+func TestMixedWorkRequiresMeasuredThresholdSplits(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		threshold *float64
+		firstLap  float64
+		confirmed bool
+	}{
+		{"calibrated structure", fptr(240), 230, true},
+		{"marathon pace only", fptr(240), 255, false},
+		{"no calibration", nil, 230, false},
+		{"missing duration", fptr(240), 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := Input{
+				Sport: "run_outdoor", Name: "mixed", DistanceM: 5000, DurationS: 1450, AnaerobicEffect: fptr(2),
+				Zones: &Zones{Threshold: &Zone{Slow: tc.threshold}, Marathon: &Zone{Slow: fptr(275)}},
+			}
+			for _, pace := range []float64{tc.firstLap, 330, tc.firstLap, 330, 330} {
+				in.Laps = append(in.Laps, Lap{DistanceM: 1000, DurationS: pace})
+			}
+			got := Classify(in)
+			if got.Subtype != SubMixed || got.HasRITWork != tc.confirmed {
+				t.Fatalf("unexpected mixed evidence %+v", got)
+			}
+		})
+	}
+}
+
 func TestFineLapsDedupsOverlappingLapSystems(t *testing.T) {
 	// COROS stores 1 km (type2) alongside 5 km (autoMile) and 10 km (type12)
 	// summaries of the same run; summing all three triple-counts distance.
@@ -114,5 +177,32 @@ func TestZonesFromStorage(t *testing.T) {
 	}
 	if ZonesFromStorage([]storage.RunningCalibrationPaceZone{{Name: "easy"}}) != nil {
 		t.Fatal("zones without marathon must degrade to nil")
+	}
+}
+
+func TestMarathonEffortWithThresholdLabelDoesNotGrantCredit(t *testing.T) {
+	in := Input{Sport: "run_outdoor", Name: "threshold", DistanceM: 5000, DurationS: 1275, AvgPaceSKm: fptr(255), AvgHR: fptr(160), ThresholdHR: fptr(170), Zones: &Zones{Threshold: &Zone{Slow: fptr(240)}, Marathon: &Zone{Slow: fptr(275)}}}
+	for range 5 {
+		in.Laps = append(in.Laps, Lap{DistanceM: 1000, DurationS: 255})
+	}
+	if result := Classify(in); result.Class != ClassQuality || result.HasRITWork || result.Subtype == SubThreshold {
+		t.Fatalf("marathon effort credited as threshold: %+v", result)
+	}
+}
+
+func TestShortRepsRespectStridesAndRaceEvidence(t *testing.T) {
+	in := Input{Sport: "run_outdoor", DistanceM: 400, DurationS: 90, AvgPaceSKm: fptr(225), AvgHR: fptr(160), ThresholdHR: fptr(170), Zones: &Zones{Threshold: &Zone{Slow: fptr(240)}}}
+	for _, tc := range []struct {
+		name string
+		race bool
+		want Class
+	}{
+		{"strides", false, ClassStrides}, {"快步", false, ClassStrides}, {"400m", true, ClassRace}, {"400m", false, ClassQuality},
+	} {
+		in.Name, in.RaceLinked = tc.name, tc.race
+		got := Classify(in)
+		if got.Class != tc.want || got.HasRITWork != (tc.want == ClassQuality) || (got.Subtype == SubRepetition) != got.HasRITWork {
+			t.Errorf("%s race=%t: %+v", tc.name, tc.race, got)
+		}
 	}
 }

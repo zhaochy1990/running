@@ -20,10 +20,10 @@ const getMasterPlan = tool(
       current_phase: "进展期 W9",
       next_milestone: "W10 30km 长距 @ MP+15s",
       phases: [
-        { name: "基础期", weeks: "W1-6", focus: "有氧 + 力量" },
-        { name: "进展期", weeks: "W7-12", focus: "阈值 + MP 配速" },
-        { name: "赛前期", weeks: "W13-15", focus: "比赛专项" },
-        { name: "减量期", weeks: "W16", focus: "taper" },
+        { name: "基础期", weeks: "W1-4", focus: "有氧与力量" },
+        { name: "初级质量期", weeks: "W5-7", focus: "R 重复跑" },
+        { name: "过渡质量期", weeks: "W8-13", focus: "I 间歇与阈值训练" },
+        { name: "最终质量期", weeks: "W14-16", focus: "T 与比赛专项" },
       ],
     };
   },

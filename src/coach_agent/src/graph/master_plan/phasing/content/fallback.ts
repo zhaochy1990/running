@@ -60,12 +60,16 @@ const course = (name: string, type: StructuredCourse["type"], purpose: string, n
 });
 
 /** R and I prescriptions include complete standing recovery between repetitions. */
-function qualitySteps(type: StructuredCourse["type"], distanceM: number, band: [number, number]): V1Step[] {
+function qualitySteps(type: StructuredCourse["type"], distanceM: number, band: [number, number], even = false): V1Step[] {
   if (type !== "R" && type !== "I") return [step("work", { kind: "distance_m", value: Math.round(distanceM) }, pace(band))];
   const repetitionM = type === "R" ? 400 : 1000;
   const count = Math.ceil(distanceM / repetitionM);
   return Array.from({ length: count }, (_, index) => {
-    const work = step("work", { kind: "distance_m", value: Math.round(Math.min(repetitionM, distanceM - index * repetitionM)) }, pace(band));
+    const work = step(
+      "work",
+      { kind: "distance_m", value: Math.round(even ? distanceM / count : Math.min(repetitionM, distanceM - index * repetitionM)) },
+      pace(band),
+    );
     return index === count - 1 ? [work] : [work, step("rest", { kind: "time_s", value: type === "R" ? 60 : 120 }, { kind: "open", low: null, high: null })];
   }).flat();
 }
@@ -75,7 +79,7 @@ function raceWeekCourses(row: ContentWeekRow, input: ContentGeneratorInput): Wee
   const race = input.race;
   const goal = race.goalPaceSKm;
   const goalBand: [number, number] = [Math.max(1, Math.round(goal - 5)), Math.round(goal + 5)];
-  const alloc = allocateRaceWeek(row, race);
+  const alloc = allocateRaceWeek(row, race, input.availability);
   const courses: WeekBag["courses"] = [
     course(
       `${race.name} ${race.distance === "HM" ? "21.1" : "42.2"}km`,
@@ -89,12 +93,18 @@ function raceWeekCourses(row: ContentWeekRow, input: ContentGeneratorInput): Wee
     // 三块结构（主体/strides×4/放松）——C7 看首末块，strides 走 repeat 块展开
     courses.push(
       course(
-        `赛前激活 ${race.distance === "HM" ? "半马配速" : "M"} ${r1(alloc.activation.bodyKm)}km${race.distance === "HM" ? "" : "+strides"}`,
+        `赛前激活 ${race.distance === "HM" ? "半马配速" : "M"} ${r1(alloc.activation.bodyKm)}km${race.distance === "HM" || row.daniels ? "" : "+strides"}`,
         "M",
+        row.daniels
+          ? "赛前短课，保持比赛节奏。"
+          : race.distance === "HM"
+            ? `赛前激活：${r1(alloc.activation.bodyKm)}km 半马专项段保持节奏触感，为${race.name}保留状态。`
+            : `赛前激活：M 配速主体 ${r1(alloc.activation.bodyKm)}km 保持比赛节奏触感（减量期保强度即可维持），加 4×100m strides 唤醒神经肌肉，为${race.name}保持兴奋性。`,
         race.distance === "HM"
-          ? `赛前激活：${r1(alloc.activation.bodyKm)}km 半马专项段保持节奏触感，为${race.name}保留状态。`
-          : `赛前激活：M 配速主体 ${r1(alloc.activation.bodyKm)}km 保持比赛节奏触感（减量期保强度即可维持），加 4×100m strides 唤醒神经肌肉，为${race.name}保持兴奋性。`,
-        race.distance === "HM" ? "主体按当周半马专项配速执行，保留热身与放松。" : "主体按 M 带执行不追强度；每组 strides 后充分恢复再起下一组。",
+          ? "主体按当周半马专项配速执行，保留热身与放松。"
+          : row.daniels
+            ? "主体按 M 带执行，保留热身与放松。"
+            : "主体按 M 带执行不追强度；每组 strides 后充分恢复再起下一组。",
         [
           {
             repeat: 1,
@@ -103,7 +113,7 @@ function raceWeekCourses(row: ContentWeekRow, input: ContentGeneratorInput): Wee
               step("work", { kind: "distance_m", value: Math.round(alloc.activation.bodyKm * 1000) }, pace(mNarrow(row, race.goalPaceSKm))),
             ],
           },
-          ...(race.distance === "HM"
+          ...(race.distance === "HM" || row.daniels
             ? []
             : [{ repeat: 4, steps: [step("work", { kind: "distance_m", value: 100 }, { kind: "open", low: null, high: null })] }]),
           { repeat: 1, steps: [step("cooldown", { kind: "time_s", value: 10 * 60 }, pace(easyBand(row)))] },
@@ -123,30 +133,43 @@ function normalWeekCourses(row: ContentWeekRow, input: ContentGeneratorInput, re
   const alloc = allocateWeek(row, effectiveDaysMaxOf(input.athlete.weeklyRunDaysMax, input.availability), regeneration);
   // #837+C14：final_quality 进展周长跑须含 goal_pace 段（专项化周期原则）——
   // 模板简版=前 70% E + 后 30% goal_pace±5s（渐加速形态；P7 遗留实现 2026-11-01 补齐）
-  const goalSeg = input.race.distance !== "HM" && row.phase === "final_quality" && row.role === "progress";
+  const goalSeg = !row.daniels && input.race.distance !== "HM" && row.phase === "final_quality" && row.role === "progress";
   const frontKm = Math.round(alloc.lr * 1000 * (goalSeg ? 0.7 : 1));
   const backKm = Math.round(alloc.lr * 1000) - frontKm;
   const goalBand: readonly [number, number] = [input.race.goalPaceSKm - 5, input.race.goalPaceSKm + 5];
-  const courses: WeekBag["courses"] = row.completedLongKm
-    ? []
-    : [
-        course(
-          `长跑 ${r1(alloc.lr)}km${goalSeg ? "（渐加速）" : ""}`,
-          "LR",
-          goalSeg
-            ? `渐加速长跑课：前 ${r1(frontKm / 1000)}km E 配速积累耐力，后 ${r1(backKm / 1000)}km 提到比赛配速——专项期长跑带专项段。`
-            : `长跑课：${r1(alloc.lr)}km E 配速积累耐力，全程可交谈配速，注意补给节奏。`,
-          goalSeg ? "前段可交谈；后段按 goal 配速执行，不追不冒。" : "每 5km 少量补水；后半程配速不快于 E 带上沿。",
-          backKm > 0
-            ? [
-                { repeat: 1, steps: [step("work", { kind: "distance_m", value: frontKm }, pace(eBand))] },
-                { repeat: 1, steps: [step("work", { kind: "distance_m", value: backKm }, pace(goalBand))] },
-              ]
-            : [{ repeat: 1, steps: [step("work", { kind: "distance_m", value: frontKm }, pace(eBand))] }],
-        ),
-      ];
+  const courses: WeekBag["courses"] =
+    row.longRunKm == null
+      ? []
+      : [
+          course(
+            `长跑 ${r1(alloc.lr)}km${goalSeg ? "（渐加速）" : ""}`,
+            "LR",
+            goalSeg
+              ? `渐加速长跑课：前 ${r1(frontKm / 1000)}km E 配速积累耐力，后 ${r1(backKm / 1000)}km 提到比赛配速——专项期长跑带专项段。`
+              : `长跑课：${r1(alloc.lr)}km E 配速积累耐力，全程可交谈配速，注意补给节奏。`,
+            goalSeg ? "前段可交谈；后段按 goal 配速执行，不追不冒。" : "每 5km 少量补水；后半程配速不快于 E 带上沿。",
+            backKm > 0
+              ? [
+                  { repeat: 1, steps: [step("work", { kind: "distance_m", value: frontKm }, pace(eBand))] },
+                  { repeat: 1, steps: [step("work", { kind: "distance_m", value: backKm }, pace(goalBand))] },
+                ]
+              : [{ repeat: 1, steps: [step("work", { kind: "distance_m", value: frontKm }, pace(eBand))] }],
+          ),
+        ];
   for (let i = 0; i < alloc.qualitySessions; i++) {
-    const type = input.race.distance === "HM" ? halfMarathonQualityType(row.phase, row.week, i) : "M";
+    const type = row.daniels
+      ? row.phase === "early_quality"
+        ? "R"
+        : row.phase === "transition_quality"
+          ? i === 0
+            ? "I"
+            : "T"
+          : i === 0
+            ? "T"
+            : "M"
+      : input.race.distance === "HM"
+        ? halfMarathonQualityType(row.phase, row.week, i)
+        : "M";
     const targetBand = row.zones[type.toLowerCase() as "t" | "i" | "r"];
     const midpoint = targetBand?.[0] != null && targetBand[1] != null ? (targetBand[0] + targetBand[1]) / 2 : (targetBand?.[1] ?? 250) - 5;
     const m = type === "M" ? mNarrow(row, input.race.goalPaceSKm) : ([Math.round(midpoint - 5), Math.round(midpoint + 5)] as [number, number]);
@@ -154,16 +177,20 @@ function normalWeekCourses(row: ContentWeekRow, input: ContentGeneratorInput, re
       course(
         `${type === "M" && input.race.distance === "HM" ? "半马配速" : type} ${r1(alloc.mBodyKm)}km`,
         type,
-        `${input.race.distance === "HM" ? (type === "M" ? "半马专项课：半马配速" : type + " 配速课：") : "马配专项课：M 配速"}主体 ${r1(alloc.mBodyKm)}km 演练比赛节奏${row.role === "taper" ? "，减量期保持强度触感（维持原则）" : "，专项耐力核心刺激"}。`,
-        input.race.distance === "HM"
-          ? `主体按当周${type === "M" ? "半马专项配速" : type + "训练带"}执行，状态下降时减量。`
-          : "主体按 M 带执行，心率漂移超上限即放 5s/km。",
+        row.daniels
+          ? `${type} 训练，主体 ${r1(alloc.mBodyKm)}km，按本阶段主次刺激完成。`
+          : `${input.race.distance === "HM" ? (type === "M" ? "半马专项课：半马配速" : `${type} 配速课：`) : "马配专项课：M 配速"}主体 ${r1(alloc.mBodyKm)}km 演练比赛节奏${row.role === "taper" ? "，减量期保持强度触感（维持原则）" : "，专项耐力核心刺激"}。`,
+        row.daniels && type !== "M"
+          ? `按当周 ${type} 配速带完成，分段之间充分恢复。`
+          : input.race.distance === "HM"
+            ? `主体按当周${type === "M" ? "半马专项配速" : `${type}训练带`}执行，状态下降时减量。`
+            : "主体按 M 带执行，心率漂移超上限即放 5s/km。",
         [
           {
             repeat: 1,
             steps: [
               step("warmup", { kind: "time_s", value: (alloc.warmupMin + alloc.warmupCooldownExtraMin / 2) * 60 }, pace(eBand)),
-              ...qualitySteps(type, alloc.mBodyKm * 1000, m),
+              ...qualitySteps(type, alloc.mBodyKm * 1000, m, row.daniels),
               step("cooldown", { kind: "time_s", value: (alloc.cooldownMin + alloc.warmupCooldownExtraMin / 2) * 60 }, pace(eBand)),
             ],
           },

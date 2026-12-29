@@ -66,10 +66,11 @@ export function evaluateRollingWindow(opts: { skeleton: LoadPlan; planStartMonda
   if (startWeek > endWeek) return { kind: "no_op", reason: `批窗无效（第 ${startWeek} 周 > 第 ${endWeek} 周）` };
 
   const mode: RollingWindow["mode"] = currentWeek > lastGeneratedWeek ? "catch_up" : "boundary";
+  const finalLabel = weeks.some((w) => w.role === "taper") ? "final_quality 整段含 taper" : "最终质量期整段";
   const reason =
     mode === "boundary"
-      ? `第 ${currentWeek} 周为存量课表最后生成周，边界触发：滚动生成下一块（第 ${startWeek}-${endWeek} 周${nextWeek.canonical === "final_quality" ? "，final_quality 整段含 taper" : ""}）`
-      : `当前第 ${currentWeek} 周已越过最后生成周（第 ${lastGeneratedWeek} 周），掉队追赶：从第 ${startWeek} 周起生成至第 ${endWeek} 周（块前段不回补${nextWeek.canonical === "final_quality" ? "；final_quality 整段含 taper" : ""}）`;
+      ? `第 ${currentWeek} 周为存量课表最后生成周，边界触发：滚动生成下一块（第 ${startWeek}-${endWeek} 周${nextWeek.canonical === "final_quality" ? `，${finalLabel}` : ""}）`
+      : `当前第 ${currentWeek} 周已越过最后生成周（第 ${lastGeneratedWeek} 周），掉队追赶：从第 ${startWeek} 周起生成至第 ${endWeek} 周（块前段不回补${nextWeek.canonical === "final_quality" ? `；${finalLabel}` : ""}）`;
   return { kind: "window", window: { startWeek, endWeek, mode, reason } };
 }
 

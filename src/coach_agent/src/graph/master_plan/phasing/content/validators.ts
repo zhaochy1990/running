@@ -1,4 +1,5 @@
 import type { RunWorkout, RunWorkoutType } from "@stride/contract";
+import { weekdayOf } from "../racePolicy.js";
 import {
   easyMidOfZones,
   hasCooldown,
@@ -40,6 +41,8 @@ export interface WeekContentInput {
   specificPaceSKm?: number;
   sessions: SessionUnderTest[];
   /** L3 周骨架行（load 层 LoadWeek 的 {km, lr, q} 投影）。 */
+  danielsPhase?: string;
+  preRaceWeekend?: boolean;
   row: { total_km: number; long_run_km: number | null; quality_sessions: number; role?: string };
   zones: PaceZones;
   /** 运动员每周跑步日上限（C4 按 date 去重）。 */
@@ -152,7 +155,7 @@ export function sessionKm(workout: RunWorkout, eMidSPerKm?: number | null): numb
 }
 
 /** date（ISO）→ 周内位（周一=0…周日=6，UTC 口径）。 */
-export const weekdayOf = (date: string) => (new Date(`${date}T00:00:00Z`).getUTCDay() + 6) % 7;
+export { weekdayOf };
 
 /**
  * C9 的「质量课日」集（周内位，周一=0）：含质量段（判定表 derive）或比赛课的课
@@ -281,12 +284,31 @@ export function validateWeekContent(input: WeekContentInput): ContentValidation[
   const extra = quality.filter((s) => !isRace(s.workout) && isLightMSegmentCourse(s.workout));
   const qOk =
     quality.length === row.quality_sessions ||
-    (quality.length === row.quality_sessions + 1 && extra.length === 1 && quality.length - extra.length >= row.quality_sessions - 1);
+    (!input.danielsPhase && quality.length === row.quality_sessions + 1 && extra.length === 1 && quality.length - extra.length >= row.quality_sessions - 1);
   checks.push({
     id: "C3 Q配额",
     pass: qOk,
     detail: `${quality.length} 节质量课 vs 配额${row.quality_sessions}${extra.length ? `（+${extra.length} 轻量 M 段位）` : ""}`,
   });
+
+  if (input.danielsPhase && row.role !== "race") {
+    const types = quality.map((s) => s.workout.type ?? "");
+    const phase = input.danielsPhase;
+    const allowed: Record<string, string[]> = {
+      recovery: [],
+      foundation: [],
+      early_quality: ["R", "T"],
+      transition_quality: ["I", "T", "R"],
+      final_quality: ["T", "M", "R"],
+    };
+    const primary = input.danielsPhase === "early_quality" ? ["R"] : input.danielsPhase === "transition_quality" ? ["I"] : ["T", "M"];
+    const easyLong = !lrs.some((s) => hasQualitySegment(s.workout, zones));
+    const pass =
+      types.every((t) => allowed[phase]?.includes(t)) &&
+      (row.quality_sessions === 0 ? easyLong : types.some((t) => primary.includes(t))) &&
+      (input.danielsPhase === "final_quality" || easyLong);
+    checks.push({ id: "C18 阶段主训练", pass, detail: `${input.danielsPhase} ${types.join("/")}` });
+  }
 
   // C4 训练日 ≤上限（按 date 去重）；课包阶段不查——落位归 L4b（P1 同判据）。
   if (input.bagStage == null) {
@@ -432,7 +454,7 @@ export function validateWeekContent(input: WeekContentInput): ContentValidation[
   {
     const lrs = sessions.filter((s) => s.workout.type === "LR");
     const pureAerobic = lrs.filter((s) => !hasQualitySegment(s.workout, zones));
-    const fq = input.distance !== "HM" && input.finalQuality === true;
+    const fq = !input.danielsPhase && input.distance !== "HM" && input.finalQuality === true;
     const isProgress = row.role === "progress";
     const c14Fail =
       input.distance !== "HM" && input.bagStage == null && !input.templatePath && fq && isProgress && lrs.length > 0 && pureAerobic.length === lrs.length;
@@ -603,7 +625,13 @@ export function validateWeekContent(input: WeekContentInput): ContentValidation[
     }
     const share = totalM > 0 ? aero / totalM : 0;
     const c17Applies =
-      input.distance !== "HM" && input.finalQuality === true && row.role === "progress" && input.bagStage == null && !input.templatePath && !unknownShare;
+      !input.danielsPhase &&
+      input.distance !== "HM" &&
+      input.finalQuality === true &&
+      row.role === "progress" &&
+      input.bagStage == null &&
+      !input.templatePath &&
+      !unknownShare;
     checks.push({
       id: "C17 有氧份额上限",
       pass: !c17Applies || share <= 0.65 + 1e-6,
@@ -627,11 +655,12 @@ export function validateWeekContent(input: WeekContentInput): ContentValidation[
   // 调和，injury 周可低至 10km）。两个例外：赛周激活课（①拍板）=比赛日前 1-3
   // 天的短 E 激活/shakeout；LR 前日轻量（#825 拍板）=长跑前一日 E ≤8km（课实际
   // 里程）或休，时长下限豁免。legacyEDuration=⑨ 之前存量样本整条跳过。
-  if (input.distance === "HM") {
+  if (input.distance === "HM" || (input.danielsPhase && input.raceDate)) {
+    const half = input.distance === "HM";
     const issues: string[] = [];
     for (const { workout } of sessions) {
       const km = sessionKm(workout, eMid);
-      if (workout.type === "LR" && km != null && km > (row.role === "taper" ? 15 : 24) + 0.01) issues.push("长跑超半马上限");
+      if (half && workout.type === "LR" && km != null && km > (row.role === "taper" ? 15 : 24) + 0.01) issues.push("长跑超半马上限");
       const race = input.raceDate != null && workout.date === input.raceDate;
       if (race) {
         const distance = workout.blocks.reduce(
@@ -639,7 +668,8 @@ export function validateWeekContent(input: WeekContentInput): ContentValidation[
           0,
         );
         if (
-          Math.abs(distance - 21097.5) > 0.01 ||
+          Math.abs(distance - (half ? 21097.5 : 42195)) > 0.01 ||
+          (input.danielsPhase && workout.type !== "M") ||
           workout.blocks.some((block) =>
             block.steps.some(
               (step) =>
@@ -651,7 +681,7 @@ export function validateWeekContent(input: WeekContentInput): ContentValidation[
           )
         )
           issues.push("比赛课距离或目标配速错误");
-      } else if (workout.type === "M" || (workout.type === "LR" && hasQualitySegment(workout, zones))) {
+      } else if (half && (workout.type === "M" || (workout.type === "LR" && hasQualitySegment(workout, zones)))) {
         let specificKm = 0;
         for (const block of workout.blocks)
           for (const step of block.steps) {
@@ -669,11 +699,12 @@ export function validateWeekContent(input: WeekContentInput): ContentValidation[
         if (specificKm > (row.role === "race" ? 4.01 : 10.01)) issues.push("半马专项段超过项目剂量上限");
         if (row.role === "race" && specificKm < 1.99) issues.push("半马激活专项段不足2km");
       }
-      if (input.raceDate && workout.date !== input.raceDate && workout.type !== "E" && workout.type !== "M") issues.push("半马赛周仅允许短E和半马专项激活");
+      if (input.raceDate && workout.date !== input.raceDate && workout.type !== "E" && workout.type !== "M")
+        issues.push(half ? "半马赛周仅允许短E和半马专项激活" : "全马赛周仅允许短E和专项激活");
       if (input.raceDate && workout.date > input.raceDate) issues.push("比赛日之后有课");
     }
     if (input.raceDate && sessions.filter(({ workout }) => workout.date === input.raceDate).length !== 1) issues.push("比赛日必须恰一节比赛课");
-    checks.push({ id: "HM 项目硬校验", pass: issues.length === 0, detail: issues.join("；") || "全过" });
+    checks.push({ id: half ? "HM 项目硬校验" : "FM 项目硬校验", pass: issues.length === 0, detail: issues.join("；") || "全过" });
   }
   if (input.bagStage != null) return checks; // C9 归排位段实例化（位置定带），课包阶段不查
   if (input.legacyEDuration) {
@@ -714,7 +745,7 @@ export function validateWeekContent(input: WeekContentInput): ContentValidation[
     // 赛周激活课豁免窗：同周内、比赛日前 1-3 天——豁免下限（短激活可 <30min），
     // 仍受短带上限 60min 约束（①拍板语义=「短」E 激活，80min 摇晃腿不是激活课）
     const wd = weekdayOf(workout.date);
-    if (raceWd != null && wd < raceWd && raceWd - wd <= RACE_WEEK_ACTIVATION_DAYS) {
+    if ((raceWd != null && wd < raceWd && raceWd - wd <= RACE_WEEK_ACTIVATION_DAYS) || (input.preRaceWeekend && wd === 5)) {
       if (durationMin > E_DURATION_INTERVAL_BAND[1] + 1e-6)
         eBad.push(`${workout.name} 赛周激活 ${durationMin.toFixed(0)}min 超短带上限${E_DURATION_INTERVAL_BAND[1]}min`);
       continue;

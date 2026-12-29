@@ -62,6 +62,8 @@ const ActivityJsonSchema = z
     descentM: num,
     strideDose: num,
     strideSessionClass: str,
+    strideSessionSubtype: str.exactOptional(),
+    strideHasRitWork: z.boolean().exactOptional(),
     temperature: num,
     humidity: num,
     feelsLike: num,

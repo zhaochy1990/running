@@ -604,6 +604,8 @@ func toStorageActivityLoad(user string, r trainingload.ActivityLoadResult) stora
 		ActivityDate:           r.ActivityDate.Format("2006-01-02"),
 		Sport:                  strPtr(r.Sport),
 		SessionClass:           strPtr(string(r.SessionClass)),
+		SessionSubtype:         r.SessionSubtype,
+		HasRITWork:             r.HasRITWork,
 		AlgorithmVersion:       r.AlgorithmVersion,
 		CalibrationID:          r.CalibrationID,
 		CardioLoadRaw:          r.CardioLoadRaw,

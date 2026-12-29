@@ -366,7 +366,8 @@ export class MySqlDataProvider implements DataProvider {
               a.max_pace, a.avg_hr, a.max_hr, a.avg_cadence, a.max_cadence,
               a.avg_power, a.max_power, a.avg_step_len_cm, a.ascent_m,
               a.descent_m, t.training_dose AS stride_dose,t.algorithm_version,t.calibration_id, a.synced_at, t.computed_at, t.excluded_from_pmc, t.coverage_status AS load_coverage,
-              t.session_class AS stride_session_class, a.temperature,
+              t.session_class AS stride_session_class, t.session_subtype AS stride_session_subtype,
+              t.has_rit_work AS stride_has_rit_work, a.temperature,
               a.humidity, a.feels_like, a.wind_speed, a.sport_note, a.sport,
               a.feel, a.feel_note, a.vertical_oscillation_mm, a.ground_contact_time_ms,
               a.vertical_ratio_pct, a.pauses, a.provider, ${WATCH_STRENGTH_PREDICATE} AS is_strength
@@ -461,7 +462,8 @@ export class MySqlDataProvider implements DataProvider {
               a.max_pace, a.avg_hr, a.max_hr, a.avg_cadence, a.max_cadence,
               a.avg_power, a.max_power, a.avg_step_len_cm, a.ascent_m,
               a.descent_m, t.training_dose AS stride_dose,t.algorithm_version,t.calibration_id, a.synced_at, t.computed_at, t.excluded_from_pmc, t.coverage_status AS load_coverage,
-              t.session_class AS stride_session_class, a.temperature,
+              t.session_class AS stride_session_class, t.session_subtype AS stride_session_subtype,
+              t.has_rit_work AS stride_has_rit_work, a.temperature,
               a.humidity, a.feels_like, a.wind_speed, a.sport_note, a.sport,
               a.feel, a.feel_note, a.vertical_oscillation_mm, a.ground_contact_time_ms,
               a.vertical_ratio_pct, a.pauses, a.provider, ${WATCH_STRENGTH_PREDICATE} AS is_strength
@@ -1288,6 +1290,8 @@ function rowToActivity(row: RowDataPacket): Activity {
       : {}),
     strideDose: (row.stride_dose ?? null) as number | null,
     strideSessionClass: (row.stride_session_class ?? null) as string | null,
+    strideSessionSubtype: (row.stride_session_subtype ?? null) as string | null,
+    ...(row.stride_has_rit_work == null ? {} : { strideHasRitWork: row.stride_has_rit_work === 1 || row.stride_has_rit_work === true }),
     temperature: (row.temperature ?? null) as number | null,
     humidity: (row.humidity ?? null) as number | null,
     feelsLike: (row.feels_like ?? null) as number | null,

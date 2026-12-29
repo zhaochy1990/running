@@ -57,12 +57,13 @@ const scenarios = {
   raced: () => makeEvidence({ last_race: { date: "2026-10-24", distance_km: 42, days_ago: 2 } }),
 } as const;
 
-test("N=1..26 × 全场景：兜底意图全部通过 IntentSchema 与 11 条结构门", () => {
+test("N=1..30 × 全场景：兜底意图全部通过结构门", () => {
   const failures: string[] = [];
   for (const [scenario, make] of Object.entries(scenarios)) {
-    for (let N = 1; N <= 26; N++) {
+    for (let N = 1; N <= 30; N++) {
       const evidence = make();
       const intent = tableFallback(evidence, N);
+      assert.ok(!("taper_weeks" in intent));
       const checks = validatePhaseIntent(intent, N, evidence);
       const failed = checks.filter((c) => !c.pass).map((c) => `${c.id}:${c.detail}`);
       if (failed.length > 0) failures.push(`${scenario}/N=${N} → ${failed.join("; ")}`);
@@ -71,52 +72,27 @@ test("N=1..26 × 全场景：兜底意图全部通过 IntentSchema 与 11 条结
   assert.deepEqual(failures, []);
 });
 
-test("一周备赛的全马和半马兜底里程碑使用对应专项或赛前激活", () => {
-  const full = makeEvidence();
-  for (const distance of ["FM", "HM"] as const) {
-    const intent = tableFallback(makeEvidence({ target: { ...full.target, distance } }), 1);
-    const milestone = intent.milestones.find((entry) => entry.phase === "final_quality");
-    assert.ok(milestone);
-    assert.match(milestone.criterion, distance === "HM" ? /半马专项/ : /马拉松专项/);
-    assert.match(milestone.criterion, /赛前激活/);
-    assert.doesNotMatch(milestone.criterion, /30\s*km/i);
-  }
+test("极短周期基础期包含比赛周", () => {
+  const intent = tableFallback(makeEvidence(), 1);
+  assert.deepEqual(
+    intent.phases.map((x) => x.canonical),
+    ["foundation"],
+  );
+  assert.deepEqual(intent.gates, []);
+  assert.match(intent.milestones[0]!.criterion, /比赛/);
 });
-
 test("赛后 14 天内 → 首阶段 recovery；常态无 recovery 前置", () => {
   const raced = scenarios.raced();
   assert.equal(tableFallback(raced, 22).phases[0]?.canonical, "recovery");
   assert.notEqual(tableFallback(scenarios.base(), 22).phases[0]?.canonical, "recovery");
 });
 
-test("#813 declining 形态（avg4 ≪ avg8）：短跑道兜底 lo 夹到包络可达位（门全绿由全场景扫描覆盖）", () => {
-  const evidence = scenarios.declining();
-  const loOf = (n: number) => tableFallback(evidence, n).volume_bands.find((b) => b.phase === "transition_quality")?.weekly_km_min;
-  // N=7-10 复现区间：transition lo=avg8×1.1=66 从 avg4=25 起点爬不到 → 夹到各布局包络位
-  assert.equal(loOf(7), 41);
-  assert.equal(loOf(10), 56);
-  // 长跑道（N=22）avg8×1.1 布局内可达，夹持零扰动
-  assert.equal(loOf(22), 66);
-});
-
-test("≤6 周 final-only 形态：只允许 recovery/final_quality", () => {
-  for (let N = 1; N <= 6; N++) {
-    for (const make of [scenarios.base, scenarios.raced]) {
-      const intent = tableFallback(make(), N);
-      for (const p of intent.phases) assert.ok(p.canonical === "recovery" || p.canonical === "final_quality", `N=${N} 出现 ${p.canonical}`);
-    }
-  }
-});
-
-test("7-9 周：≤4 阶段且无 early_quality（坍缩阶梯：先砍 early）", () => {
-  for (let N = 7; N <= 9; N++) {
-    const intent = tableFallback(scenarios.base(), N);
-    assert.ok(intent.phases.length <= 4, `N=${N} 阶段数 ${intent.phases.length}`);
-    assert.ok(!intent.phases.some((p) => p.canonical === "early_quality"), `N=${N} 不应有 early_quality`);
-  }
-});
-
-test("有氧学分充分 → foundation 砍半并把周数让渡给 final_quality", () => {
+test("9周保留第二阶段，跳过第三阶段", () =>
+  assert.deepEqual(
+    tableFallback(makeEvidence(), 9).phases.map((x) => x.canonical),
+    ["foundation", "early_quality", "final_quality"],
+  ));
+test("历史月份学分不能替代近期准备度", () => {
   const aerobic = makeEvidence({
     phase_credit: {
       sustained_volume_months_ge40wk: 5,
@@ -128,22 +104,10 @@ test("有氧学分充分 → foundation 砍半并把周数让渡给 final_qualit
   });
   const normal = tableFallback(scenarios.base(), 23);
   const credited = tableFallback(aerobic, 23);
-  const weeksOf = (intent: ReturnType<typeof tableFallback>, c: string) => {
-    const p = intent.phases.find((x) => x.canonical === c);
-    return p ? p.end_week - p.start_week + 1 : 0;
-  };
-  assert.ok(weeksOf(credited, "foundation") < weeksOf(normal, "foundation"), "foundation 应压缩");
-  assert.ok(weeksOf(credited, "final_quality") > weeksOf(normal, "final_quality"), "final_quality 应获让渡");
+  assert.deepEqual(credited.phases, normal.phases);
 });
-
-test("伤退 → foundation 拉长（相对常态 ≥+1 周）且其体量带 ≤ 伤前峰值 70%", () => {
+test("伤退限制体量带", () => {
   const layout = tableFallback(scenarios.injured(), 23);
-  const normal = tableFallback(scenarios.base(), 23);
-  const weeksOf = (intent: ReturnType<typeof tableFallback>, c: string) => {
-    const p = intent.phases.find((x) => x.canonical === c);
-    return p ? p.end_week - p.start_week + 1 : 0;
-  };
-  assert.ok(weeksOf(layout, "foundation") >= weeksOf(normal, "foundation") + 1);
   const band = layout.volume_bands.find((b) => b.phase === "foundation");
   assert.ok(band);
   assert.ok(band.weekly_km_max <= 80 * 0.7 + 0.5, `伤后 foundation 带 ${band.weekly_km_max} 应 ≤ 56`);
@@ -243,17 +207,5 @@ test("raced N=7..9：recovery 前置不挤掉 foundation≥2 底线（坍缩让�
     const foundation = intent.phases.find((p) => p.canonical === "foundation");
     const fw = foundation ? foundation.end_week - foundation.start_week + 1 : 0;
     assert.ok(fw >= 2, `raced N=${N} foundation=${fw}w 应 ≥2（layout ${intent.phases.map((p) => p.canonical).join("→")}）`);
-  }
-});
-
-test("taper 属性：1-3 周且 ≤ final_quality 周数（全跑道扫描）", () => {
-  for (let N = 3; N <= 26; N++) {
-    for (const make of [scenarios.base, scenarios.raced]) {
-      const intent = tableFallback(make(), N);
-      const fq = intent.phases.find((p) => p.canonical === "final_quality");
-      assert.ok(fq, `N=${N} 缺 final_quality`);
-      assert.ok(intent.taper_weeks >= 1 && intent.taper_weeks <= 3);
-      assert.ok(intent.taper_weeks <= (fq ? fq.end_week - fq.start_week + 1 : 0));
-    }
   }
 });

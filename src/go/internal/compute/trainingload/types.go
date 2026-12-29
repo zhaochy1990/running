@@ -65,20 +65,22 @@ type Sample struct {
 // ActivityInput mirrors types.ActivityLoadInput. ActivityDate is a UTC-midnight
 // Shanghai civil day (like the calibration port).
 type ActivityInput struct {
-	LabelID      string
-	ActivityDate time.Time
-	Sport        string
-	SessionClass SessionClass
-	DurationS    *float64
-	DistanceM    *float64
-	AscentM      *float64
-	DescentM     *float64
-	AvgHR        *float64
-	MaxHR        *float64
-	AvgPower     *float64
-	CaloriesKcal *float64
-	Samples      []Sample
-	RPE          *int
+	LabelID        string
+	ActivityDate   time.Time
+	Sport          string
+	SessionClass   SessionClass
+	SessionSubtype *string
+	HasRITWork     *bool
+	DurationS      *float64
+	DistanceM      *float64
+	AscentM        *float64
+	DescentM       *float64
+	AvgHR          *float64
+	MaxHR          *float64
+	AvgPower       *float64
+	CaloriesKcal   *float64
+	Samples        []Sample
+	RPE            *int
 }
 
 // CalibrationSnapshot mirrors types.CalibrationSnapshot (the load-relevant
@@ -99,6 +101,8 @@ type ActivityLoadResult struct {
 	ActivityDate           time.Time
 	Sport                  string
 	SessionClass           SessionClass
+	SessionSubtype         *string
+	HasRITWork             *bool
 	DurationMinutes        *float64
 	AlgorithmVersion       int
 	CalibrationID          *int

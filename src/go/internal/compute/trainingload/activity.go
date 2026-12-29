@@ -140,6 +140,8 @@ func ComputeActivityLoad(a ActivityInput, cal CalibrationSnapshot) ActivityLoadR
 		ActivityDate:           a.ActivityDate,
 		Sport:                  a.Sport,
 		SessionClass:           a.SessionClass,
+		SessionSubtype:         a.SessionSubtype,
+		HasRITWork:             a.HasRITWork,
 		DurationMinutes:        durMinPtr,
 		AlgorithmVersion:       ModelVersion,
 		CalibrationID:          cal.ID,

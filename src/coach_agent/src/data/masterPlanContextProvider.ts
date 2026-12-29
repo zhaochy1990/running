@@ -48,7 +48,11 @@ export class DataProviderMasterPlanContextProvider implements MasterPlanContextP
       shanghaiDay: activity.shanghaiDay,
       name: activity.name,
       distanceM: activity.distanceM,
+      sport: activity.sport,
+      sportName: activity.sportName,
       strideSessionClass: activity.strideSessionClass,
+      strideSessionSubtype: activity.strideSessionSubtype ?? null,
+      ...(activity.strideHasRitWork != null ? { strideHasRitWork: activity.strideHasRitWork } : {}),
       durationS: activity.durationS,
       strideDose: activity.strideDose,
     }));

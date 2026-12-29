@@ -81,7 +81,8 @@ export interface PhaseSpan {
 export function phaseSpansOf(policy: PhaseDivisionIntent): PhaseSpan[] {
   const sorted = [...policy.phases].sort((a, b) => a.start_week - b.start_week);
   return sorted.flatMap((phase) => {
-    const taperStart = phase.canonical === "final_quality" ? Math.max(phase.start_week, phase.end_week - policy.taper_weeks + 1) : null;
+    const taperStart =
+      "taper_weeks" in policy && phase.canonical === "final_quality" ? Math.max(phase.start_week, phase.end_week - policy.taper_weeks + 1) : null;
     if (taperStart === null) return [{ phase, name: V2_PHASE_NAME[phase.canonical], start: phase.start_week, end: phase.end_week }];
     return [
       ...(taperStart > phase.start_week ? [{ phase, name: V2_PHASE_NAME[phase.canonical], start: phase.start_week, end: taperStart - 1 }] : []),
@@ -154,7 +155,8 @@ export function buildV2Snapshot(input: SnapshotInput): MasterPlan {
 
   const phases: MasterPlan["phases"] = spans.map((span) => {
     const weeks = skeleton.weeks.filter((week) => week.week >= span.start && week.week <= span.end);
-    const band = policy.volume_bands.find((item) => item.phase === span.phase.name);
+    const matches = (ref: string) => ref === span.phase.name || ref === span.phase.canonical;
+    const band = policy.volume_bands.find((item) => matches(item.phase));
     const km = weeks.map((week) => week.km);
     const sessions = weeks.flatMap((week) => sessionsByWeek.get(week.week) ?? []);
     return {
@@ -166,14 +168,14 @@ export function buildV2Snapshot(input: SnapshotInput): MasterPlan {
       weekly_distance_km_high: band?.weekly_km_max ?? Math.max(...km, 0),
       key_session_types: [...new Set(sessions.map((workout) => toKeySession(workout, raceDate, easyPace)?.type).filter((type) => type != null))],
       milestones: phaseMilestones(
-        policy.milestones.filter((milestone) => milestone.phase === span.phase.name),
+        policy.milestones.filter((milestone) => matches(milestone.phase)),
         weekEnd(planStartMonday, span.end),
         raceDate,
         weekStart(planStartMonday, span.start),
         weekEnd(planStartMonday, span.end),
       ),
       key_workouts: [...new Set(sessions.map((workout) => workout.name))].join("；") || "以有氧课为主",
-      monitoring_triggers: policy.gates.filter((gate) => gate.phase === span.phase.name).map((gate) => `${gate.signal}：${gate.criterion}`),
+      monitoring_triggers: policy.gates.filter((gate) => matches(gate.phase)).map((gate) => `${gate.signal}：${gate.criterion}`),
       coach_note: `${span.phase.training_goal}；块模式 ${span.phase.block_mode}。`,
       strength: {
         // #222：阶段页展示阶段目标频次 = 用户选择 ∩ 阶段上限（周级减量/赛周归零

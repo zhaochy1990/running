@@ -120,177 +120,361 @@
       "additionalProperties": {}
     },
     "policy": {
-      "type": "object",
-      "properties": {
-        "phases": {
-          "minItems": 1,
-          "maxItems": 6,
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "canonical": {
-                "type": "string",
-                "enum": [
-                  "recovery",
-                  "foundation",
-                  "early_quality",
-                  "transition_quality",
-                  "final_quality"
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "phases": {
+              "minItems": 1,
+              "maxItems": 6,
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "canonical": {
+                    "type": "string",
+                    "enum": [
+                      "recovery",
+                      "foundation",
+                      "early_quality",
+                      "transition_quality",
+                      "final_quality"
+                    ]
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "start_week": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
+                  },
+                  "end_week": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
+                  },
+                  "primary_goal": {
+                    "type": "string",
+                    "enum": [
+                      "recovery",
+                      "aerobic_base",
+                      "speed",
+                      "aerobic_power",
+                      "threshold",
+                      "race_specificity"
+                    ]
+                  },
+                  "training_goal": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "block_mode": {
+                    "type": "string",
+                    "enum": [
+                      "light",
+                      "progressive",
+                      "progressive_quality",
+                      "plateau"
+                    ]
+                  },
+                  "rationale": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "canonical",
+                  "name",
+                  "start_week",
+                  "end_week",
+                  "primary_goal",
+                  "training_goal",
+                  "block_mode",
+                  "rationale"
                 ]
-              },
-              "name": {
-                "type": "string",
-                "minLength": 1
-              },
-              "start_week": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 9007199254740991
-              },
-              "end_week": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 9007199254740991
-              },
-              "primary_goal": {
-                "type": "string",
-                "enum": [
-                  "recovery",
-                  "aerobic_base",
-                  "speed",
-                  "threshold",
-                  "race_specificity"
+              }
+            },
+            "milestones": {
+              "minItems": 1,
+              "maxItems": 8,
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "phase": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "signal": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "criterion": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "phase",
+                  "signal",
+                  "criterion"
                 ]
-              },
-              "training_goal": {
-                "type": "string",
-                "minLength": 1
-              },
-              "block_mode": {
-                "type": "string",
-                "enum": [
-                  "light",
-                  "progressive",
-                  "progressive_quality",
-                  "plateau"
+              }
+            },
+            "gates": {
+              "maxItems": 4,
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "phase": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "signal": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "criterion": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "action_if_missed": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "phase",
+                  "signal",
+                  "criterion",
+                  "action_if_missed"
                 ]
-              },
-              "rationale": {
-                "type": "string",
-                "minLength": 1
               }
             },
-            "required": [
-              "canonical",
-              "name",
-              "start_week",
-              "end_week",
-              "primary_goal",
-              "training_goal",
-              "block_mode",
-              "rationale"
-            ]
-          }
-        },
-        "taper_weeks": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 3
-        },
-        "milestones": {
-          "minItems": 1,
-          "maxItems": 8,
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "phase": {
-                "type": "string",
-                "minLength": 1
-              },
-              "signal": {
-                "type": "string",
-                "minLength": 1
-              },
-              "criterion": {
-                "type": "string",
-                "minLength": 1
+            "volume_bands": {
+              "minItems": 1,
+              "maxItems": 6,
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "phase": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "weekly_km_min": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "weekly_km_max": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  }
+                },
+                "required": [
+                  "phase",
+                  "weekly_km_min",
+                  "weekly_km_max"
+                ]
               }
             },
-            "required": [
-              "phase",
-              "signal",
-              "criterion"
-            ]
-          }
+            "periodization_version": {
+              "type": "string",
+              "const": "daniels_10_2_v1"
+            },
+            "limit_to_easy": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "phases",
+            "milestones",
+            "gates",
+            "volume_bands",
+            "periodization_version",
+            "limit_to_easy"
+          ],
+          "additionalProperties": false
         },
-        "gates": {
-          "minItems": 2,
-          "maxItems": 3,
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "phase": {
-                "type": "string",
-                "minLength": 1
-              },
-              "signal": {
-                "type": "string",
-                "minLength": 1
-              },
-              "criterion": {
-                "type": "string",
-                "minLength": 1
-              },
-              "action_if_missed": {
-                "type": "string",
-                "minLength": 1
+        {
+          "type": "object",
+          "properties": {
+            "phases": {
+              "minItems": 1,
+              "maxItems": 6,
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "canonical": {
+                    "type": "string",
+                    "enum": [
+                      "recovery",
+                      "foundation",
+                      "early_quality",
+                      "transition_quality",
+                      "final_quality"
+                    ]
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "start_week": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
+                  },
+                  "end_week": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
+                  },
+                  "primary_goal": {
+                    "type": "string",
+                    "enum": [
+                      "recovery",
+                      "aerobic_base",
+                      "speed",
+                      "aerobic_power",
+                      "threshold",
+                      "race_specificity"
+                    ]
+                  },
+                  "training_goal": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "block_mode": {
+                    "type": "string",
+                    "enum": [
+                      "light",
+                      "progressive",
+                      "progressive_quality",
+                      "plateau"
+                    ]
+                  },
+                  "rationale": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "canonical",
+                  "name",
+                  "start_week",
+                  "end_week",
+                  "primary_goal",
+                  "training_goal",
+                  "block_mode",
+                  "rationale"
+                ]
               }
             },
-            "required": [
-              "phase",
-              "signal",
-              "criterion",
-              "action_if_missed"
-            ]
-          }
-        },
-        "volume_bands": {
-          "minItems": 1,
-          "maxItems": 6,
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "phase": {
-                "type": "string",
-                "minLength": 1
-              },
-              "weekly_km_min": {
-                "type": "number",
-                "minimum": 0
-              },
-              "weekly_km_max": {
-                "type": "number",
-                "exclusiveMinimum": 0
+            "taper_weeks": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3
+            },
+            "milestones": {
+              "minItems": 1,
+              "maxItems": 8,
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "phase": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "signal": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "criterion": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "phase",
+                  "signal",
+                  "criterion"
+                ]
               }
             },
-            "required": [
-              "phase",
-              "weekly_km_min",
-              "weekly_km_max"
-            ]
-          }
+            "gates": {
+              "minItems": 2,
+              "maxItems": 3,
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "phase": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "signal": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "criterion": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "action_if_missed": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "phase",
+                  "signal",
+                  "criterion",
+                  "action_if_missed"
+                ]
+              }
+            },
+            "volume_bands": {
+              "minItems": 1,
+              "maxItems": 6,
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "phase": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "weekly_km_min": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "weekly_km_max": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  }
+                },
+                "required": [
+                  "phase",
+                  "weekly_km_min",
+                  "weekly_km_max"
+                ]
+              }
+            }
+          },
+          "required": [
+            "phases",
+            "taper_weeks",
+            "milestones",
+            "gates",
+            "volume_bands"
+          ],
+          "additionalProperties": false
         }
-      },
-      "required": [
-        "phases",
-        "taper_weeks",
-        "milestones",
-        "gates",
-        "volume_bands"
       ]
     },
     "skeleton": {

@@ -704,7 +704,7 @@ function buildVMs(plan: SeasonPlanContent, chartMetric: 'km' | 'lr', chosenPhase
         label: milestoneSignalLabel(m.signal),
         criterion: m.criterion,
       })),
-      milestoneScope: policyPhase?.canonical === 'final_quality' ? '比赛专项与赛前减量的共同检查点' : '',
+      milestoneScope: policyPhase?.canonical === 'final_quality' && plan.display_phases?.some(p=>p.id==='taper') ? '比赛专项与赛前减量的共同检查点' : '',
       strengthPerWeek: chosen.strength?.sessions_per_week != null ? `${chosen.strength.sessions_per_week} 次/周` : '',
       strengthFocus: chosen.strength?.focus || '',
       recoveryText: chosen.recovery?.sleep_target_hours ? `睡眠目标 ${chosen.recovery.sleep_target_hours} 小时` : chosen.recovery?.focus || '',

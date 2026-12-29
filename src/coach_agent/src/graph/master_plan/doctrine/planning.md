@@ -2,18 +2,14 @@
 
 This doctrine governs FM/HM strategic season plans. It is input to strategy and skeleton roles; deterministic rules and reviewers remain authoritative quality gates.
 
-## Phase And Taper
+## Daniels phases
 
-- Use only phases supported by the plan schema and cover every natural Monday-Sunday week through race day and optional post-race recovery.
-- FM taper normally spans the final two weeks. The largest race-specific rehearsal belongs about three to four weeks before race day and must be followed by absorption, not another maximal rehearsal.
-- HM taper is shorter, normally one week. Do not apply an FM taper template to HM.
-- Recovery weeks reduce the previous load week by roughly 20-30%. Recovery does not reset the next load-week ramp anchor.
+Use the supplied allocation from Figure 10-2 including the STRIDE 25–30 week extension. Keep the existing recovery decision. Within the selected phases, use easy running, repetitions, intervals, then threshold and event-specific training. Keep the race in its assigned phase and count it as a quality session. An additional activation depends on availability and load. Preserve the existing load and recovery limits.
 
 ## Strategic Weekly Skeleton
 
 - Include only adaptation-driving sessions: long run, threshold, tempo, interval, VO2max, hill, race pace, test/tune-up race, race, or a strategic strength checkpoint.
 - Omit easy, recovery, commute, and filler runs. Weekly Plan later distributes the remaining volume.
-- Load weeks contain one to three strategic sessions; recovery weeks zero or one. Race week contains the target race plus at most one independent midweek race-pace activation: prescribe 10-15km at marathon pace for FM or 8-10km at half-marathon pace for HM, with warm-up and cooldown included in that same complete workout object.
 - At most two hard running stimuli per week. A long run with embedded MP/HMP/RP is itself a hard stimulus and must not be duplicated as a separate race-pace session.
 - Weekly high includes all distance-based strategic sessions. Keep the long run normally within 35% of weekly high, subject to later frequency-specific rules.
 

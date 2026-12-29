@@ -17,22 +17,20 @@ import { DaySchema, MasterPlanSchema } from "./schemas.js";
 
 // ── policy：L2 阶段划分意图（daniels.md §1/§2.2）──────────────────────────────
 //
-// canonical 五值对齐 Daniels' Running Formula：recovery 是本体系对丹尼尔斯的
-// 正式化补充；taper 不是阶段，是 final_quality 的必填属性 taper_weeks（结构
-// 参数归意图层，削减深度归载荷层）。旧枚举 base/speed/build/marathon 弃用。
 
 export { PHASE_CANONICAL } from "./displayPhases.js";
 export type PhaseCanonical = z.infer<typeof PHASE_CANONICAL>;
 
 /** 阶段能力重点（顺序与 canonical 对齐丹尼尔斯 Phase 1-4 职能）。 */
-export const PHASE_PRIMARY_GOAL = z.enum(["recovery", "aerobic_base", "speed", "threshold", "race_specificity"]);
+export const PHASE_PRIMARY_GOAL = z.enum(["recovery", "aerobic_base", "speed", "aerobic_power", "threshold", "race_specificity"]);
 export type PhasePrimaryGoal = z.infer<typeof PHASE_PRIMARY_GOAL>;
 
 /** 块形状（daniels.md §3.4：阶段目标决定块模式；载荷层按此物化）。 */
 export const PHASE_BLOCK_MODE = z.enum(["light", "progressive", "progressive_quality", "plateau"]);
 export type PhaseBlockMode = z.infer<typeof PHASE_BLOCK_MODE>;
 
-export const PhaseDivisionIntentSchema = z.object({
+export const DANIELS_VERSION = "daniels_10_2_v1" as const;
+const PhaseIntentBase = z.object({
   phases: z
     .array(
       z.object({
@@ -48,14 +46,11 @@ export const PhaseDivisionIntentSchema = z.object({
     )
     .min(1)
     .max(6),
-  /** final_quality 内的减量周数（削减深度归载荷层）。 */
-  taper_weeks: z.number().int().min(1).max(3),
   /** 阶段出口里程碑：final_quality 之外每阶段至少 1 条，绑可观察信号。 */
   milestones: z
     .array(z.object({ phase: z.string().min(1), signal: z.string().min(1), criterion: z.string().min(1) }))
     .min(1)
     .max(8),
-  /** 阶段间 gate 2-3 条，供执行回路在块边界选择回补场景。 */
   gates: z
     .array(
       z.object({
@@ -65,14 +60,29 @@ export const PhaseDivisionIntentSchema = z.object({
         action_if_missed: z.string().min(1),
       }),
     )
-    .min(2)
-    .max(3),
+    .max(4),
   /** 每阶段周量护栏，由证据推导（I8 门校验），非 LLM 自由发明。 */
   volume_bands: z
     .array(z.object({ phase: z.string().min(1), weekly_km_min: z.number().min(0), weekly_km_max: z.number().positive() }))
     .min(1)
     .max(6),
 });
+export const DanielsIntentSchema = PhaseIntentBase.extend({
+  periodization_version: z.literal(DANIELS_VERSION),
+  limit_to_easy: z.boolean(),
+}).strict();
+export const PhaseDivisionIntentSchema = z.union([
+  DanielsIntentSchema,
+  z
+    .object({
+      phases: PhaseIntentBase.shape.phases,
+      taper_weeks: z.int().min(1).max(3),
+      milestones: PhaseIntentBase.shape.milestones,
+      gates: PhaseIntentBase.shape.gates.min(2).max(3),
+      volume_bands: PhaseIntentBase.shape.volume_bands,
+    })
+    .strict(),
+]);
 export type PhaseDivisionIntent = z.infer<typeof PhaseDivisionIntentSchema>;
 
 // ── skeleton：L3 载荷层产物（daniels-l3-load.md §3）───────────────────────────
@@ -282,5 +292,25 @@ export const MasterPlanV3Schema = MasterPlanSchema.extend({
    * #222 力量偏好两项随 content 落库（读回侧缺省视为「未设置」，滚动继续只出跑课并提示补选）。
    */
   availability: MasterPlanAvailabilitySchema.optional(),
+}).superRefine((plan, ctx) => {
+  if (!("periodization_version" in plan.policy)) return;
+  const { phases } = plan.policy;
+  const weeks = plan.skeleton.weeks;
+  if (
+    plan.display_phases?.length !== phases.length ||
+    phases.some((p, i) => {
+      const display = plan.display_phases?.[i];
+      return display?.id !== p.canonical || display.start_week !== p.start_week || display.end_week !== p.end_week;
+    })
+  )
+    ctx.addIssue({ code: "custom", path: ["display_phases"], message: "display intervals must match the training phases" });
+  if (
+    weeks.length !== plan.total_weeks ||
+    weeks.some((w, i) => {
+      const phase = phases.find((p) => w.week >= p.start_week && w.week <= p.end_week);
+      return w.week !== i + 1 || w.canonical !== phase?.canonical || w.role === "taper" || (w.role === "race") !== (w.week === plan.total_weeks);
+    })
+  )
+    ctx.addIssue({ code: "custom", path: ["skeleton", "weeks"], message: "weekly roles must match the Daniels season and end with the race" });
 });
 export type MasterPlanV3 = z.infer<typeof MasterPlanV3Schema>;

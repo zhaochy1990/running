@@ -1,5 +1,9 @@
 # L1 证据层——详细设计
 
+## 新计划近期训练证据
+
+按上海自然周统计最近六个完整周的不同跑步日、最长连续未跑天数和最近四个完整周的 R/I/T 质量课次数。只使用实际活动，对缺失或不足的证据保守处理。月度学分保留作描述。具体准入条件见 [L2 分期](daniels-l2-phase-division.md)。
+
 > 归属：[daniels.md 总览](./daniels.md) · 随 devops#782 交付（current_capability / improvement_pct 随 devops#789）· 治理规则同总览（只录已拍板决定）。数据结构与第六轮已验证的 spike 证据层一致（`spikePhaseIntent.ts buildEvidence`），标注 ⏳ 的为待拍板扩展。
 
 ## 1. 定位
@@ -11,7 +15,7 @@
 | 参数 | 类型 | 说明 |
 |---|---|---|
 | `snapshot` | `ContextSnapshot` | master plan 现有快照（体能/PB/周序列/比赛史/伤病/gap 期），走 DataProvider |
-| `activities` | `PhasingActivityInput[]` | 活动行投影（shanghaiDay/name/sport/sportName/distanceM/strideSessionClass），测试 fixture 直接满足 |
+| `activities` | `PhasingActivityInput[]` | 活动行投影（shanghaiDay/name/sport/sportName/distanceM/strideSessionClass，另有可选的 strideSessionSubtype、strideHasRitWork），测试 fixture 直接满足 |
 | `goal` | `PhasingGoalInput` | 目标参数（见下；生产来源=`race_goals` 表 status=active 的 A 赛目标，由调用方转换） |
 | `asOf` | `string` | 锚定日期 YYYY-MM-DD（周一；历史回放/测试用，生产=当天） |
 
@@ -30,7 +34,7 @@ interface PhasingGoalInput {
 
 | 数据 | 来源 |
 |---|---|
-| 活动与分类 | `activities` ⋈ `activity_training_load`（session_class；跑步判定=有 sport 信息走 `isRunningActivity` 防骑行污染，无则退回 >2km 距离阈值） |
+| 活动与分类 | `activities` ⋈ `activity_training_load`（session_class、session_subtype、has_rit_work）。跑步判定使用 `isRunLikeActivity`。近期质量课只计已确认的 R、I、T，以及明确包含这些强度段的 mixed，详见[实跑证据](../training-load.md#实跑质量课子类型与最近六周回填)。 |
 | 比赛史 | `race_history`（快照）+ session_class=race ≥10km |
 | 体能 | 快照 `fitness_state`（CTL/ATL/form，PMC 已算） |
 | PB | 快照 `personal_bests` |

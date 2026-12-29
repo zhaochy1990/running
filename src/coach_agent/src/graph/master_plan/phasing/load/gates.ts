@@ -38,6 +38,7 @@ export function validateLoad(
   confirmedLongRunKm = 0,
   written?: ReadonlySet<number>,
 ): LoadCheck[] {
+  const modern = "periodization_version" in intent;
   const hm = distance === "HM";
   const checks: LoadCheck[] = [];
   const km = weeks.map((w) => w.km);
@@ -171,35 +172,54 @@ export function validateLoad(
   // 无平台参照的全程 taper 布局退回 taper 段内单调。削减深度（平台参照=
   // final_quality 非赛周最大 km；N=1 单周跑道与无平台参照的衰退跑道豁免子判据
   // ——赛周即全计划，无 taper 结构可验）
-  const raceKm = km.at(-1)!;
-  const nonRaceKm = raceKm - (hm ? 21.0975 : RACE_KM);
-  const activationOk = hm
-    ? nonRaceKm >= -TOLERANCE_KM && nonRaceKm <= peak * 0.25 + TOLERANCE_KM
-    : nonRaceKm >= ACTIVATION_MIN_KM - TOLERANCE_KM && nonRaceKm <= ACTIVATION_MAX_KM + TOLERANCE_KM;
-  const arcStart = weeks.findLastIndex((w) => w.canonical === "final_quality" && w.role === "progress");
-  const taperKms = weeks.filter((w) => w.role === "taper").map((w) => w.km);
-  const monoDown =
-    arcStart >= 0
-      ? weeks
-          .slice(arcStart, -1)
-          .filter((w) => isPlan(w.week))
-          .every((x, i, arr) => i === 0 || x.km <= arr[i - 1]!.km + TOLERANCE_KM)
-      : taperKms.every((x, i) => i === 0 || x <= taperKms[i - 1]! + TOLERANCE_KM);
-  const plateauRef = Math.max(0, ...weeks.filter((w) => w.canonical === "final_quality" && w.role !== "race").map((w) => w.km));
-  const singleWeek = weeks.length < 2;
-  const cutDepthOk = singleWeek || plateauRef <= 0 || (raceKm >= plateauRef * 0.5 - TOLERANCE_KM && raceKm <= plateauRef * 0.7 + TOLERANCE_KM) || activationOk;
-  const bandOk = singleWeek || (raceKm >= (hm ? 21.0975 : RACE_KM) - TOLERANCE_KM && ((raceKm <= peak * 0.72 && raceKm >= peak * 0.35) || activationOk));
-  checks.push({
-    id: "L4 taper",
-    pass: bandOk && monoDown && cutDepthOk,
-    detail: singleWeek
-      ? "单周跑道豁免"
-      : `赛周${raceKm}/峰${r1(peak)}=${r1(raceKm / peak)} 弧单调${monoDown ? "✓" : "✗"} 削减${plateauRef > 0 ? r1((1 - raceKm / plateauRef) * 100) : "?"}%`,
-  });
-
+  if (modern) {
+    const last = weeks.at(-1)!;
+    checks.push({
+      id: "L4 比赛周",
+      pass:
+        last.role === "race" &&
+        last.lr === null &&
+        last.km >= (hm ? 21.0975 : RACE_KM) - TOLERANCE_KM &&
+        weeks.slice(0, -1).every((w) => w.role !== "race" && w.role !== "taper"),
+      detail: "目标比赛独立计入最后一周",
+    });
+  } else {
+    const raceKm = km.at(-1)!;
+    const nonRaceKm = raceKm - (hm ? 21.0975 : RACE_KM);
+    const activationOk = hm
+      ? nonRaceKm >= -TOLERANCE_KM && nonRaceKm <= peak * 0.25 + TOLERANCE_KM
+      : nonRaceKm >= ACTIVATION_MIN_KM - TOLERANCE_KM && nonRaceKm <= ACTIVATION_MAX_KM + TOLERANCE_KM;
+    const arcStart = weeks.findLastIndex((w) => w.canonical === "final_quality" && w.role === "progress");
+    const taperKms = weeks.filter((w) => w.role === "taper").map((w) => w.km);
+    const monoDown =
+      arcStart >= 0
+        ? weeks
+            .slice(arcStart, -1)
+            .filter((w) => isPlan(w.week))
+            .every((x, i, arr) => i === 0 || x.km <= arr[i - 1]!.km + TOLERANCE_KM)
+        : taperKms.every((x, i) => i === 0 || x <= taperKms[i - 1]! + TOLERANCE_KM);
+    const plateauRef = Math.max(0, ...weeks.filter((w) => w.canonical === "final_quality" && w.role !== "race").map((w) => w.km));
+    const singleWeek = weeks.length < 2;
+    const cutDepthOk =
+      singleWeek || plateauRef <= 0 || (raceKm >= plateauRef * 0.5 - TOLERANCE_KM && raceKm <= plateauRef * 0.7 + TOLERANCE_KM) || activationOk;
+    const bandOk = singleWeek || (raceKm >= (hm ? 21.0975 : RACE_KM) - TOLERANCE_KM && ((raceKm <= peak * 0.72 && raceKm >= peak * 0.35) || activationOk));
+    checks.push({
+      id: "L4 taper",
+      pass: bandOk && monoDown && cutDepthOk,
+      detail: singleWeek
+        ? "单周跑道豁免"
+        : `赛周${raceKm}/峰${r1(peak)}=${r1(raceKm / peak)} 弧单调${monoDown ? "✓" : "✗"} 削减${plateauRef > 0 ? r1((1 - raceKm / plateauRef) * 100) : "?"}%`,
+    });
+  }
   // 门 6：块内微阶梯存在性——至少一块 ≥3 个建设周呈 0.97/1/1.03 微递进
   // （非平台直排；全帽压制/短跑道无 3 周块时豁免）；历史周是平的事实，只数计划周
-  const stairBlocks = [...blocks.values()].filter((ws) => ws.filter((w) => w.role === "progress" && isPlan(w.week)).length >= 3);
+  const stairBlocks = [...blocks.values()]
+    .filter((ws) => {
+      if (!modern) return true;
+      const band = bandOf(intent, phaseAt(ws[0]!.week));
+      return !band || band.weekly_km_max - band.weekly_km_min >= TOLERANCE_KM;
+    })
+    .filter((ws) => ws.filter((w) => w.role === "progress" && isPlan(w.week)).length >= 3);
   const stairOk =
     stairBlocks.length === 0 ||
     stairBlocks.some((ws) => {
