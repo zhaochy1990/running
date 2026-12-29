@@ -159,6 +159,26 @@ const customWorkoutCard = {
     ['3组 × 4km @ 3\'50"–4\'00"/km（组休 3分钟）', '6组 × 400m @ 3\'25"–3\'35"/km（组休 1分30秒）'],
     'multi-segment workout displays segment breakdown',
   );
+  const longWorkout = {
+    ...customWorkoutCard,
+    spec: {
+      ...customWorkoutCard.spec,
+      blocks: [
+        ...customWorkoutCard.spec.blocks,
+        ...customWorkoutCard.spec.blocks,
+        ...customWorkoutCard.spec.blocks,
+        { repeat: 2, steps: [
+          { step_kind: 'rest', duration: { kind: 'time_s', value: 60 } },
+          { step_kind: 'cooldown', duration: { kind: 'open' } },
+        ] },
+      ],
+    },
+  };
+  for (const reissue of [false, true]) {
+    const card = buildCoachCard({ $type: 'custom-workout', data: { ...longWorkout, reissue } }, undefined);
+    eq(card?.notes?.length, 7, 'all blocks including duplicates');
+    eq(card?.notes?.[6], '2组 × （休息：1分钟 + 放松：不定时长）', 'final block keeps step order');
+  }
   const steadyWorkout = {
     ...customWorkoutCard,
     name: '14km 有氧跑',

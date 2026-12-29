@@ -380,7 +380,6 @@ button.rest-card__coach {
 .workout__chart {
   display: flex;
   align-items: flex-end;
-  gap: 8rpx;
   height: 128rpx;
 }
 

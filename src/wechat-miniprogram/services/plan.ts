@@ -299,7 +299,7 @@ function integerOrDash(value: number | null | undefined): string {
  * 真实比例不钳制）。work 段按目标配速/心率做分段线性映射；课内 work 分数
  * 跨度 ≥3 时再相对归一到 [55,95]，保证递进/间歇课的梯度可见。step.rest /
  * 独立休息步为零高度占位（保留槽位形成空档，休息不是训练、不画柱）。
- * 首段淡化为设计稿的 60% 透明度形态。返回最多 16 根柱，超出则均匀采样。
+ * 首段淡化为设计稿的 60% 透明度形态。
  */
 function deriveIntensityBars(
   blocks: Array<{ steps: WorkoutStep[]; repeat: number }>,
@@ -324,20 +324,19 @@ function deriveIntensityBars(
   for (const block of blocks) {
     for (let r = 0; r < Math.max(1, block.repeat); r++) {
       for (const step of block.steps) {
-        if (step.step_kind === 'rest' || step.step_kind === 'recovery') {
+        if (step.step_kind === 'rest') {
           raw.push({ pct: null, weight: estimateStepSeconds(step, fallbackPace) });
-          continue;
-        }
-        if (step.step_kind === 'warmup' || step.step_kind === 'cooldown') {
+        } else if (step.step_kind === 'warmup' || step.step_kind === 'cooldown' || step.step_kind === 'recovery') {
           raw.push({
-            pct: step.step_kind === 'warmup' ? 35 : 25,
+            pct: { warmup: 35, cooldown: 25, recovery: 45 }[step.step_kind],
             weight: estimateStepSeconds(step, fallbackPace),
             fixed: true,
           });
-          continue;
+        } else {
+          const pct = stepIntensity(step);
+          workScores.push(pct);
+          raw.push({ pct, weight: estimateStepSeconds(step, fallbackPace) });
         }
-        workScores.push(stepIntensity(step));
-        raw.push({ pct: stepIntensity(step), weight: estimateStepSeconds(step, fallbackPace) });
         if (step.rest) raw.push({ pct: null, weight: estimateRestSeconds(step.rest) });
       }
     }
@@ -355,8 +354,7 @@ function deriveIntensityBars(
     if (hi - lo < 3) return clampPct(s);
     return clampPct(55 + ((s - lo) / (hi - lo)) * 40);
   };
-  const sampled = raw.length > 16 ? sampleEvenly(raw, 16) : raw;
-  return sampled.map((e, i) => ({
+  return raw.map((e, i) => ({
     pct: e.pct === null ? 0 : e.fixed ? clampPct(e.pct) : normalize(e.pct),
     weight: e.weight,
     dim: i === 0,
@@ -386,7 +384,7 @@ function estimateRestSeconds(rest: WorkoutStepRest): number {
   return NON_TIME_REST_DEFAULT_S;
 }
 
-/** 整课估时（秒，全量求和不受柱状图采样影响）：落库 total_duration_s 缺失时
+/** 整课估时（秒）：落库 total_duration_s 缺失时
  * 的展示兜底（配速中值折算，10-20 用户拍板）。课表详情页复用同一口径。 */
 export function estimateWorkoutSeconds(
   blocks: Array<{ steps: WorkoutStep[]; repeat: number }>,
@@ -460,15 +458,6 @@ function piecewise(x: number, anchors: Array<[number, number]>): number {
     if (x <= x2) return y1 + ((x - x1) / (x2 - x1)) * (y2 - y1);
   }
   return last[1];
-}
-
-function sampleEvenly<T>(arr: T[], count: number): T[] {
-  const out: T[] = [];
-  for (let i = 0; i < count; i++) {
-    const idx = Math.round((i * (arr.length - 1)) / (count - 1));
-    out.push(arr[idx]);
-  }
-  return out;
 }
 
 /** 组装指定日期（上海 YYYY-MM-DD）的视图模型。无训练时返回空列表，无营养时返回 null。 */

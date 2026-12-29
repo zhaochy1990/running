@@ -12,6 +12,7 @@ import 'package:stride/core/router/routes.dart';
 import 'package:stride/core/theme/tokens.dart';
 import 'package:stride/data/models/activity.dart';
 import 'package:stride/data/models/weekly_plan.dart';
+import 'package:stride/features_v2/training/day_view.dart';
 import 'package:stride/features_v2/training/providers/training_providers.dart';
 import 'package:stride/features_v2/training/training_screen.dart';
 
@@ -25,6 +26,38 @@ WeeklyPlanDetail _emptyWeekPlan() => const WeeklyPlanDetail(
 );
 
 void main() {
+  test('long workouts keep each interval and attached rest in order', () {
+    const date = '2026-12-29';
+    final plan = WeeklyPlanDetail.fromJson({
+      'content': {
+        'sessions': [
+          {
+            'kind': 'run',
+            'date': date,
+            'spec': {
+              'blocks': [
+                {
+                  'repeat': 10,
+                  'steps': [
+                    {
+                      'step_kind': 'work',
+                      'duration': {'kind': 'distance_m', 'value': 400},
+                      'target': {'kind': 'pace_s_km', 'low': 200, 'high': 210},
+                      'rest': {'kind': 'time_s', 'value': 60},
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    });
+    final bars = buildDayView(plan, date).workout!.intensityBars;
+    expect(bars.map((b) => b.seconds), [for (var i = 0; i < 10; i++) ...[82, 60]]);
+    expect(bars.where((b) => b.pct == 0), hasLength(10));
+  });
+
   testWidgets('empty-workout card spans the full available width', (
     tester,
   ) async {

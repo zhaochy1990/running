@@ -167,6 +167,19 @@ public enum CoachCardRegistry {
     private static func customWorkout(_ wire: CoachCardWire) -> View? {
         guard let card = parseCustomWorkout(wire) else { return nil }
         let dayLabel = monthDayLabel(card.date)
+        let segments: String
+        if let spec = try? JSONDecoder().decode(RunWorkoutSpec.self, from: card.spec) {
+            segments = buildRunGroups(spec: spec).map { group in
+                let prefix = group.repeatCount > 1 ? "\(group.repeatCount)组 × " : ""
+                let steps = group.rows.map { row in
+                    [row.kindLabel, row.main, row.hrCapText].filter { !$0.isEmpty }.joined(separator: " ")
+                }
+                let text = steps.joined(separator: " + ")
+                return "\n" + prefix + (group.repeatCount > 1 && steps.count > 1 ? "（\(text)）" : text)
+            }.joined()
+        } else {
+            segments = ""
+        }
         // devops#698 reissue：改内容重发卡复用原 save_token，副标题明示覆盖
         // 对象（防 agent 选错源课的误覆盖，用户点保存前看得见要覆盖哪节课）。
         if card.reissue {
@@ -174,7 +187,7 @@ public enum CoachCardRegistry {
                 type: wire.type,
                 icon: "figure.run",
                 title: "训练课已调整",
-                subtitle: "将更新 \(dayLabel) · \(card.name)",
+                subtitle: "将更新 \(dayLabel) · \(card.name)" + segments,
                 badge: "待保存",
                 buttonText: "保存到\(dayLabel)",
                 buttonAction: .save,
@@ -189,7 +202,7 @@ public enum CoachCardRegistry {
             type: wire.type,
             icon: "figure.run",
             title: "训练课已创建",
-            subtitle: "\(dayLabel) · \(card.summary)",
+            subtitle: "\(dayLabel) · \(card.summary)" + segments,
             badge: "待保存",
             buttonText: "保存到\(dayLabel)",
             buttonAction: .save,

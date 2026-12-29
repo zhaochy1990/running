@@ -173,7 +173,7 @@
               <view class="workout__label">课表内容</view>
               <view wx:if="{{workout.hasStructure}}" class="workout__label-hint">查看分段详情 ›</view>
             </view>
-            <view class="workout__chart">
+            <view class="workout__chart" style="gap: {{workout.intensityBars.length > 16 ? 128 / workout.intensityBars.length : 8}}rpx;">
               <view
                 wx:for="{{workout.intensityBars}}"
                 wx:key="index"
