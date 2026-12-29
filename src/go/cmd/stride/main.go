@@ -94,6 +94,7 @@ func newRootCmd() *cobra.Command {
 		newTSBlobCmd(),
 		newCalibrationCmd(),
 		newPlanEvalCmd(),
+		newPointsBackfillCmd(),
 	)
 	return root
 }
